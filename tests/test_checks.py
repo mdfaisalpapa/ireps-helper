@@ -46,6 +46,24 @@ class TestUnitHelpers(unittest.TestCase):
             self.assertEqual(res["status"], "cv2_missing")
             self.assertFalse((cache_dir / "123456_dummy.qr.json").exists())
 
+    def test_pvc_updation_math(self) -> None:
+        ok_tc = "P1 = (78.25/100) X [20 + (46 X 28126/23783) + (14 X 105.9/107.3) + (10 X 153.2/149.9) + (10 X 105.2/111)] P1 = 84.4435"
+        res_ok = checks._check_tcm_pvc_updation_math(ok_tc, "")
+        self.assertTrue(res_ok and "PASS" in res_ok[0])
+
+        bad_tc = "P1 = (78.25/100) X [25 + (46 X 28126/23783) + (14 X 105.9/107.3) + (10 X 153.2/149.9) + (10 X 105.2/111)] P1 = 99.0000"
+        res_bad = checks._check_tcm_pvc_updation_math(bad_tc, "")
+        self.assertTrue(res_bad and "⚠️" in res_bad[0])
+
+    def test_split_ratio_math(self) -> None:
+        ok_tc = "SPLIT CLAUSE\n1) L2 = (9/(9+6+4) x 100) = 47.37%\n50% of 8,96,240 = 4,48,120\n597494 + 268872 = 8,66,366 numbers\n25% on NPQ i.e. 18,92,000 = 4,73,000"
+        res_ok = checks._check_tcm_split_ratio_math(ok_tc, "")
+        self.assertTrue(res_ok and "PASS" in res_ok[0])
+
+        bad_tc = "SPLIT CLAUSE\n1) L2 = (9/(9+6+4) x 100) = 55.00%\n50% of 8,96,240 = 4,00,000\n597494 + 268872 = 9,00,000 numbers"
+        res_bad = checks._check_tcm_split_ratio_math(bad_tc, "")
+        self.assertTrue(res_bad and "⚠️" in res_bad[0])
+
 
 class TestIntegrationTenders(unittest.TestCase):
     T032 = Path("~/tenders/03267025").expanduser()
@@ -71,6 +89,8 @@ class TestIntegrationTenders(unittest.TestCase):
         for bid in ("20774745", "20775025", "20761420"):
             row = next((ln for ln in md.splitlines() if f"`{bid}`" in ln and ln.startswith("| L")), "")
             self.assertIn("QR ✅", row, f"Expected QR ✅ for {bid}")
+        self.assertIn("TCM Section 6.2 PVC Updation Math", md)
+        self.assertIn("TCM Section 6.3 Split-Ratio & Discharge Math", md)
         self.assertNotIn("`20775316`: Exempted from Security Money despite poor-performance", md)
         self.assertNotIn("`20772877`: Exempted from Security Money despite poor-performance", md)
 
@@ -86,6 +106,8 @@ class TestIntegrationTenders(unittest.TestCase):
         self.assertIn("`329` + `429` = `758`", md)
         self.assertIn("F/2184", md)
         self.assertIn("F/282-285", md)
+        self.assertNotIn("TCM Section 6.2 PVC Updation Math", md)
+        self.assertNotIn("TCM Section 6.3 Split-Ratio & Discharge Math", md)
 
 
 if __name__ == "__main__":

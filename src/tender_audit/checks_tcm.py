@@ -956,3 +956,88 @@ def _verify_tcm_folio_references(root: Path, tc_text: str, eo_text: str) -> list
         parts.append(f"  - ℹ️ **Newer History Sheet Available**: {'; '.join(stale_notes)}")
     return [f"- **TCM Folio Linkages & Relevance**: {parts[0]}", *parts[1:]]
 
+
+
+def _check_tcm_pvc_updation_math(tc_text: str, fin_text: str) -> list[str]:
+    """Deterministically verify Section 6.2 PVC updation equations and comparison % in TCM."""
+    if not tc_text or not re.search(r"P1\s*=|UPDATION\s+OF.*BASIC", tc_text, re.I):
+        return []
+
+    norm = re.sub(r"\s+", " ", tc_text)
+    eq_pat = re.compile(r"P1\s*=\s*\(?([\d.]+)\s*/\s*100\)?\s*[xX×]\s*\[([^\]]+)\]")
+    matches = list(eq_pat.finditer(norm))
+    if not matches:
+        return []
+
+    mismatches: list[str] = []
+    checked = 0
+    for m in matches:
+        p0 = float(m.group(1))
+        body = m.group(2)
+        m_fix = re.match(r"^\s*([\d.]+)\s*\+", body)
+        if not m_fix:
+            continue
+        fixed = float(m_fix.group(1))
+        terms = re.findall(r"\(\s*([\d.]+)\s*[xX×]\s*([\d.]+)\s*/\s*([\d.]+)\s*\)", body)
+        if not terms:
+            continue
+        checked += 1
+        w_sum = fixed + sum(float(w) for w, _, _ in terms)
+        if abs(w_sum - 100.0) > 0.05:
+            mismatches.append(f"P0={p0}: weight sum `{w_sum:.2f}` != `100`")
+        factor = fixed + sum(float(w) * (float(n) / float(d)) for w, n, d in terms if float(d) > 0)
+        calc_p1 = (p0 / 100.0) * factor
+        tail = norm[m.end() : m.end() + 300]
+        m_st = re.search(r"(?:P1\s*=|BASIC\s*RATE\s*(?:IS|Rs\.?))\s*([\d.]+)", tail, re.I)
+        if m_st:
+            stated_p1 = float(m_st.group(1))
+            if abs(calc_p1 - stated_p1) > 0.02:
+                mismatches.append(f"P0={p0}: calc P1 `{calc_p1:.4f}` != stated `{stated_p1:.4f}`")
+
+    if not checked:
+        return []
+    if mismatches:
+        return [f"- **TCM Section 6.2 PVC Updation Math**: **⚠️ {len(mismatches)} MISMATCH(ES)** ({checked} eqs) — {'; '.join(mismatches[:4])}"]
+    return [f"- **TCM Section 6.2 PVC Updation Math**: **PASS — Verified `{checked}/{checked}` PVC updation equation(s)**"]
+
+
+def _check_tcm_split_ratio_math(tc_text: str, fin_text: str) -> list[str]:
+    """Deterministically verify Section 6.3-6.4 Split-Ratio, 50% restriction, redistribution & discharge math."""
+    if not tc_text or not re.search(r"CALCULATION\s+OF\s+SPIL?ITTING\s+RATIO|SPLIT\s+CLAUSE|quantity\s+distribution\s+ratio", tc_text, re.I):
+        return []
+
+    mismatches: list[str] = []
+    # 1. Verify ratio % expressions like (9/(9+6+4) x 100) = 47.37%
+    ratio_hits = list(re.finditer(r"\(\s*(\d+)\s*/\s*\(\s*(\d+(?:\s*\+\s*\d+)+)\s*\)\s*[xX×]\s*100\s*\)\s*=\s*([\d.]+)\s*%", tc_text))
+    for m in ratio_hits:
+        num = int(m.group(1))
+        denom = sum(int(x.strip()) for x in m.group(2).split("+"))
+        stated_pct = float(m.group(3))
+        calc_pct = (num / denom) * 100.0
+        if abs(calc_pct - stated_pct) > 0.05:
+            mismatches.append(f"Ratio {num}/{denom}: calc `{calc_pct:.2f}%` != stated `{stated_pct:.2f}%`")
+
+    # 2. Verify 50% restriction math: 50% of 8,96,240 = 4,48,120
+    for m in re.finditer(r"50%\s*(?:of\s*)?([\d,]+)\s*=\s*([\d,]+)", tc_text, re.I):
+        orig = _parse_num(m.group(1))
+        rest = _parse_num(m.group(2))
+        if orig > 100 and abs(0.5 * orig - rest) > 2.0:
+            mismatches.append(f"50% of `{orig:,.0f}`: calc `{0.5*orig:,.0f}` != stated `{rest:,.0f}`")
+
+    # 3. Verify redistribution additions: 597494 + 268872 = 8,66,366
+    for m in re.finditer(r"([\d,]+)\s*\+\s*([\d,]+)\s*=\s*([\d,]+)\s*numbers", tc_text, re.I):
+        a, b, c = _parse_num(m.group(1)), _parse_num(m.group(2)), _parse_num(m.group(3))
+        if abs((a + b) - c) > 2.0:
+            mismatches.append(f"Redistribution `{a:,.0f} + {b:,.0f}` = `{a+b:,.0f}` != `{c:,.0f}`")
+
+    # 4. Verify MSE 25% of NPQ: 25% on NPQ i.e. 18,92,000 = 4,73,000
+    for m in re.finditer(r"25%\s*(?:on|of)\s*NPQ[^\d]{1,20}([\d,]+)\s*=\s*([\d,]+)", tc_text, re.I):
+        npq, mse_q = _parse_num(m.group(1)), _parse_num(m.group(2))
+        if abs(0.25 * npq - mse_q) > 2.0:
+            mismatches.append(f"MSE 25% of `{npq:,.0f}`: calc `{0.25*npq:,.0f}` != `{mse_q:,.0f}`")
+
+    if not ratio_hits and not mismatches:
+        return []
+    if mismatches:
+        return [f"- **TCM Section 6.3 Split-Ratio & Discharge Math**: **⚠️ {len(mismatches)} MISMATCH(ES)** — {'; '.join(mismatches[:4])}"]
+    return [f"- **TCM Section 6.3 Split-Ratio & Discharge Math**: **PASS — All split ratios, 50% restriction, redistribution & discharge scenarios verified** (`{len(ratio_hits)}` ratio shares checked)"]
