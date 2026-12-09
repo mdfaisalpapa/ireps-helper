@@ -998,22 +998,37 @@ def _check_tcm_pvc_updation_math(tc_text: str, fin_text: str) -> list[str]:
             if abs(calc_p1 - stated_p1) > 0.02:
                 mismatches.append(f"P0={p0}: calc P1 `{calc_p1:.4f}` != stated `{stated_p1:.4f}`")
 
-    # Check comparison table % rows: Updated AIC ... Present AIC ... X% LOWER/HIGHER
+    # Check comparison table % rows: Updated Basic/Freight/GST/AIC ... Lower/Higher by Rs. X i.e. Y% LOWER/HIGHER
     comp_rows = 0
     comp_blk = norm[norm.upper().find("COMPARASION TABULATION") :] if "COMPARASION TABULATION" in norm.upper() else norm
+    m_pres = re.search(r"AIC\s*Rs\.?\s*([\d.]+)\s*(?:Lower|Higher)\s+by", comp_blk, re.I)
+    present_aic = float(m_pres.group(1)) if m_pres else 0.0
     for m_c in re.finditer(
-        r"ALL\s*IN\s*COST\s*[-:=]?\s*Rs\.?\s*([\d,]+\.\d{2,4}).{1,120}?ALL\s*IN\s*COST\s*[-:=]?\s*Rs\.?\s*([\d,]+\.\d{2,4}).{1,120}?([\d.]+)\s*%\s*(?:LOWER|HIGHER)",
+        r"UPDD?ATED\s+BASIC\s+RATE\s*RS\.?\s*([\d.]+)\s+FREIGHT\s*(?:Rs\.?\s*([\d.]+)|NIL)\s+GST\s*([\d.]+)%\s+(?:AIC|ALL\s*IN\s*COST)\s*Rs\.?\s*([\d.]+).*?(Lower|Higher)\s+by\s*(?:Rs\.?)?\s*([\d.]+)\s*i\.e\.?\s*([\d.]+)\s*%\s*(LOWER|HIGHER)",
         comp_blk,
         re.I,
     ):
         comp_rows += 1
-        upd_aic = _parse_num(m_c.group(1))
-        pres_aic = _parse_num(m_c.group(2))
-        claimed_pct = float(m_c.group(3))
-        if upd_aic > 0:
-            calc_pct = abs(pres_aic - upd_aic) / upd_aic * 100.0
-            if abs(calc_pct - claimed_pct) > 0.05:
-                mismatches.append(f"PVC table %: calc `{calc_pct:.2f}%` != stated `{claimed_pct:.2f}%`")
+        upd_basic = float(m_c.group(1))
+        freight = float(m_c.group(2)) if m_c.group(2) else 0.0
+        gst = float(m_c.group(3))
+        upd_aic = float(m_c.group(4))
+        dir_lbl = m_c.group(5).upper()
+        stated_diff_rs = float(m_c.group(6))
+        stated_pct = float(m_c.group(7))
+        calc_uaic = (upd_basic + freight) * (1.0 + gst / 100.0)
+        if abs(calc_uaic - upd_aic) > 0.05:
+            mismatches.append(f"PVC table Updated AIC: calc `{calc_uaic:.4f}` != stated `{upd_aic:.4f}`")
+        if present_aic > 0 and upd_aic > 0:
+            diff_rs = abs(present_aic - upd_aic)
+            if abs(diff_rs - stated_diff_rs) > 0.05:
+                mismatches.append(f"PVC table diff Rs.: calc `{diff_rs:.4f}` != stated `{stated_diff_rs:.4f}`")
+            calc_pct = diff_rs / upd_aic * 100.0
+            if abs(calc_pct - stated_pct) > 0.05:
+                mismatches.append(f"PVC table %: calc `{calc_pct:.2f}%` != stated `{stated_pct:.2f}%`")
+            expected_dir = "LOWER" if present_aic < upd_aic else "HIGHER"
+            if dir_lbl != expected_dir:
+                mismatches.append(f"PVC table direction: `{dir_lbl}` != `{expected_dir}`")
 
     # Check reference tender opening date consistency
     ref_dates: dict[str, set[str]] = {}
