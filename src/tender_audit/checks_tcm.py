@@ -1000,9 +1000,10 @@ def _check_tcm_pvc_updation_math(tc_text: str, fin_text: str) -> list[str]:
 
     # Check comparison table % rows: Updated AIC ... Present AIC ... X% LOWER/HIGHER
     comp_rows = 0
+    comp_blk = norm[norm.upper().find("COMPARASION TABULATION") :] if "COMPARASION TABULATION" in norm.upper() else norm
     for m_c in re.finditer(
-        r"Updated[^\n]{0,60}?([\d,]+\.\d{2,4})[^\n]{0,80}?Present[^\n]{0,60}?([\d,]+\.\d{2,4})[^\n]{0,60}?([\d.]+)\s*%\s*(?:LOWER|HIGHER)",
-        tc_text,
+        r"ALL\s*IN\s*COST\s*[-:=]?\s*Rs\.?\s*([\d,]+\.\d{2,4}).{1,120}?ALL\s*IN\s*COST\s*[-:=]?\s*Rs\.?\s*([\d,]+\.\d{2,4}).{1,120}?([\d.]+)\s*%\s*(?:LOWER|HIGHER)",
+        comp_blk,
         re.I,
     ):
         comp_rows += 1

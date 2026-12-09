@@ -97,6 +97,8 @@ class TestIntegrationTenders(unittest.TestCase):
             row = next((ln for ln in md.splitlines() if f"`{bid}`" in ln and ln.startswith("| L")), "")
             self.assertIn("QR ✅", row, f"Expected QR ✅ for {bid}")
         self.assertIn("TCM Section 6.2 PVC Updation Math", md)
+        self.assertIn("`3` eqs", md)
+        self.assertIn("03255635A", md)
         self.assertNotIn("0.8230", md)
         self.assertNotIn("0.7889", md)
         self.assertIn("TCM Section 6.3 Split-Ratio & Discharge Math", md)
