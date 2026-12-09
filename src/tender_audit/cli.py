@@ -277,6 +277,33 @@ def learn_tcm_cmd(
     console.print(f"[bold green]Updated TCM Knowledge Base:[/bold green] {kb_file}")
 
 
+@app.command("fetch-po")
+def fetch_po_cmd(
+    po_no: str = typer.Argument(..., help="14-digit IREPS PO number."),
+    rly: str = typer.Option("", "--rly", help="Railway zone abbreviation, full name, or 2-digit code (e.g. SR, NER, SCR)."),
+    year: int = typer.Option(0, "--year", help="Calendar year (e.g. 2026)."),
+    date_str: str = typer.Option("", "--date", help="PO issue date (e.g. 28-JUN-26)."),
+    out_dir: str = typer.Option(".", "--out", help="Output cache directory."),
+    force: bool = typer.Option(False, "--force", help="Re-download even if cached."),
+) -> None:
+    """Download an IREPS PO PDF directly with caching and %PDF validation."""
+    from tender_audit import ireps_po
+
+    res = ireps_po.download_po_pdf(
+        po_no,
+        cache_dir=out_dir,
+        year=year or None,
+        rly_code=rly or None,
+        po_date=date_str or None,
+        force=force,
+    )
+    if res["status"] in ("downloaded", "cached"):
+        console.print(f"[green]{res['status'].upper()}[/green] {res['path']} ({res['size_bytes']} bytes) <- {res['url']}")
+    else:
+        console.print(f"[red]FAILED[/red] {res['po_no']}: {res['error']}")
+        raise typer.Exit(code=1)
+
+
 @app.command("launch-chrome")
 def launch_chrome_cmd(
     port: int = typer.Option(9222, "--port", help="CDP remote debugging port (default: 9222)."),
