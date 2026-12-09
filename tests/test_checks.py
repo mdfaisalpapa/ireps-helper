@@ -41,7 +41,7 @@ class TestUnitHelpers(unittest.TestCase):
             cache_dir = Path(tmp) / "cache"
             pdf_path = Path(tmp) / "dummy.pdf"
             pdf_path.write_bytes(b"%PDF-1.4\n")
-            with mock.patch.object(checks, "_decode_pdf_qr_url", return_value="__CV2_MISSING__"):
+            with mock.patch("tender_audit.checks_bidder_docs._decode_pdf_qr_url", return_value="__CV2_MISSING__"):
                 res = checks._verify_udyam_qr_cached(pdf_path, cache_dir, "123456")
             self.assertEqual(res["status"], "cv2_missing")
             self.assertFalse((cache_dir / "123456_dummy.qr.json").exists())

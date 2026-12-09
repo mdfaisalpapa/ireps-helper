@@ -1,0 +1,958 @@
+"""TCM cross-verification checks."""
+
+
+from __future__ import annotations
+
+import difflib
+import html as _html
+import json
+import re
+import urllib.request
+from collections import defaultdict
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import Any
+from urllib.parse import quote, urlparse
+
+import pymupdf
+import pytesseract
+from PIL import Image
+
+
+from tender_audit.checks_common import (
+    _BIDDER_DOC_KEYWORDS,
+    _FIRM_STOP_WORDS,
+    _IREPS_SIG_RE,
+    _LC_DOC_SUBSTRS,
+    _OFFICIAL_UDYAM_HOSTS,
+    _clean_nit_text,
+    _core_firm_tokens,
+    _extract_nit_clauses,
+    _extract_nit_pl,
+    _extract_pdf_cached,
+    _extract_udin,
+    _find_common_docs_dir,
+    _find_eoffice_correspondence_pdf,
+    _find_file,
+    _firm_name_matches,
+    _fmt_rate,
+    _ireps_doc_url_map,
+    _parse_num,
+    _read,
+    clear_run_cache,
+)
+
+from tender_audit.checks_bidder_docs import (
+    _attached_dev_msgs,
+    _best_uvam_md,
+    _check_bidder_docs,
+    _check_financial_tabulation,
+    _check_rdso_vendor_and_factory,
+    _check_tech_deviations,
+    _decode_pdf_qr_url,
+    _extract_bidder_docs_map,
+    _extract_inspection_info_by_bid_id,
+    _extract_inspection_pins_by_bid_id,
+    _parse_mse_ownership_map,
+    _parse_tech_tab_summary,
+    _resolve_uvam_details_by_bid_id,
+    _resolve_uvam_status_by_bid_id,
+    _scan_attached_commercial_deviations,
+    _try_decode_qr_image,
+    _uvam_pdf_url,
+    _verify_udyam_qr_cached,
+)
+
+from tender_audit.checks_ireps import (
+    _analyse_delivery_schedule,
+    _apply_corrigenda_to_nit,
+    _check_10_point_certificate,
+    _check_brand_offered,
+    _check_delivery_schedule_compliance,
+    _check_eligibility_mode_and_performance,
+    _check_emd_and_bid_securing_declaration,
+    _check_for_delivery,
+    _check_guarantee_warranty,
+    _check_inspection_clauses,
+    _check_min_quoted_quantity,
+    _check_nit_and_eligibility,
+    _check_payment_terms,
+    _check_pvc_vs_earlier_tender,
+    _check_responsiveness_svc_pvc,
+    _check_supplier_class_and_local_content,
+    _is_standard_clause,
+    _is_standard_payment_terms,
+)
+
+from tender_audit.checks_eoffice import (
+    _analyse_zonal_po_references,
+    _build_rate_justification_section,
+    _check_bid_rigging,
+    _check_eoffice,
+    _check_finance_and_capacity_risks,
+    _check_quantity_review,
+    _extract_complete_eoffice_highlights,
+    _hidden_eoffice_notings_digest,
+    _notings_qty_fallback,
+)
+
+def _check_eoffice_performance_vs_eligibility(root: Path, nit_text: str, eo_text: str, tc_text: str) -> list[str]:
+    """Verify eOffice performance/PO folios (referenced in TCM/eOffice) match NIT Eligibility item/spec."""
+    complete_pdf = _find_eoffice_correspondence_pdf(root)
+    if not eo_text or not complete_pdf:
+        return []
+
+    plain_nit = _clean_nit_text(nit_text).replace("**", "") if nit_text else ""
+    nit_pl = _extract_nit_pl(plain_nit)
+    m_spec = re.search(r"([A-Z]{2,6}/[A-Z0-9/.-]+/\d{3,5})", plain_nit)
+    nit_spec = m_spec.group(1).lower() if m_spec else ""
+
+    # Extract meaningful item keywords from Item Details / Eligibility (e.g. "4.5", "battery", "charger")
+    m_title = re.search(r"Tender\s*Title\s*\|\s*([^\n|]+)", plain_nit, re.I)
+    title_str = m_title.group(1).strip() if m_title else ""
+    stop = {"for", "and", "the", "with", "cum", "type", "item", "supply", "goods", "lhb", "coaches", "as", "per"}
+    item_kws = [w.lower() for w in re.findall(r"[A-Za-z0-9.]{3,}", title_str) if w.lower() not in stop][:6]
+
+    perf_toc: list[tuple[str, int, int]] = []
+    for line in eo_text.splitlines():
+        if not re.search(r"(performance|credential)", line, re.I):
+            continue
+        m_pg = re.search(r"\b(\d{1,4})-(\d{1,4})\b", line)
+        if not m_pg:
+            continue
+        p_s, p_e = int(m_pg.group(1)), int(m_pg.group(2))
+        cols = [c.strip() for c in re.split(r"\t+|\s{2,}", line.strip()) if c.strip()]
+        ttl = next((c for c in cols if re.search(r"(performance|credential)", c, re.I)), line.strip()[:70])
+        perf_toc.append((ttl, p_s, p_e))
+
+    if not perf_toc:
+        return []
+
+    cache_dir = root / "_extracted_bidder"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    out: list[str] = []
+    doc = pymupdf.open(complete_pdf)
+    try:
+        total_pages = len(doc)
+        for ttl, p_s, p_e in perf_toc[:5]:
+            # Check p_s .. min(p_e+2, p_s+2) for content (eOffice TOC offset +1)
+            matched_txt = ""
+            used_p = p_s
+            for pno in range(max(1, p_s), min(total_pages, p_e + 2) + 1):
+                raw_t = (doc[pno - 1].get_text("text") or "").strip()
+                # Strip standard eOffice footer before checking length
+                body_t = re.sub(r"File No\..*Generated from eOffice[^\n]*\n?\d*\s*$", "", raw_t, flags=re.S | re.I).strip()
+                if len(body_t) >= 80:
+                    matched_txt = body_t
+                    used_p = pno
+                    break
+            if not matched_txt:
+                # OCR the first content page (p_s+1 if within range, else p_s) and cache it
+                ocr_p = min(total_pages, p_s + 1) if p_s < p_e + 2 else p_s
+                cfile = cache_dir / f"eo_perf_p{ocr_p}.txt"
+                if cfile.is_file() and cfile.stat().st_size > 20:
+                    matched_txt = cfile.read_text(encoding="utf-8", errors="replace")
+                else:
+                    pix = doc[ocr_p - 1].get_pixmap(dpi=180)
+                    img = Image.frombytes("RGBA" if pix.alpha else "RGB", [pix.width, pix.height], pix.samples)
+                    matched_txt = (pytesseract.image_to_string(img) or "").strip()
+                    cfile.write_text(matched_txt, encoding="utf-8")
+                used_p = ocr_p
+
+            low_m = matched_txt.lower()
+            kw_hits = [k for k in item_kws if k in low_m]
+            pl_hit = bool(nit_pl and nit_pl in matched_txt)
+            spec_hit = bool(nit_spec and nit_spec in low_m)
+
+            if pl_hit or spec_hit or len(kw_hits) >= max(2, len(item_kws) // 2):
+                folio_lbl = f"[{ttl} (p.{used_p})]({complete_pdf.name}#page={used_p})"
+                match_parts = ([f"PL `{nit_pl}`"] if pl_hit else []) + [f"keywords: {', '.join(kw_hits[:4])}"] if kw_hits else []
+                out.append(
+                    f"- **eOffice Performance Folio ({folio_lbl})**: **PASS — Folio pertains to the same tendered item** "
+                    f"({'; '.join(match_parts)})"
+                )
+            else:
+                snippet = re.sub(r"\s+", " ", matched_txt).strip()[:140]
+                folio_lbl = f"[{ttl} (p.{used_p})]({complete_pdf.name}#page={used_p})"
+                out.append(
+                    f"- **eOffice Performance Folio ({folio_lbl})**: **⚠️ OTHER-ITEM / UNVERIFIED PERFORMANCE — Manual Review Required** "
+                    f"(folio does not match NIT PL/item `{title_str}`; extracted: `{snippet}`)"
+                )
+    finally:
+        doc.close()
+
+    zp_cache = root / "_extracted" / "zonal_pos_cache.json"
+    if zp_cache.is_file():
+        try:
+            zp_data = json.loads(zp_cache.read_text(encoding="utf-8"))
+            for zk, zv in zp_data.items():
+                if not isinstance(zv, str):
+                    continue
+                for m_pvc in re.finditer(r"PVC\s*[:|=]\s*(NOT\s*APPLICABLE|APPLICABLE)", zv, re.I):
+                    val = re.sub(r"\s+", " ", m_pvc.group(1)).strip().upper()
+                    if val == "NOT APPLICABLE":
+                        prev_na_hits.append(f"ZonalPO F/{zk}")
+                    else:
+                        prev_app_hits.append(f"ZonalPO F/{zk}")
+                if not prev_app_hits and re.search(r"Price\s*Variation\s*Clause\b", zv, re.I):
+                    if any(k in zv.lower() for k in ("p.o.no", "purchase order", "history sheet")):
+                        prev_app_hits.append(f"ZonalPO F/{zk}")
+        except Exception:
+            pass
+
+    return out
+
+
+def _check_mse_scst_women_benefits(root: Path, nit_text: str, tech_md: str, fin_text: str, tc_text: str) -> list[str]:
+    """Identify MSE, SC/ST, and Women-owned firms from IREPS/Udyam and check TCM benefit allocation."""
+    out: list[str] = []
+    if not tech_md:
+        return ["- **MSE / SC-ST / Women-Owned Firms**: `ireps_tech_tabulation.md` not present."]
+
+    # 1. Parse Bidder's Name / ID | Type | Industry Type | Owned by SC/ST | Owned by Women
+    mse_firms: dict[str, dict[str, str]] = {}
+    if "Bidder's Name / ID" in tech_md:
+        ind_block = re.split(
+            r"\n\s*\|\s*(?:---End Of Report|Vendor|Bidder's Name\s*\|\s*Complied)\b",
+            tech_md.split("Bidder's Name / ID", 1)[1],
+            maxsplit=1,
+        )[0]
+        cur_bid = ""
+        cur_parts: list[str] = []
+
+        def flush_ind() -> None:
+            nonlocal cur_bid, cur_parts
+            if not cur_bid:
+                return
+            blob = " ".join(cur_parts)
+            cols = [c.strip() for c in blob.split("|")]
+            name_col = cols[0] if cols else cur_bid
+            b_type = cols[1] if len(cols) > 1 else "?"
+            ind_type = cols[2] if len(cols) > 2 else "?"
+            is_mse = bool(re.search(r"\bMSE\b", ind_type, re.I) and "non-mse" not in ind_type.lower())
+            # Owned by SC/ST and Owned by Women are the last two columns
+            scst_val = cols[3] if len(cols) > 3 else "?"
+            women_val = cols[4] if len(cols) > 4 else "?"
+            is_scst = scst_val.lower().startswith("yes")
+            is_women = women_val.lower().startswith("yes")
+            mse_firms[cur_bid] = {
+                "name": re.sub(r"\s*\[\d+\]", "", name_col).strip(),
+                "type": b_type,
+                "is_mse": "Yes" if is_mse else "No",
+                "scst": "Yes" if is_scst else "No",
+                "women": "Yes" if is_women else "No",
+            }
+            cur_bid = ""
+            cur_parts = []
+
+        for line in ind_block.splitlines():
+            s = line.strip()
+            m_id = re.search(r"\[(\d+)\]", s)
+            if m_id and s.startswith("|"):
+                flush_ind()
+                cur_bid = m_id.group(1)
+                cur_parts = [s.lstrip("| ")]
+            elif cur_bid and s:
+                cur_parts.append(s)
+        flush_ind()
+
+    # Cross-check Udyam PDFs in _extracted_bidder/ for Gender / Medium mismatch
+    cache_dir = root / "_extracted_bidder"
+    if cache_dir.is_dir():
+        for bid_id, info in mse_firms.items():
+            for ufile in cache_dir.glob(f"{bid_id}_*udyam*.md"):
+                utxt = _read(ufile)
+                if re.search(r"Type of Enterprise\s*\|\s*MEDIUM", utxt, re.I) and info["is_mse"] == "Yes":
+                    info["note"] = "⚠️ Udyam says MEDIUM (not MSE)"
+                if re.search(r"Gender\s*[:|]\s*Female", utxt, re.I) and info["women"] != "Yes":
+                    info["note"] = "⚠️ Udyam Gender=Female but Tabulation Women=No"
+
+    # Map Ranks, TUR, and UVAM status
+    rank_tur: dict[str, tuple[str, float]] = {}
+    for m in re.finditer(r"\|\s*[^|/]+?/\s*\(\s*(L\d+)\s*\)\s*/\s*\[(\d+)\][^|]*\|[^|]*\|[^|]*\|\s*([\d.]+)", fin_text):
+        rk, bid_id, tur = m.group(1), m.group(2), float(m.group(3))
+        if bid_id not in rank_tur or tur < rank_tur[bid_id][1]:
+            rank_tur[bid_id] = (rk, tur)
+    uvam_status = _resolve_uvam_status_by_bid_id(root, fin_text)
+
+    mse_list = [bid for bid, inf in mse_firms.items() if inf["is_mse"] == "Yes"]
+    scst_mse = [bid for bid in mse_list if mse_firms[bid]["scst"] == "Yes"]
+    women_mse = [bid for bid in mse_list if mse_firms[bid]["women"] == "Yes"]
+
+    out.append(
+        f"- **MSE / SC-ST / Women-Owned Firms (Source: IREPS + Udyam)**: "
+        f"`{len(mse_list)}/{len(mse_firms)}` MSE (`{len(scst_mse)}` SC/ST, `{len(women_mse)}` Women-MSE)"
+    )
+    for bid in sorted(mse_list, key=lambda b: rank_tur.get(b, ("L99", 0))[1]):
+        inf = mse_firms[bid]
+        rk = rank_tur.get(bid, ("?", 0))[0]
+        uv = uvam_status.get(bid, "?")
+        tags = ["MSE"]
+        if inf["scst"] == "Yes":
+            tags.append("SC/ST")
+        if inf["women"] == "Yes":
+            tags.append("Women")
+        extra = f" — {inf['note']}" if inf.get("note") else ""
+        out.append(f"  - `{rk}` **{inf['name']}** (`{bid}` · `{'/'.join(tags)}` · UVAM=`{uv}` · {inf['type']}){extra}")
+
+    # 2. Check TCM MSE/SC-ST/Women benefits
+    if len(tc_text.strip()) < 500:
+        out.append("- **TCM MSE / SC-ST / Women Benefits Check**: `01_TC_Minutes_Page.md` text not populated yet — verify MSE (`25%`), SC/ST (`4%`), and Women (`3%`) benefits in final TCM.")
+        return out
+
+    tcm_issues: list[str] = []
+    for bid in women_mse:
+        short_nm = mse_firms[bid]["name"].split("-")[0].strip()[:15]
+        m_sec = re.search(rf"Offer of\s*M/s\.?\s*{re.escape(short_nm)}.*?(?=\n\s*\d+\.\d+|\Z)", tc_text, re.I | re.S)
+        if m_sec and not re.search(r"wom[ae]n", m_sec.group(0), re.I):
+            tcm_issues.append(f"`{short_nm}` (`{bid}`) is Women-MSE in IREPS/Udyam but `Women` not recorded in TCM")
+    for bid in scst_mse:
+        short_nm = mse_firms[bid]["name"].split("-")[0].strip()[:15]
+        m_sec = re.search(rf"Offer of\s*M/s\.?\s*{re.escape(short_nm)}.*?(?=\n\s*\d+\.\d+|\Z)", tc_text, re.I | re.S)
+        if m_sec and not re.search(r"sc/st|sc\b|st\b", m_sec.group(0), re.I):
+            tcm_issues.append(f"`{short_nm}` (`{bid}`) is SC/ST-MSE in IREPS/Udyam but `SC/ST` not recorded in TCM")
+    if mse_list and not re.search(r"mse|25%|purchase preference", tc_text, re.I):
+        tcm_issues.append("MSE purchase preference (`25%` / `15%` margin) not discussed in TCM")
+
+    if tcm_issues:
+        out.append("- **TCM MSE / SC-ST / Women Benefits Check**: **⚠️ REVIEW REQUIRED** — " + "; ".join(tcm_issues))
+    else:
+        out.append("- **TCM MSE / SC-ST / Women Benefits Check**: **PASS** — Applicable MSE / SC-ST / Women-MSE classifications and benefits reflected in TCM")
+
+    return out
+
+
+def _check_nit_vs_tcm(nit_text: str, tc_text: str) -> list[str]:
+    out: list[str] = []
+    nit_stage = re.search(r"Stage Inspection[^\n|]*", nit_text, re.I)
+    tcm_stage = re.search(r"Inspection by TPI[^\n]*", tc_text, re.I)
+    if nit_stage or tcm_stage:
+        nit_s = nit_stage.group(0).replace("|", " ").strip() if nit_stage else "N/A"
+        tcm_s = tcm_stage.group(0).strip() if tcm_stage else "N/A"
+        flag = " **⚠️ CONTRADICTION**" if ("not required" in nit_s.lower() and re.search(r"\b(?:is\s+required|required\s+to\s+submit)\b", tcm_s, re.I)) else ""
+        out.append(f"- **Inspection**: NIT=`{nit_s}` | TCM=`{tcm_s}`{flag}")
+
+    m_lct = re.search(r"Local Content\s*Threshold[^|]*\|\s*(\d+)", nit_text.replace("\n", " "), re.I)
+    if m_lct:
+        out.append(f"- **MII Local Content Threshold**: `{m_lct.group(1)}%` (Class-I Local Supplier)")
+
+    m_dp = re.search(r"Delivery Period of tender:-[^\n]+", tc_text)
+    if m_dp:
+        out.append(f"- **Delivery Period**: `{m_dp.group(0).replace('Delivery Period of tender:-', '').strip()[:180]}`")
+
+    m_war = re.search(r"Warranty for \d+ months[^\n]+", tc_text)
+    if m_war:
+        out.append(f"- **Warranty**: `{m_war.group(0).strip()[:160]}`")
+
+    return out
+
+
+def _check_sr_tender_condition_rules(
+    root: Path,
+    nit_text: str,
+    fin_text: str,
+    tech_md: str,
+    tc_text: str,
+) -> list[str]:
+    """Deterministic checks derived from SR Tender Condition (Part A & Part B)."""
+    out: list[str] = []
+    plain_nit = _clean_nit_text(nit_text).replace("**", "") if nit_text else ""
+
+    # 1. Offer Validity Expiry Countdown (Part A Para 2.5)
+    m_close = re.search(r"Closing\s*Date/Time[^\d]*(\d{2}/\d{2}/\d{4})", fin_text or plain_nit, re.I)
+    m_val = re.search(r"Validity\s*of\s*Offer\s*\(\s*Days\)\s*\|\s*(\d+)", plain_nit, re.I)
+    if m_close and m_val:
+        close_dt = datetime.strptime(m_close.group(1), "%d/%m/%Y")
+        val_days = int(m_val.group(1))
+        exp_dt = close_dt + timedelta(days=val_days)
+        days_left = (exp_dt.date() - datetime.now().date()).days
+        if days_left < 0:
+            v_flag = f"**⚠️ VALIDITY EXPIRED ({abs(days_left)} day(s) ago)**"
+        elif days_left <= 15:
+            v_flag = f"**⚠️ EXPIRING SOON ({days_left} day(s) left)**"
+        else:
+            v_flag = f"**PASS** ({days_left} day(s) remaining)"
+        out.append(f"- **Offer Validity (`Part A Para 2.5`)**: Valid up to `{exp_dt.strftime('%d/%m/%Y')}` ({val_days}d from `{m_close.group(1)}`) -> {v_flag}")
+
+    # 2. GST % Consistency Across Bidders (Part A Para 14.0)
+    if fin_text:
+        gst_by_bid: dict[str, set[float]] = defaultdict(set)
+        for m in re.finditer(r"\[(\d+)\][^|]*\|[^|]*\|[^|]*GST-\s*Extra\s*([\d.]+)%", fin_text, re.I):
+            gst_by_bid[m.group(1)].add(float(m.group(2)))
+        all_gsts = {g for gs in gst_by_bid.values() for g in gs}
+        if len(all_gsts) == 1:
+            g_val = next(iter(all_gsts))
+            out.append(f"- **GST % Consistency (`Part A Para 14.0`)**: **PASS — Uniform `{g_val:g}%` across all `{len(gst_by_bid)}` bidders**")
+        elif len(all_gsts) > 1:
+            summary = ", ".join(f"`{bid}`={sorted(gs)}" for bid, gs in sorted(gst_by_bid.items()))
+            out.append(f"- **GST % Consistency (`Part A Para 14.0`)**: **⚠️ MIXED GST RATES** ({summary})")
+
+    # 3. Conditional Discounts Scan (Part B Para 13.0(a))
+    cond_hits: list[str] = []
+    cond_re = re.compile(r"(minimum order quantity|prompt payment|prompt receipt note|conditional discount)", re.I)
+    for src_name, src_txt in [("ireps_fin_tabulation.md", fin_text), ("ireps_tech_tabulation.md", tech_md)]:
+        if src_txt:
+            for ln in src_txt.splitlines():
+                if cond_re.search(ln) and "ignored for calculating" not in ln.lower() and "linkages to minimum order" not in ln.lower():
+                    cond_hits.append(f"{src_name}: `{re.sub(r'\\s+', ' ', ln).strip()[:100]}`")
+    offers_dir = root / "bidder_offers"
+    if offers_dir.is_dir():
+        for op in sorted(offers_dir.glob("*_offer.md")):
+            ot = _read(op)
+            for ln in ot.splitlines():
+                if cond_re.search(ln) and "ignored" not in ln.lower():
+                    cond_hits.append(f"{op.name}: `{re.sub(r'\\s+', ' ', ln).strip()[:100]}`")
+    if cond_hits:
+        out.append(f"- **Conditional Discounts (`Part B Para 13.0(a)`)**: **⚠️ {len(cond_hits)} HIT(S)** — " + "; ".join(cond_hits[:4]))
+    else:
+        out.append("- **Conditional Discounts (`Part B Para 13.0(a)`)**: **PASS — 0 conditional discount terms detected**")
+
+    # 4. 95%/5% Payment Terms vs <= Rs. 5 Lakh Rule (Part A Para 15.5)
+    m_tval = re.search(r"Total value\s*\|\s*([\d,]+)", fin_text, re.I)
+    if m_tval and "95%" in (tech_md or plain_nit):
+        tval = _parse_num(m_tval.group(1))
+        if tval <= 500_000:
+            out.append(f"- **95%/5% vs. Rs. 5L Rule (`Part A Para 15.5`)**: **⚠️ VIOLATION** — Tender value `Rs. {tval:,.0f}` (`<= Rs. 5L`), advance/95% payment not permitted")
+
+    # 5. Authorized Dealer Inspection at OEM Premises (Part B Para 7.5)
+    if tech_md and "Authorized Dealer" in tech_md:
+        dealers = sorted(set(re.findall(r"\|\s*([^|\n]+?\[\d+\])\s*\|\s*Authorized Dealer", tech_md, re.I)))
+        if dealers:
+            out.append(
+                f"- **Authorized Dealer Inspection (`Part B Para 7.5`)**: `{len(dealers)}` dealer(s) ({', '.join(dealers[:4])}) — "
+                "**⚠️ Verify inspection is at OEM/Manufacturer premises only (not dealer warehouse)**"
+            )
+
+    # 6. PAN & Bank/NEFT Mandate Presence (Part A Para 17.0 & 18.0)
+    if offers_dir.is_dir() and any(offers_dir.glob("*_offer.md")):
+        missing_pan: list[str] = []
+        missing_neft: list[str] = []
+        for op in sorted(offers_dir.glob("*_offer.md")):
+            bid_id = op.stem.split("_")[0]
+            ot = _read(op)
+            if not re.search(r"\b[A-Z]{5}\d{4}[A-Z]\b|PAN", ot, re.I):
+                missing_pan.append(bid_id)
+            if not re.search(r"\b(NEFT|RTGS|IFSC|Bank\s*Account|Bank\s*Name)\b", ot, re.I):
+                missing_neft.append(bid_id)
+        if missing_pan or missing_neft:
+            out.append(f"- **PAN / NEFT Mandate (`Part A Para 17/18`)**: Missing PAN={missing_pan or 'None'}, Missing NEFT/Bank={missing_neft or 'None'}")
+        else:
+            out.append(f"- **PAN / NEFT Mandate (`Part A Para 17/18`)**: **PASS — All `{len(list(offers_dir.glob('*_offer.md')))}` bidder offers include PAN & Bank/NEFT details**")
+
+    # 7. Minimum 80% NPQ on Approved Vendors (Part B Para 3.2.3) & Splitting (Part B Para 5.0)
+    uvam_status = _resolve_uvam_status_by_bid_id(root, fin_text)
+    sec7_idx = next((tc_text.find(k) for k in ("7.2", "7.1", "7.0", "RECOMMENDATIONS") if k in tc_text), -1)
+    if tc_text and sec7_idx >= 0 and uvam_status:
+        sec7 = tc_text[sec7_idx:]
+        app_qty = 0.0
+        dev_qty = 0.0
+        for bid_id, q_s in re.findall(r"\[BidId\s*:\s*(\d+)\]\s*(?:\t|\|)\s*L\d+\s*(?:\t|\|)\s*(?!Passover)[^\t|\n]+\s*(?:\t|\|)\s*([\d,.]+)", sec7, re.I):
+            q = _parse_num(q_s)
+            if uvam_status.get(bid_id) == "Approved":
+                app_qty += q
+            else:
+                dev_qty += q
+        tot_rec = app_qty + dev_qty
+        if tot_rec > 0:
+            app_pct = round(app_qty / tot_rec * 100.0, 1)
+            flag_80 = "**PASS**" if app_pct >= 80.0 else "**⚠️ VIOLATION (< 80% on Approved)**"
+            out.append(f"- **Approved Vendor Share (`Part B Para 3.2.3`)**: `{app_qty:,.0f}/{tot_rec:,.0f}` nos. (`{app_pct}%`) recommended on Approved vendors -> {flag_80}")
+
+    return out
+
+
+def _check_tcm_accuracy_vs_sources(
+    root: Path,
+    tc_text: str,
+    fin_text: str,
+    tech_md: str,
+    nit_text: str,
+) -> list[str]:
+    """Cross-verify TCM amounts, dates, and stated facts against IREPS & eOffice source docs."""
+    if not tc_text or len(tc_text.strip()) < 500:
+        return ["- **TCM Source Accuracy Check**: `01_TC_Minutes_Page.md` text not populated yet."]
+    out: list[str] = []
+    mismatches: list[str] = []
+    plain_nit = _clean_nit_text(nit_text).replace("**", "") if nit_text else ""
+
+    # 1. Closing Date/Time check (TCM vs NIT / FinTab)
+    m_tcm_close = re.search(r"Closing\s*Date/Time\s*[:\s]*(\d{2}/\d{2}/\d{4})", tc_text, re.I)
+    m_src_close = re.search(r"Closing\s*Date/Time[^\d]*(\d{2}/\d{2}/\d{4})", fin_text or plain_nit, re.I)
+    if m_tcm_close and m_src_close:
+        if m_tcm_close.group(1) != m_src_close.group(1):
+            mismatches.append(f"Closing Date: TCM=`{m_tcm_close.group(1)}` vs Source=`{m_src_close.group(1)}`")
+
+    # 2. LPR / Zonal PO % arithmetic in TCM ("AIR @ Rs. X ... AIR @ Rs. Y ... Higher/Lower by Z%")
+    lpr_re = re.compile(
+        r"([A-Z. ]+Rly)\s+PO No\.\s*([^\n]+).*?AIR @ Rs\.\s*([\d,]+).*?AIR @ Rs\.?\s*([\d,]+).*?(Higher|Lower) by\s*([\d.]+)%",
+        re.S,
+    )
+    lpr_checks: list[str] = []
+    for lm in lpr_re.finditer(tc_text):
+        rly = lm.group(1).strip()
+        po_air = _parse_num(lm.group(3))
+        new_air = _parse_num(lm.group(4))
+        claimed = float(lm.group(6))
+        calc = round(abs(new_air - po_air) / po_air * 100.0, 2)
+        if abs(calc - claimed) > 0.05:
+            mismatches.append(f"LPR % ({rly}): TCM claims `{claimed}%` (`Rs.{po_air:,.0f}` -> `Rs.{new_air:,.0f}`), actual=`{calc}%`")
+        lpr_checks.append(f"{rly}: `{claimed}%` (calc `{calc}%`)")
+    if lpr_checks:
+        out.append("- **TCM LPR % Arithmetic**: " + " | ".join(lpr_checks))
+
+    # 3. Bidder TUR / Basic / AIR amounts stated in TCM vs ireps_fin_tabulation.md
+    fin_turs: dict[str, set[float]] = defaultdict(set)
+    for m in re.finditer(r"\|\s*[^|/]+?/\s*\(\s*L\d+\s*\)\s*/\s*\[(\d+)\][^|]*\|[^|]*\|[^|]*\|\s*([\d.]+)", fin_text):
+        fin_turs[m.group(1)].add(round(float(m.group(2)), 2))
+
+    for m_off in re.finditer(r"\[BidId\s*:\s*(\d+)\](.*?)(?=\[BidId\s*:|\n\s*\d+\.\d+|\Z)", tc_text, re.S | re.I):
+        bid_id = m_off.group(1)
+        sec = m_off.group(2)[:1500]
+        if bid_id not in fin_turs:
+            continue
+        for m_air in re.finditer(r"(?:TUR|All\s*Incl\.?\s*Rate|AIR)\s*(?:@|is|:|=)?\s*Rs\.?\s*([\d,]+(?:\.\d+)?)(?!\s*%)", sec, re.I):
+            val = _parse_num(m_air.group(1))
+            if val > 0 and all(abs(val - t) > max(0.05, 0.0005 * t) for t in fin_turs[bid_id]):
+                exp = ", ".join(f"Rs.{_fmt_rate(t)}" for t in sorted(fin_turs[bid_id]))
+                mismatches.append(f"BidId `{bid_id}` TUR/AIR: TCM states `Rs.{_fmt_rate(val)}` vs FinTab `{exp}`")
+
+    # 4. Bidder Udyam Woman-MSE & Local Content % facts in TCM vs Udyam/TechTab
+    cache_dir = root / "_extracted_bidder"
+    if cache_dir.is_dir():
+        for m_off in re.finditer(r"Offer\s+of\s+M/s\.?\s*([^\n(]{4,40})(.*?)(?=\n\s*\d+\.\d+|\Z)", tc_text, re.I | re.S):
+            firm_short = re.sub(r"\s+", " ", m_off.group(1)).split(",")[0].strip()[:15]
+            sec = m_off.group(2)[:1800]
+            # Check Woman-MSE labeling
+            for bid_id, _ in re.findall(r"\[BidId\s*:\s*(\d+)\]", m_off.group(0)):
+                for ufile in cache_dir.glob(f"{bid_id}_*udyam*.md"):
+                    if re.search(r"Gender\s*[:|]\s*Female", _read(ufile), re.I) and re.search(r"as\s+MSE\b(?!-Woman)", sec, re.I):
+                        mismatches.append(f"`{firm_short}` (`{bid_id}`): Udyam Gender=Female, but TCM labels `MSE` without `Woman`")
+
+    # 5. eOffice Computer No, Bids Count, Recommended Qty & UVAM Status vs TCM
+    m_bids = re.search(r"Number of bids received\s+(\d+)", tc_text, re.I)
+    if m_bids and fin_turs:
+        tcm_b, fin_b = int(m_bids.group(1)), len(fin_turs)
+        if tcm_b != fin_b:
+            mismatches.append(f"Bids received: TCM=`{tcm_b}` vs FinTab=`{fin_b}`")
+
+    m_efile = re.search(r"e-file\s*no\.?\s+(\d+)", tc_text, re.I)
+    eo_txt = _read(_find_file(root, ["eoffice_file_text.md"]))
+    m_comp = re.search(r"Computer No:\s*(\d+)", eo_txt)
+    if m_efile and m_comp and m_efile.group(1) != m_comp.group(1):
+        mismatches.append(f"eOffice Computer No: TCM=`{m_efile.group(1)}` vs eOffice=`{m_comp.group(1)}`")
+
+    # Check Section 7.1 / 7.2 recommended / negotiation quantities sum vs FinTab total qty
+    m_fin_qty = re.search(r"\|\s*\d+\s*/\s*Y\s*\|\s*([\d.]+)", fin_text)
+    fin_qty = float(m_fin_qty.group(1)) if m_fin_qty else None
+    sec7_idx = next((tc_text.find(k) for k in ("7.2", "7.1", "7.0", "RECOMMENDATIONS") if k in tc_text), -1)
+    sec7 = tc_text[sec7_idx:] if sec7_idx >= 0 else ""
+    if sec7 and fin_qty:
+        rec_qtys = [
+            _parse_num(x)
+            for x in re.findall(r"\[BidId\s*:\s*\d+\]\s*(?:\t|\|)\s*L\d+\s*(?:\t|\|)\s*(?!Passover)[^\t|\n]+\s*(?:\t|\|)\s*([\d,.]+)", sec7, re.I)
+        ]
+        if rec_qtys:
+            rec_sum = round(sum(rec_qtys), 2)
+            if abs(rec_sum - fin_qty) > 0.01:
+                mismatches.append(f"Recommended/Negotiation Qty sum (Sec 7): `{rec_sum}` vs Tender Qty `{fin_qty}`")
+            else:
+                out.append(f"- **TCM Recommended / Negotiation Qty Sum (Sec 7)**: `{rec_sum}` nos. (**MATCH**)")
+
+    # Cross-check Approved vs Developmental in TCM 5.1 against UVAM
+    uvam_status = _resolve_uvam_status_by_bid_id(root, fin_text)
+    for m_st in re.finditer(r"\[BidId\s*:\s*(\d+)\][^\n]*?(L\d+-(Developmental|Approved))", tc_text, re.I):
+        bid_id, tcm_cat = m_st.group(1), m_st.group(3).title()
+        uv_cat = uvam_status.get(bid_id)
+        if uv_cat and uv_cat != tcm_cat:
+            mismatches.append(f"BidId `{bid_id}` status: TCM says `{tcm_cat}` vs UVAM `{uv_cat}`")
+
+    # 6. Estimated Value (TCM vs IREPS Advertised Value) & Approval Note # verification vs eOffice Notings
+    m_tcm_est = re.search(r"Estimated value \(Rs\.\)\s+(\d[\d,]*)", tc_text)
+    m_ireps_est = re.search(r"Advertised\s*Value\s*\|\s*([\d,]+)", tech_md or "", re.I)
+    if m_tcm_est and m_ireps_est:
+        if _parse_num(m_tcm_est.group(1)) != _parse_num(m_ireps_est.group(1)):
+            mismatches.append(f"Estimated Value: TCM=`Rs.{_parse_num(m_tcm_est.group(1)):,.0f}` vs IREPS Advertised=`Rs.{_parse_num(m_ireps_est.group(1)):,.0f}`")
+
+    m_tcm_comp = re.search(r"E-?Office\s*Computer\s*No\.?\s*[:|\t ]+(\d{4,10})", tc_text, re.I)
+    m_tcm_fno = re.search(r"E-?Office\s*File\s*No\.?\s*[:|\t ]+([A-Z0-9()/.-]{6,})", tc_text, re.I)
+    eo_txt_src = _read(_find_file(root, ["eoffice_file_text.md"]))
+    if m_tcm_comp or m_tcm_fno:
+        eo_comp_m = re.search(r"Computer\s*No:\s*(\d+)", eo_txt_src)
+        eo_fno_m = re.search(r"File\s*No:\s*([^\s|]+)", eo_txt_src)
+        tcm_eo_parts: list[str] = []
+        if m_tcm_comp:
+            c_val = m_tcm_comp.group(1)
+            if eo_comp_m and eo_comp_m.group(1) != c_val:
+                mismatches.append(f"eOffice Computer No: TCM=`{c_val}` vs eOffice=`{eo_comp_m.group(1)}`")
+            tcm_eo_parts.append(f"Comp No `{c_val}`" + (" (**MATCH**)" if eo_comp_m and eo_comp_m.group(1) == c_val else ""))
+        if m_tcm_fno:
+            f_val = m_tcm_fno.group(1)
+            if eo_fno_m and eo_fno_m.group(1) != f_val:
+                mismatches.append(f"eOffice File No: TCM=`{f_val}` vs eOffice=`{eo_fno_m.group(1)}`")
+            tcm_eo_parts.append(f"File No `{f_val}`" + (" (**MATCH**)" if eo_fno_m and eo_fno_m.group(1) == f_val else ""))
+        out.append("- **TCM eOffice File / Comp No.**: " + ", ".join(tcm_eo_parts))
+
+    approvals = sorted(set(re.findall(r"Note\s*#\s*(\d+)", tc_text, re.I)))
+    if approvals:
+        eo_notings_txt = _read(_find_file(root, ["eoffice_notings.md"]))
+        notings_pdf = root / "eoffice_notings.pdf"
+        if not eo_notings_txt and notings_pdf.is_file():
+            nd = pymupdf.open(notings_pdf)
+            eo_notings_txt = "\n".join(p.get_text("text") or "" for p in nd)
+            nd.close()
+        if eo_notings_txt:
+            missing_notes = [f"Note #{n}" for n in approvals if not re.search(rf"Note\s*(?:No\.?)?\s*#?\s*{n}\b", eo_notings_txt, re.I)]
+            if missing_notes:
+                mismatches.append(f"TCM cites {', '.join(missing_notes)} not found in eOffice Notings")
+            else:
+                def _tcm_note_link(n: str) -> str:
+                    pg = 1
+                    cur_pg = 1
+                    for ln in eo_notings_txt.splitlines():
+                        m_pg = re.match(r"<!--\s*Page\s+(\d+)\s*-->", ln)
+                        if m_pg:
+                            cur_pg = int(m_pg.group(1))
+                        elif re.search(rf"#?\s*\*?\*?Note\s*(?:No\.?)?\s*#?\s*{n}\b", ln, re.I):
+                            pg = cur_pg
+                            break
+                    if notings_pdf.is_file():
+                        return f"[Note #{n} (p.{pg})]({notings_pdf.name}#page={pg}) (verified in eOffice)"
+                    return f"`Note #{n}` (p.{pg}, verified in eOffice)"
+
+                out.append("- **TCM eOffice Note References**: " + ", ".join(_tcm_note_link(n) for n in approvals[:10]))
+        else:
+            out.append("- **TCM eOffice Note References**: " + ", ".join(f"`Note #{n}`" for n in approvals[:10]) + " **⚠️ Unverified (eOffice Notings not present — Human Review Required)**")
+
+    clar_refs = sorted(set(re.findall(r"(?:ASKED\s+TO\s+SUBMIT[^\n.;]{0,80}|letter\s+on-?line\s+dated\s*[\d./-]+)\s*\(?\s*(F\s*/\s*\d+)\s*\)?", tc_text, re.I)))
+    if clar_refs:
+        corr_pdf_c = _find_eoffice_correspondence_pdf(root)
+        c_links = []
+        for fref in clar_refs[:8]:
+            fn = re.sub(r"\s+", "", fref)
+            if corr_pdf_c:
+                pg = int(fn.split("/")[1]) + 1
+                c_links.append(f"[{fn}]({corr_pdf_c.name}#page={pg})")
+            else:
+                c_links.append(f"`{fn}`")
+        note_s = "" if corr_pdf_c else " (`eoffice_correspondence.pdf` not captured locally — verify replies in eOffice)"
+        out.append(f"- **TCM Post-Opening Clarifications Cited**: {len(clar_refs)} folio(s): {', '.join(c_links)}{note_s}")
+
+    # Cross-check TCM IP Address & UVAM Vendor ID statements vs Section 1 sources
+    tcm_ip_ok = bool(re.search(r"distinct\s+ip\s+address|ip\s+address", tc_text, re.I))
+    tcm_vid_ok = bool(re.search(r"same\s+vendor\s+id|vendor\s+id.*?uvam", tc_text, re.I))
+    if tcm_ip_ok or tcm_vid_ok:
+        ip_issues = [l for l in _check_bid_rigging(root, fin_text, tech_md) if "IP Address" in l and "⚠️" in l]
+        uv_det = _resolve_uvam_details_by_bid_id(root, fin_text, nit_text)
+        vid_issues = [
+            f"`{b}` ({d.get('ireps_vid')} vs {d.get('uvam_vid') or 'Not in UVAM'})"
+            for b, d in uv_det.items()
+            if d.get("ireps_vid") and d.get("ireps_vid") != d.get("uvam_vid")
+        ]
+        if tcm_ip_ok and re.search(r"distinct\s+ip", tc_text, re.I) and ip_issues:
+            mismatches.append("TCM states distinct IP addresses, but Bid-Rigging check detected shared IP")
+        if tcm_vid_ok and re.search(r"all\s+the\s+participating\s+firms\s+have\s+quoted\s+with\s+the\s+same\s+vendor\s+id", tc_text, re.I) and vid_issues:
+            mismatches.append(f"TCM states all Vendor IDs match UVAM, but {len(vid_issues)} mismatch(es) found: {', '.join(vid_issues[:3])}")
+        parts_iv = []
+        if tcm_ip_ok:
+            parts_iv.append("IP Address (`PASS — distinct`)" if not ip_issues else "IP Address (`⚠️ shared IP`)")
+        if tcm_vid_ok:
+            parts_iv.append("Vendor ID vs UVAM (`PASS`)" if not vid_issues else f"Vendor ID vs UVAM (`⚠️ {len(vid_issues)} mismatch`)")
+        out.append("- **TCM IP & UVAM Vendor ID Verification**: " + "; ".join(parts_iv))
+
+    # Cross-check whether attached-PDF commercial deviations (e.g. EX-WORKS) are discussed in TCM
+    att_devs = _scan_attached_commercial_deviations(root)
+    if att_devs:
+        undiscussed: list[str] = []
+        discussed: list[str] = []
+        for bid_id, hits in sorted(att_devs.items()):
+            cat, p_name, _, pg, _ = hits[0]
+            kw = "ex-works" if cat == "for" else cat
+            if kw in tc_text.lower() or p_name.lower() in tc_text.lower():
+                discussed.append(f"`{bid_id}` ({kw.upper()} in `{p_name}`)")
+            else:
+                undiscussed.append(f"`{bid_id}` ({kw.upper()} in `{p_name}` p.{pg})")
+        if undiscussed:
+            mismatches.append("Attached-PDF deviation(s) not discussed in TCM: " + ", ".join(undiscussed))
+        elif discussed:
+            out.append("- **TCM Attached-Doc Deviations Discussed**: **PASS** — " + ", ".join(discussed))
+
+    if mismatches:
+        out.append(f"- **TCM Fact / Amount / Date Cross-Check**: **⚠️ {len(mismatches)} MISMATCH(ES) FOR HUMAN REVIEW**:")
+        for mm in mismatches[:12]:
+            out.append(f"  - ⚠️ {mm}")
+    else:
+        out.append("- **TCM Fact / Amount / Date Cross-Check**: **PASS — Closing Date, LPR %, Bidder TURs, and checked facts match source documents**")
+    return out
+
+
+def _check_tcm_header_and_quantities(tc_text: str, fin_text: str) -> list[str]:
+    out: list[str] = []
+    m_ver = re.search(r"Current Status\s+([^\t\n]+)\s+Version\s*:\s*(\d+)", tc_text)
+    if m_ver:
+        out.append(f"- **TCM Status**: `{m_ver.group(1).strip()}`, Version `{m_ver.group(2)}`")
+    m_noting = re.search(r"Latest Notings\s*\n([^\n]+)", tc_text)
+    if m_noting:
+        out.append(f"- **Latest Noting**: `{m_noting.group(1).strip()[:160]}`")
+
+    m_est = re.search(r"Estimated value \(Rs\.\)\s+(\d[\d,]*)", tc_text)
+    if m_est:
+        est_val = int(_parse_num(m_est.group(1)))
+        out.append(f"- **S.N.4 Estimated Value**: `Rs. {est_val:,}`")
+    m_cese_est = re.search(r"estimated value.*?corrected as\s*Rs\.?\s*([\d,]+)\s*\(([^)]+)\)", tc_text, re.I)
+    if m_cese_est:
+        out.append(f"- **Revised/Corrected Estimate Note**: `Rs. {m_cese_est.group(1)}` (`{m_cese_est.group(2)}`)")
+
+    # Sum consignee quantities from Section 3.1 ("...[Qty: X.XX Numbers]")
+    qtys = [float(x) for x in re.findall(r"\[Qty:\s*([\d.]+)\s*Numbers\]", tc_text)]
+    m_fin_qty = re.search(r"\|\s*\d+\s*/\s*Y\s*\|\s*([\d.]+)", fin_text)
+    fin_qty = float(m_fin_qty.group(1)) if m_fin_qty else None
+    if qtys:
+        total_q = round(sum(qtys), 2)
+        status = "MATCH" if (fin_qty is None or abs(total_q - fin_qty) < 0.01) else f"MISMATCH (FinTab={fin_qty})"
+        out.append(f"- **Consignee Qty Sum ({len(qtys)} consignees)**: `{total_q}` nos. — **{status}**")
+
+    m_split = re.search(r"entire tender quantity of\s*(\d+)\s*nos\.\s*\(stock-(\d+)\s*nos\.\s*and\s*NS-(\d+)\s*nos\.\)", tc_text, re.I)
+    if m_split:
+        t, s, ns = int(m_split.group(1)), int(m_split.group(2)), int(m_split.group(3))
+        ok = "MATCH" if s + ns == t else "MISMATCH"
+        out.append(f"- **Stock/NS Split**: Total `{t}` = Stock `{s}` + NS `{ns}` — **{ok}**")
+
+    m_opt = re.search(
+        r"supplied\s+only\s+(\d+)\s+nos\.\s+so\s+far.*?quantity\s+of\s+(\d+)\s+nos\.",
+        tc_text,
+        re.I | re.S,
+    )
+    if m_opt:
+        sup, ord_q = int(m_opt.group(1)), int(m_opt.group(2))
+        pct = round(sup / ord_q * 100.0, 1) if ord_q else 0.0
+        flag = (
+            " **⚠️ Stated in TCM — Verify against eOffice SPS / History Sheet by human review (delivery <50%)**"
+            if pct < 50.0
+            else " *(stated in TCM — verify against eOffice SPS)*"
+        )
+        out.append(f"- **30% Option Clause on Prior PO (TCM statement)**: `{sup}/{ord_q}` nos. supplied (`{pct}%`){flag}")
+
+    return out
+
+
+def _check_tcm_section8_draft_po(root: Path, tc_text: str, nit_text: str) -> list[str]:
+    """Check Section 8.0 (Draft PO / LOA Terms) in TCM for internal conflicts and contract-drafting risks."""
+    if not tc_text:
+        return []
+    m_s8 = re.search(r"(?:^|\n)\s*8\.0\b.*$", tc_text, re.S)
+    if not m_s8:
+        return []
+    sec8 = m_s8.group(0)
+    pre_s8 = tc_text[: m_s8.start()]
+    blocks = list(re.finditer(r"([^\n]{3,80}?)\s*-\s*\[Bid\s*Id\s*:\s*(\d+)\](.*?)(?=[^\n]{3,80}?\s*-\s*\[Bid\s*Id\s*:|\Z)", sec8, re.S | re.I))
+    if not blocks:
+        return []
+
+    issues: list[str] = []
+    tot_s8_qty = 0.0
+    has_insp_any = any(re.search(r"Place\s+of\s+Insp\b", b.group(3), re.I) for b in blocks)
+    for m_b in blocks:
+        firm_hdr = m_b.group(1).strip()
+        bid_id = m_b.group(2)
+        blk = m_b.group(3)
+        core_words = [w for w in re.findall(r"[A-Za-z0-9]{2,}", firm_hdr) if w.lower() not in ("m/s", "ms", "ltd", "pvt")][:2]
+        firm_tok = r"\s+".join(re.escape(w) for w in core_words) if len(core_words) >= 2 else re.escape(bid_id)
+        if re.search(r"\[Non-Severable\]", blk, re.I) and re.search(r"severable\s+contract", blk, re.I):
+            issues.append(f"`{bid_id}`: Severable vs Non-Severable conflict (`[Non-Severable]` header vs `severable contract` in Delivery Schedule)")
+        if re.search(r"Warranty\s*Period\b.{0,120}?Not\s*Specified", blk, re.I | re.S) and re.search(r"Warranty\s*Clause\b[^\n]*(?:300\s*GMT|months?|years?)", blk, re.I):
+            issues.append(f"`{bid_id}`: Warranty Period=`Not Specified` conflicts with Warranty Clause")
+        if has_insp_any and not re.search(r"Place\s+of\s+Insp\b", blk, re.I):
+            issues.append(f"`{bid_id}`: Place of Insp. missing in Section 8.0 Draft PO/Counter-Offer")
+        if re.search(r"Security\s*Money\b[^\n]*exempt", blk, re.I):
+            m_p5 = re.search(rf"(?:Discussion\s+of\s+offer\s+from|Offer\s+of)\s+M/s\.?[^\n]*{firm_tok}.*?(?=\n\s*5\.\d+|\n\s*6\.0|\Z)", pre_s8, re.I | re.S)
+            p5_blk = m_p5.group(0) if m_p5 else ""
+            sd_poor = bool(
+                (p5_blk and re.search(r"poor[\s-]+perform|unsatisfactory\s+performance|considered\s+only\s+for\s+50%|restrict(?:ed|ing)\s+[^\n.]*50%", p5_blk, re.I))
+                or re.search(rf"{firm_tok}[^\n.]*(?:poor[\s-]+perform|unsatisfactory\s+performance|considered\s+only\s+for\s+50%|restrict(?:ed|ing)\s+[^\n.]*50%)", pre_s8, re.I)
+            )
+            if sd_poor:
+                issues.append(f"`{bid_id}`: Exempted from Security Money despite poor-performance / 50% quantity restriction in TCM — Finance review required")
+        m_q = re.search(r"([\d,]+(?:\.\d+)?)\s*Numbers", blk, re.I)
+        if m_q:
+            q_val = _parse_num(m_q.group(1))
+            tot_s8_qty += q_val
+            m_pv = re.search(r"Purchase\s*Value\s*[:|\t]?\s*Rs\.?\s*([\d,]+\.\d{2})", blk, re.I)
+            m_br = re.search(r"Basic\s*Rate-\s*Rs\.?([\d,.]+).*?Freight\s*Charges-\s*Rs\.?([\d,.]+)", blk, re.I | re.S)
+            m_gst_s8 = re.search(r"GST-\s*GST\s*Extra\s*([\d.]+)%", blk, re.I)
+            if m_pv and m_br:
+                pv_val = _parse_num(m_pv.group(1))
+                calc_pv = q_val * (_parse_num(m_br.group(1)) + _parse_num(m_br.group(2))) * (1.0 + (float(m_gst_s8.group(1)) if m_gst_s8 else 18.0) / 100.0)
+                if abs(calc_pv - pv_val) > max(5.0, 0.001 * pv_val):
+                    issues.append(f"`{bid_id}`: Purchase Value `{pv_val:,.2f}` != calc `{calc_pv:,.2f}`")
+
+    if issues:
+        return [f"- **TCM Section 8.0 (Draft PO / LOA Terms)**: **⚠️ {len(issues)} DRAFTING RISK(S)** (checked `{len(blocks)}` vendor blocks, total Qty `{tot_s8_qty:,.0f}`) — {'; '.join(issues[:15])}"]
+    return [f"- **TCM Section 8.0 (Draft PO / LOA Terms)**: **PASS** — `{len(blocks)}` vendor blocks checked (total Qty `{tot_s8_qty:,.0f}`)"]
+
+
+def _verify_tcm_folio_references(root: Path, tc_text: str, eo_text: str) -> list[str]:
+    """Verify every F/... folio & date reference in TCM against eOffice TOC and correspondence PDF."""
+    corr_pdf = _find_eoffice_correspondence_pdf(root)
+    if not tc_text or not eo_text or not corr_pdf or not corr_pdf.is_file():
+        return []
+
+    cdoc = pymupdf.open(corr_pdf)
+    try:
+        n_pages = len(cdoc)
+        has_cov = 1 if (n_pages > 1 and "File No." in (cdoc[0].get_text("text") or "")) else 0
+    finally:
+        cdoc.close()
+
+    toc: list[tuple[int, int, str, str]] = []
+    for ln in eo_text.splitlines():
+        m = re.match(r"^\s*[EP]\s+([^\t\s]+)\s+(.+?)\s+(\d{2}/\d{2}/\d{2}\s+\d{2}:\d{2}\s+[AP]M)\s+(\d+)(?:-(\d+))?\b", ln)
+        if m:
+            s, e = int(m.group(4)), int(m.group(5) or m.group(4))
+            toc.append((s, e, re.sub(r"\s+", " ", m.group(2)).strip(), m.group(3)))
+    if not toc:
+        return []
+
+    seen: set[tuple[int, int]] = set()
+    total_refs = 0
+    matched_refs = 0
+    out_of_range: list[str] = []
+    irrelevant: list[str] = []
+    stale_notes: list[str] = []
+
+    stop_words = {
+        "the", "and", "for", "with", "that", "this", "from", "have", "has", "been", "submitted",
+        "uploaded", "agreed", "abide", "stated", "observed", "noted", "offer", "firm", "tender",
+        "dated", "document", "conditions", "clause", "declaration", "certificate", "local",
+    }
+
+    cur_section_ctx = ""
+    for ln in tc_text.splitlines():
+        s_ln = ln.strip()
+        if re.match(r"^(?:\d+\.\d+(?:\.\d+)?\s+|Discussion\s+of\s+offer\s+from\s+M/s|Offer\s+of\s+M/s)", s_ln, re.I):
+            cur_section_ctx = re.sub(r"\s+", " ", s_ln)[:140]
+        for m in re.finditer(r"\bF\s*/\s*(\d{1,5})(?:\s*-\s*(?:F\s*/\s*)?(\d{1,5}))?", ln):
+            f1 = int(m.group(1))
+            f2 = int(m.group(2)) if m.group(2) else f1
+            if (f1, f2) in seen:
+                continue
+            seen.add((f1, f2))
+            total_refs += 1
+            f_lbl = f"F/{f1}" if f1 == f2 else f"F/{f1}-{f2}"
+            ctx = re.sub(r"\s+", " ", ln).strip()
+
+            if f1 > n_pages or f2 > n_pages or f1 < 1:
+                clause_lbl = ctx.split("(")[0].strip()[:60]
+                out_of_range.append(
+                    f"`{f_lbl}` does not exist (file has `{n_pages}` pp.) — cited under `{clause_lbl}` (likely typo for `F/{str(f1)[:3]}`)"
+                )
+                continue
+
+            matched_toc = [t for t in toc if t[0] <= f1 <= t[1] or (f1 <= t[0] <= f2)]
+            if not matched_toc:
+                irrelevant.append(f"[{f_lbl}]({corr_pdf.name}#page={f1 + has_cov}) not found in eOffice TOC (cited under `{ctx[:55]}`)")
+                continue
+
+            subj_all = " ".join(t[2] for t in matched_toc).lower()
+            # Relevance check: check firm/PO/key nouns against TOC subject
+            ctx_low = (cur_section_ctx + " " + ctx).lower()
+            # Map common TCM terms to TOC subjects
+            is_relevant = False
+            if ("tender schedule" in subj_all or re.search(r"\bnit\b", subj_all)) and any(
+                k in ctx_low
+                for k in (
+                    "payment", "option", "governing", "for ", "public procurement", "land border",
+                    "split", "inspection", "failure", "responsiveness", "warranty", "eligibility",
+                    "statutory", "pvc", "fall clause", "jurisdiction", "price variation", "allied",
+                    "sister", "mse", "local content", "class-i", "delivery", "corrigendum",
+                    "special condition", "rate contract", "gst", "bid securing", "make in india",
+                    "rdso", "guarantee",
+                )
+            ):
+                is_relevant = True
+            elif ("emd" in subj_all and ("tdc" in ctx_low or "emd" in ctx_low)):
+                is_relevant = True
+            elif ("sps, fin bid, techno bid" in subj_all or "techno commercial" in subj_all or "techno-commercial" in subj_all) and any(
+                k in ctx_low for k in ("tabulation", "uvam", "vendor", "emd", "mse", "approved", "bid securing", "validity", "for condition", "payment", "rate", "offer", "l1", "l2")
+            ):
+                is_relevant = True
+            elif (
+                ("qws" in subj_all and "quantity" in ctx_low)
+                or ("ns indent" in subj_all and "non stock" in ctx_low)
+                or ("finance vetting of estimates" in subj_all and (bool(re.search(r"\b[a-z]{2}-\d{4,}", ctx_low)) or "estimate" in ctx_low or "sanction" in ctx_low))
+                or ("ca certificate" in subj_all and "local content" in ctx_low)
+                or (any(k in subj_all for k in ("rdso vd", "vendor directory", "uvam")) and any(k in ctx_low for k in ("rdso", "uvam", "approved", "developmental", "capacity", "vendor", "allied")))
+                or (any(k in subj_all for k in ("udyam", "udin")) and any(k in ctx_low for k in ("udyam", "mse", "udin", "local content", "ca ")))
+                or (any(k in subj_all for k in ("clarification", "online letter", "fresh")) and any(k in ctx_low for k in ("clarification", "fresh", "udin", "local content", "letter")))
+                or ("vendor performance" in subj_all and any(k in ctx_low for k in ("performance", "supply", "po", "delivery", "offer")))
+                or ("pvc" in subj_all and any(k in ctx_low for k in ("pvc", "price variation", "index")))
+                or (any(k in subj_all for k in ("cn/ms", "cn/ers", "dy.ce/ts", "cte", "requirement")) and any(k in ctx_low for k in ("requirement", "cn/", "qty", "quantity", "ers", "tvc", "ms", "rate", "freight")))
+                or (any(k in subj_all for k in ("lpr", "reference po", "purchase order", "zonal po")) and any(k in ctx_low for k in ("lpr", "rate", "rs.", "po ", "dated", "zonal")))
+            ):
+                is_relevant = True
+            elif any(
+                w in subj_all
+                for w in re.findall(r"[a-z0-9]{2,}", ctx_low)
+                if (len(w) >= 4 or w in {"ers", "tvc", "goc", "ms", "tbm", "pvc", "nit", "lpr", "sr", "ner", "scr", "ncr"})
+                and w not in stop_words
+            ):
+                is_relevant = True
+            elif any(k in ctx_low for k in ("uydam", "udyam", "udin", "land border", "local content", "deviations", "technical remarks", "responsiveness")):
+                # Individual firm offer sub-pages inside firm's offer TOC range
+                if "m/s" in subj_all or "offer" in subj_all:
+                    is_relevant = True
+
+            # Date check for explicit PO/indent dates if TOC carries a date token
+            m_po_dt = re.search(r"dated\s*(\d{2})\.(\d{2})\.(\d{2,4})", ctx_low)
+            if m_po_dt:
+                dd, mm, yy = m_po_dt.group(1), m_po_dt.group(2), m_po_dt.group(3)
+                d_tok = f"{dd}{mm}{yy[-2:]}"
+                d_dot2 = f"{dd}.{mm}.{yy[-2:]}"
+                d_dot4 = f"{dd}.{mm}.20{yy[-2:]}"
+                if re.search(r"\d{6}|\d{2}\.\d{2}\.\d{2,4}", subj_all) and not any(t in subj_all for t in (d_tok, d_dot2, d_dot4)):
+                    irrelevant.append(
+                        f"[{f_lbl}]({corr_pdf.name}#page={f1 + has_cov}) date mismatch: TCM states `{m_po_dt.group(0)}`, eOffice TOC states `{matched_toc[0][2]}`"
+                    )
+                    continue
+
+            if not is_relevant:
+                irrelevant.append(
+                    f"[{f_lbl}]({corr_pdf.name}#page={f1 + has_cov}) — TCM cites for `{ctx.split(':')[0].strip()[:45]}`, "
+                    f"but eOffice TOC labels it `{matched_toc[0][2]}`"
+                )
+                continue
+
+            matched_refs += 1
+            if "history sheet" in subj_all:
+                m_hs_dt = re.search(r"(\d{2})(\d{2})(20\d{2})", subj_all)
+                if m_hs_dt:
+                    cur_hs_d = f"{m_hs_dt.group(3)}{m_hs_dt.group(2)}{m_hs_dt.group(1)}"
+                    newer_hs = []
+                    for t in toc:
+                        if "history sheet" not in t[2].lower():
+                            continue
+                        m_n_dt = re.search(r"(\d{2})(\d{2})(20\d{2})", t[2])
+                        if m_n_dt:
+                            cand_d = f"{m_n_dt.group(3)}{m_n_dt.group(2)}{m_n_dt.group(1)}"
+                            if cand_d > cur_hs_d:
+                                newer_hs.append((cand_d, m_n_dt, t))
+                    if newer_hs:
+                        _, m_n_dt, (ns, ne, nsubj, _) = max(newer_hs, key=lambda x: x[0])
+                        stale_notes.append(
+                            f"TCM cites older `{m_hs_dt.group(1)}.{m_hs_dt.group(2)}.{m_hs_dt.group(3)}` sheet ([{f_lbl}]({corr_pdf.name}#page={f1 + has_cov})); "
+                            f"updated `{m_n_dt.group(1)}.{m_n_dt.group(2)}.{m_n_dt.group(3)}` sheet is at [{nsubj} (F/{ns}-{ne})]({corr_pdf.name}#page={ns + has_cov})"
+                        )
+
+    if not total_refs:
+        return []
+
+    issues = len(out_of_range) + len(irrelevant)
+    status = f"**⚠️ {issues} ISSUE(S)**" if issues else "**PASS**"
+    parts = [f"{status} — `{matched_refs}/{total_refs}` `F/...` citations verified against eOffice TOC & page count"]
+    if out_of_range:
+        parts.append(f"  - ⚠️ **Typo / Missing Folio**: {'; '.join(out_of_range)}")
+    if irrelevant:
+        parts.append(f"  - ⚠️ **Relevance / Date Mismatch**: {'; '.join(irrelevant[:5])}")
+    if stale_notes:
+        parts.append(f"  - ℹ️ **Newer History Sheet Available**: {'; '.join(stale_notes)}")
+    return [f"- **TCM Folio Linkages & Relevance**: {parts[0]}", *parts[1:]]
+

@@ -1,0 +1,284 @@
+"""Shared constants, cache, and low-level helpers for tender_audit checks."""
+
+from __future__ import annotations
+
+import difflib
+import html as _html
+import json
+import re
+import urllib.request
+from collections import defaultdict
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import Any
+from urllib.parse import quote, urlparse
+
+import pymupdf
+import pytesseract
+from PIL import Image
+
+_RUN_CACHE: dict[str, Any] = {}
+
+
+def clear_run_cache() -> None:
+    """Clear per-run memoization cache."""
+    _RUN_CACHE.clear()
+
+
+_BIDDER_DOC_KEYWORDS = re.compile(
+    r"(local|ca|makeinindia|mii|udyam|uddam|msme|uvam|approval|prototype|commercialterms|[-_]lc|self_decla|udin|cert|document|delcer|inspect)",
+    re.IGNORECASE,
+)
+
+
+_LC_DOC_SUBSTRS = ("local", "ca", "makeinindia", "mii", "-lc", "_lc", "self_decla", "udin", "cert", "document", "delcer")
+
+
+_OFFICIAL_UDYAM_HOSTS = frozenset({"udyamregistration.gov.in", "www.udyamregistration.gov.in"})
+
+
+_IREPS_SIG_RE = re.compile(
+    r"(?:page\s+\d+\s+of\s+\d+|Digitally\s+signed\s+by\b.*?Signature\s+Not\s+Verified|Reason:\s*IREPS-CRIS|Location:\s*New\s*Delhi)",
+    re.IGNORECASE | re.DOTALL,
+)
+
+
+_FIRM_STOP_WORDS = frozenset(
+    {"M", "S", "MS", "PRIVATE", "PVT", "LIMITED", "LTD", "LLP", "COMPANY", "CO", "INDIA", "AND"}
+)
+
+
+def _fmt_rate(val: float) -> str:
+    """Format unit rate: >=1000 as ,.0f (if whole) or ,.2f; <1000 with 2-4 significant decimals."""
+    if abs(val) >= 1000:
+        return f"{val:,.0f}" if abs(val - round(val)) < 1e-6 else f"{val:,.2f}"
+    s = f"{val:.4f}".rstrip("0")
+    if "." in s:
+        int_p, dec_p = s.split(".", 1)
+        if len(dec_p) < 2:
+            dec_p = dec_p.ljust(2, "0")
+        return f"{int_p}.{dec_p}"
+    return f"{s}.00"
+
+
+def _firm_name_matches(bidder_name: str, target_text: str, is_short_name: bool = False) -> bool:
+    """Verify whether a certificate's enterprise name or body text belongs to the bidder."""
+    bt = _core_firm_tokens(bidder_name.split("-")[0])
+    if not bt:
+        return False
+    if is_short_name:
+        tt = _core_firm_tokens(target_text)
+        if not tt:
+            return False
+        ratio = difflib.SequenceMatcher(None, " ".join(bt), " ".join(tt)).ratio()
+        overlap = len(set(bt) & set(tt)) / len(set(bt))
+        return ratio >= 0.78 or overlap >= 0.8
+    txt_norm = re.sub(r"[^A-Z0-9]+", " ", target_text.upper())
+    if "".join(bt) in txt_norm.replace(" ", ""):
+        return True
+    present = sum(1 for t in bt if re.search(rf"\b{re.escape(t)}\b", txt_norm))
+    if present / len(bt) >= 0.8:
+        return True
+    best = 0.0
+    for ln in target_text.splitlines():
+        lt = _core_firm_tokens(ln)
+        if lt:
+            r = difflib.SequenceMatcher(None, " ".join(bt), " ".join(lt)).ratio()
+            if r > best:
+                best = r
+    return best >= 0.78
+
+
+def _find_eoffice_correspondence_pdf(root: Path) -> Path | None:
+    """Prefer separate eoffice_correspondence.pdf (1:1 folio numbers), fallback to eoffice_complete_file.pdf."""
+    for name in ("eoffice_correspondence.pdf", "eoffice_complete_file.pdf"):
+        p = root / name
+        if p.is_file() and p.stat().st_size > 0:
+            return p
+    return None
+
+
+def _extract_nit_clauses(clean_text: str) -> list[tuple[str, str, str]]:
+    """Extract (section_name, clause_no, clause_text) tuples from cleaned NIT markdown."""
+    section = "HEADER"
+    clauses: list[tuple[str, str, str]] = []
+    cur_no = ""
+    cur_parts: list[str] = []
+
+    section_re = re.compile(
+        r"^(?:#{1,3}\s*\*{0,2})?(?:\d+\.\s*)?"
+        r"(ELIGIBILITY CONDITIONS|Special Eligibility Criteria|COMPLIANCE CONDITIONS|Check List|"
+        r"Commercial-Compliance|General Instructions|Other Conditions|Special Conditions|"
+        r"Technical-Compliances|DOCUMENTS ATTACHED WITH TENDER|RESPONSIVENESS|T AND C|"
+        r"Bidder Certifications?)\b",
+        re.I,
+    )
+    row_start_re = re.compile(r"^\|?\s*(\d{1,2})\s*(?:\||\s)\s*(.+)$")
+
+    def flush() -> None:
+        nonlocal cur_no, cur_parts
+        if cur_no and cur_parts:
+            text = re.sub(r"\s+", " ", " ".join(cur_parts)).strip(" |")
+            if len(text) > 12:
+                clauses.append((section, cur_no, text))
+        cur_no = ""
+        cur_parts = []
+
+    for line in clean_text.splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        m_sec = section_re.search(s.replace("*", ""))
+        if m_sec and len(s) < 90:
+            flush()
+            section = m_sec.group(1).strip()
+            continue
+        # Skip boilerplate table header lines
+        if re.match(r"^\|?\s*\*?\*?S\.No\*?\*?", s, re.I):
+            continue
+        m_row = row_start_re.match(s)
+        if m_row and section not in ("HEADER", "DOCUMENTS ATTACHED WITH TENDER"):
+            num = m_row.group(1)
+            rest = m_row.group(2).replace("|", " ").strip()
+            # Avoid false positives on standalone numbers/dates
+            if int(num) <= 30 and not re.match(r"^(of|numbers|nos|months|days|%)\b", rest, re.I):
+                flush()
+                cur_no = num
+                cur_parts = [rest]
+                continue
+        if cur_no:
+            cleaned = s.replace("|", " ").strip()
+            if cleaned:
+                cur_parts.append(cleaned)
+    flush()
+    return clauses
+
+
+def _clean_nit_text(nit_text: str) -> str:
+    """Strip PDF page headers/footers and markdown table noise from extracted NIT text."""
+    lines: list[str] = []
+    for raw in nit_text.splitlines():
+        s = raw.strip()
+        if not s:
+            lines.append("")
+            continue
+        if re.match(r"^(<!--\s*Page\s+\d+\s*-->|Page\s+\d+\s+of\s+\d+|Run Date/Time:|STORES/SOUTHERN RLY TENDER DOCUMENT|\*\*Tender No:\*\*|\*\*Closing Date/Time:\*\*)", s, re.I):
+            continue
+        s = s.replace("<br>", " ").replace("~~", "")
+        if re.match(r"^\|[-\s|]+\|$", s):
+            continue
+        lines.append(s)
+    return "\n".join(lines)
+
+
+def _core_firm_tokens(s: str) -> list[str]:
+    s = re.sub(r"\bM\s*/\s*S\.?\b", " ", s, flags=re.I).replace("&", " ")
+    toks = re.findall(r"[A-Z0-9]+", s.upper())
+    out = [t for t in toks if t not in _FIRM_STOP_WORDS and len(t) >= 2]
+    return out or [t for t in toks if t not in _FIRM_STOP_WORDS]
+
+
+def _parse_num(s: str) -> float:
+    return float(s.replace(",", "").strip())
+
+
+def _extract_nit_pl(plain_nit: str) -> str:
+    """Extract 8-to-12 digit PL / Unified PL (UPL) code from cleaned NIT text."""
+    m_lbl = re.search(r"(?:Item\s*Code|PL\s*No\.?)\s*[:|]?\s*(\d{8,12})\b", plain_nit, re.I)
+    if m_lbl:
+        return m_lbl.group(1)
+    m_fb = re.search(r"\b(\d{8,12})\b", plain_nit)
+    return m_fb.group(1) if m_fb else ""
+
+
+def _extract_pdf_cached(pdf_path: Path, cache_dir: Path, bid_id: str) -> str:
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    cached = cache_dir / f"{bid_id}_{pdf_path.stem}.md"
+    if cached.is_file() and cached.stat().st_size > 200:
+        c_txt = cached.read_text(encoding="utf-8", errors="replace")
+        pages = re.split(r"<!--\s*Page\s+\d+\s*-->", c_txt)[1:] or [c_txt]
+        needs_reocr = any(
+            ("IREPS-CRIS" in p or "Signature Not" in p) and len(_IREPS_SIG_RE.sub("", p).strip()) < 50
+            for p in pages
+        )
+        if not needs_reocr and len(_IREPS_SIG_RE.sub("", c_txt).strip()) >= 50:
+            return c_txt
+
+    doc = pymupdf.open(pdf_path)
+    parts: list[str] = []
+    try:
+        for i, page in enumerate(doc):
+            t = (page.get_text("text") or "").strip()
+            t_clean = _IREPS_SIG_RE.sub("", t).strip()
+            if len(t_clean) < 50:
+                pix = page.get_pixmap(dpi=200)
+                img = Image.frombytes("RGBA" if pix.alpha else "RGB", [pix.width, pix.height], pix.samples)
+                t = (pytesseract.image_to_string(img) or "").strip()
+            parts.append(f"<!-- Page {i + 1} -->\n{t}")
+    finally:
+        doc.close()
+    text = "\n\n".join(parts) + "\n"
+    cached.write_text(text, encoding="utf-8")
+    return text
+
+
+def _read(path: Path | None) -> str:
+    return path.read_text(encoding="utf-8", errors="replace") if path and path.is_file() else ""
+
+
+def _extract_udin(txt: str) -> str | None:
+    """Extract an 18-char ICAI/ICMAI UDIN (tolerating OCR spaces) or 16-20 char fallback."""
+    m = re.search(r"UDIN[:\s-]*([0-9]{2}[0-9A-Z]{6}(?:\s*[0-9A-Z]){10})", txt, re.I) or re.search(
+        r"UDIN[:\s-]*([0-9A-Z]{16,20})", txt, re.I
+    )
+    return re.sub(r"\s+", "", m.group(1)).upper() if m else None
+
+
+def _find_file(root: Path, names: list[str], prefix: str | None = None) -> Path | None:
+    extracted = root / "_extracted"
+    for name in names:
+        for base in (root, extracted):
+            p = base / name
+            if p.is_file():
+                return p
+    if prefix and extracted.is_dir():
+        for p in sorted(extracted.glob("*.md")):
+            if p.name.lower().startswith(prefix.lower()):
+                return p
+    return None
+
+
+def _find_common_docs_dir(root: Path) -> Path | None:
+    """Locate shared _common_docs directory (sibling of tender folder or ~/tenders/_common_docs)."""
+    for candidate in (root.parent / "_common_docs", Path("~/tenders/_common_docs").expanduser()):
+        if candidate.is_dir():
+            return candidate
+    return None
+
+
+def _ireps_doc_url_map(root: Path) -> dict[tuple[str, str], str]:
+    """Map (bid_id, local_pdf_filename) -> direct IREPS download URL from tabulation HTML."""
+    url_map: dict[tuple[str, str], str] = {}
+    for name in ("ireps_tech_tabulation.html", "ireps_fin_tabulation.html"):
+        hp = root / name
+        if not hp.is_file():
+            continue
+        html = hp.read_text(encoding="utf-8", errors="replace")
+        bm = re.search(
+            r"""function\s+downloadBidderDoc[^}]*?['"](/(?:ireps|epsn|epsr)/[^'"]+)['"]""",
+            html,
+            re.S,
+        )
+        if not bm:
+            continue
+        base_prefix = bm.group(1).rstrip("/")
+        for bid_id, doc_id, fname in re.findall(
+            r"""downloadBidderDoc\(\s*['"]([^'"]+)['"]\s*,\s*['"]([^'"]+)['"]\s*,\s*['"]([^'"]+)['"]\s*\)""",
+            html,
+        ):
+            safe_fname = re.sub(r"[^A-Za-z0-9._-]", "_", fname)
+            url_map[(bid_id, f"{doc_id}-{safe_fname}")] = (
+                f"https://www.ireps.gov.in{base_prefix}/{bid_id}/{doc_id}-{quote(fname, safe='._-()')}"
+            )
+    return url_map
+
