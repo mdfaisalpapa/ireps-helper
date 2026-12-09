@@ -62,6 +62,26 @@ class TestUnitHelpers(unittest.TestCase):
         self.assertTrue(res_bad and "⚠️" in res_bad[0])
         self.assertIn("03255635A", res_bad[0])
 
+    def test_pvc_po_pdf_crosscheck(self) -> None:
+        tc = "SR PO No. 03265469202523 dated 28-JUN-26\nP1 = (78.25/100) X [20 + (46 X 28126/23783) + (14 X 105.9/107.3) + (10 X 153.2/149.9) + (10 X 105.2/111)] P1 = 84.4435"
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            with mock.patch("tender_audit.ireps_po.download_po_pdf", return_value={"status": "cached", "path": "x.pdf"}), \
+                 mock.patch("tender_audit.ireps_po.parse_po_pdf_rates", return_value={"basic_rate": 78.25}):
+                r_ok = checks._check_tcm_pvc_updation_math(tc, "", tender_dir=tdir)
+                self.assertIn("1/1` PO PDFs verified", r_ok[0])
+                self.assertIn("PASS", r_ok[0])
+
+            with mock.patch("tender_audit.ireps_po.download_po_pdf", return_value={"status": "cached", "path": "x.pdf"}), \
+                 mock.patch("tender_audit.ireps_po.parse_po_pdf_rates", return_value={"basic_rate": 80.00}):
+                r_bad = checks._check_tcm_pvc_updation_math(tc, "", tender_dir=tdir)
+                self.assertIn("⚠️", r_bad[0])
+                self.assertIn("80.0", r_bad[0])
+
+            with mock.patch("tender_audit.ireps_po.download_po_pdf", return_value={"status": "not_found", "path": ""}):
+                r_nf = checks._check_tcm_pvc_updation_math(tc, "", tender_dir=tdir)
+                self.assertIn("0/1` PO PDFs verified", r_nf[0])
+
     def test_split_ratio_math(self) -> None:
         ok_tc = "SPLIT CLAUSE\n1) L2 = (9/(9+6+4) x 100) = 47.37%\n50% of 8,96,240 = 4,48,120\n597494 + 268872 = 8,66,366 numbers\n25% on NPQ i.e. 18,92,000 = 4,73,000"
         res_ok = checks._check_tcm_split_ratio_math(ok_tc, "")
@@ -98,6 +118,7 @@ class TestIntegrationTenders(unittest.TestCase):
             self.assertIn("QR ✅", row, f"Expected QR ✅ for {bid}")
         self.assertIn("TCM Section 6.2 PVC Updation Math", md)
         self.assertIn("`3` eqs, `3` comparison row(s)", md)
+        self.assertIn("PO PDFs verified", md)
         self.assertIn("03255635A", md)
         self.assertNotIn("0.8230", md)
         self.assertNotIn("0.7889", md)

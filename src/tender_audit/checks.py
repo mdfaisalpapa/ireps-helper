@@ -337,7 +337,7 @@ def build_verified_facts(root: Path) -> Path:
         *_check_tcm_header_and_quantities(tc_text, fin_text),
         *_check_nit_vs_tcm(nit_text, tc_text),
         *_check_tcm_accuracy_vs_sources(root, tc_text, fin_text, tech_md, nit_text),
-        *_check_tcm_pvc_updation_math(tc_text, fin_text),
+        *_check_tcm_pvc_updation_math(tc_text, fin_text, tender_dir=root),
         *_check_tcm_split_ratio_math(tc_text, fin_text),
         *_verify_tcm_folio_references(root, tc_text, eo_text),
         *_check_tcm_section8_draft_po(root, tc_text, nit_text),

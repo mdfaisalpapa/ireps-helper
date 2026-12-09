@@ -81,6 +81,25 @@ class TestIrepsPo(unittest.TestCase):
             self.assertEqual(res["year"], 2027)
             self.assertEqual(len(calls), 3)
 
+    def test_parse_po_pdf_text(self) -> None:
+        sample = (
+            "P.O.No.: 26265053102754 dated 14-AUG-26\n"
+            "Tender No.26265053A opened on 08/06/26\n"
+            "Total Order Value: Rs.2,70,86,648.42\n"
+            "Item Qty : 278916 Nos.\n"
+            "Basic Rate: Rs. 82.30\n"
+            "Freight: NIL\n"
+            "GST @ 18 %\n"
+        )
+        parsed = ireps_po.parse_po_pdf_text(sample)
+        self.assertEqual(parsed["po_no"], "26265053102754")
+        self.assertEqual(parsed["tender_no"], "26265053A")
+        self.assertEqual(parsed["tender_open_date"], "08/06/2026")
+        self.assertEqual(parsed["basic_rate"], 82.30)
+        self.assertEqual(parsed["freight"], 0.0)
+        self.assertEqual(parsed["gst_pct"], 18.0)
+        self.assertAlmostEqual(parsed["all_in_rate"], 97.114, places=3)
+
 
 if __name__ == "__main__":
     unittest.main()

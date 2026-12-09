@@ -958,7 +958,7 @@ def _verify_tcm_folio_references(root: Path, tc_text: str, eo_text: str) -> list
 
 
 
-def _check_tcm_pvc_updation_math(tc_text: str, fin_text: str) -> list[str]:
+def _check_tcm_pvc_updation_math(tc_text: str, fin_text: str, tender_dir: Path | None = None) -> list[str]:
     """Deterministically verify Section 6.2 PVC updation equations and comparison % in TCM."""
     if not tc_text or not re.search(r"P1\s*=|UPDATION\s+OF.*BASIC", tc_text, re.I):
         return []
@@ -1030,6 +1030,40 @@ def _check_tcm_pvc_updation_math(tc_text: str, fin_text: str) -> list[str]:
             if dir_lbl != expected_dir:
                 mismatches.append(f"PVC table direction: `{dir_lbl}` != `{expected_dir}`")
 
+    po_checked = 0
+    po_total = 0
+    po_open_dates: dict[str, str] = {}
+    if tender_dir is not None:
+        from tender_audit import ireps_po
+
+        seen_pos: set[str] = set()
+        for m in matches:
+            p0 = float(m.group(1))
+            ctx_pre = norm[max(0, m.start() - 900) : m.start() + 300]
+            m_po_ref = re.search(r"\b(\d{14})\b", ctx_pre)
+            if not m_po_ref:
+                continue
+            po_no = m_po_ref.group(1)
+            if po_no in seen_pos:
+                continue
+            seen_pos.add(po_no)
+            po_total += 1
+            m_rly = re.search(r"\b(SR|NER|SCR|WR|CR|ER|NR|NFR|SER|ECOR|ECR|NCR|NWR|SECR|SWR|WCR)\b", ctx_pre)
+            rly = m_rly.group(1) if m_rly else None
+            m_dt = re.search(rf"{po_no}[^\d]{{0,15}}(?:dt\.?|dated)\s*([0-9A-Za-z.-]+)", ctx_pre, re.I)
+            po_dt = m_dt.group(1).strip(".") if m_dt else None
+            try:
+                res = ireps_po.download_po_pdf(po_no, cache_dir=tender_dir / "_ireps_po_cache", rly_code=rly, po_date=po_dt)
+                if res["status"] in ("downloaded", "cached") and res["path"]:
+                    parsed_po = ireps_po.parse_po_pdf_rates(res["path"])
+                    po_checked += 1
+                    if parsed_po.get("basic_rate") is not None and abs(parsed_po["basic_rate"] - p0) > 0.02:
+                        mismatches.append(f"PO `{po_no}`: PDF Basic `{parsed_po['basic_rate']}` != TCM P0 `{p0}`")
+                    if parsed_po.get("tender_no") and parsed_po.get("tender_open_date"):
+                        po_open_dates[parsed_po["tender_no"]] = parsed_po["tender_open_date"]
+            except Exception:
+                pass
+
     # Check reference tender opening date consistency
     ref_dates: dict[str, set[str]] = {}
     for m_rd in re.finditer(r"\b([0-9]{7,8}[A-Z]?)\b[^\n]{0,40}?opened\s+on\s+(\d{2})[./](\d{2})[./](\d{2,4})", tc_text, re.I):
@@ -1040,14 +1074,20 @@ def _check_tcm_pvc_updation_math(tc_text: str, fin_text: str) -> list[str]:
         ref_dates.setdefault(tno, set()).add(dt_norm)
     for tno, dts in ref_dates.items():
         if len(dts) > 1:
-            mismatches.append(f"Ref tender `{tno}` cited with conflicting opening dates: {', '.join(sorted(dts))}")
+            po_conf = f" (PO PDF confirms `{po_open_dates[tno]}`)" if tno in po_open_dates else ""
+            mismatches.append(f"Ref tender `{tno}` cited with conflicting opening dates: {', '.join(sorted(dts))}{po_conf}")
 
     if not checked:
         return []
-    comp_lbl = f", `{comp_rows}` comparison row(s)" if comp_rows else ""
+    parts_lbl = [f"`{checked}` eqs"]
+    if comp_rows:
+        parts_lbl.append(f"`{comp_rows}` comparison row(s)")
+    if po_total:
+        parts_lbl.append(f"`{po_checked}/{po_total}` PO PDFs verified")
+    lbl_str = ", ".join(parts_lbl)
     if mismatches:
-        return [f"- **TCM Section 6.2 PVC Updation Math**: **⚠️ {len(mismatches)} ISSUE(S)** (`{checked}` eqs{comp_lbl}) — {'; '.join(mismatches[:4])}"]
-    return [f"- **TCM Section 6.2 PVC Updation Math**: **PASS — Verified `{checked}/{checked}` PVC updation equation(s){comp_lbl}**"]
+        return [f"- **TCM Section 6.2 PVC Updation Math**: **⚠️ {len(mismatches)} ISSUE(S)** ({lbl_str}) — {'; '.join(mismatches[:4])}"]
+    return [f"- **TCM Section 6.2 PVC Updation Math**: **PASS — Verified `{checked}/{checked}` PVC updation equation(s)** ({lbl_str})"]
 
 
 def _check_tcm_split_ratio_math(tc_text: str, fin_text: str) -> list[str]:

@@ -268,3 +268,76 @@ def download_po_pdf(
         "sha256": "",
         "error": last_err,
     }
+
+
+def parse_po_pdf_text(text: str) -> dict[str, Any]:
+    """Parse structured PO fields (po_no, po_date, tender_no, tender_open_date, basic_rate, freight, gst_pct, all_in_rate, qty) from text."""
+    out: dict[str, Any] = {
+        "po_no": None,
+        "po_date": None,
+        "tender_no": None,
+        "tender_open_date": None,
+        "basic_rate": None,
+        "freight": None,
+        "gst_pct": None,
+        "all_in_rate": None,
+        "qty": None,
+    }
+    if not text:
+        return out
+
+    m_po = re.search(r"P\.?O\.?\s*No\.?\s*[:.]?\s*(\d{12,16})(?:\s+dated\s+([0-9A-Za-z/-]+))?", text, re.I)
+    if m_po:
+        out["po_no"] = m_po.group(1).strip()
+        if m_po.group(2):
+            out["po_date"] = m_po.group(2).strip()
+
+    m_tnd = re.search(r"Tender\s*No\.?\s*[:.]?\s*([A-Z0-9/-]+?)\s+opened\s+on\s+(\d{2})[./](\d{2})[./](\d{2,4})", text, re.I)
+    if m_tnd:
+        out["tender_no"] = m_tnd.group(1).strip()
+        yy = m_tnd.group(4)
+        yr = yy if len(yy) == 4 else f"20{yy}"
+        out["tender_open_date"] = f"{m_tnd.group(2)}/{m_tnd.group(3)}/{yr}"
+
+    m_basic = re.search(r"Basic\s*Rate\s*[:.]?\s*Rs\.?\s*([\d,]+(?:\.\d+)?)", text, re.I)
+    if m_basic:
+        out["basic_rate"] = float(m_basic.group(1).replace(",", ""))
+
+    m_fr = re.search(r"Freight\s*[:\-\n]\s*(?:Rs\.?\s*([\d,]+(?:\.\d+)?)|NIL|Free\s+delivery|Included)", text, re.I)
+    if m_fr:
+        out["freight"] = float(m_fr.group(1).replace(",", "")) if m_fr.group(1) else 0.0
+
+    m_gst = re.search(r"GST\s*@?\s*(\d{1,2}(?:\.\d+)?)\s*%?", text, re.I)
+    if m_gst:
+        out["gst_pct"] = float(m_gst.group(1))
+
+    m_qty = re.search(r"(?:Item\s*Qty|Total\s*Qty|Quantity)\s*[:.]?\s*([\d,]+(?:\.\d+)?)\s*Nos?", text, re.I)
+    if m_qty:
+        out["qty"] = float(m_qty.group(1).replace(",", ""))
+
+    m_val = re.search(r"Total\s*Order\s*Value\s*[:.]?\s*Rs\.?\s*([\d,]+(?:\.\d+)?)", text, re.I)
+    if m_val and out["qty"] and out["qty"] > 0:
+        tot_v = float(m_val.group(1).replace(",", ""))
+        out["all_in_rate"] = round(tot_v / out["qty"], 4)
+    elif out["basic_rate"] is not None and out["gst_pct"] is not None:
+        fr_v = out["freight"] or 0.0
+        out["all_in_rate"] = round((out["basic_rate"] + fr_v) * (1.0 + out["gst_pct"] / 100.0), 4)
+
+    if out["freight"] is None and out["all_in_rate"] and out["basic_rate"] and out["gst_pct"] is not None:
+        implied_fr = (out["all_in_rate"] / (1.0 + out["gst_pct"] / 100.0)) - out["basic_rate"]
+        out["freight"] = round(max(0.0, implied_fr), 2)
+
+    return out
+
+
+def parse_po_pdf_rates(pdf_path: str | Path) -> dict[str, Any]:
+    """Extract text from a signed IREPS PO PDF using pymupdf and parse structured rate fields."""
+    import pymupdf
+
+    p = Path(pdf_path).expanduser().resolve()
+    doc = pymupdf.open(p)
+    try:
+        txt = "\n".join(pg.get_text("text") or "" for pg in doc[:3])
+    finally:
+        doc.close()
+    return parse_po_pdf_text(txt)
