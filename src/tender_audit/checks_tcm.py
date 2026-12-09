@@ -987,18 +987,51 @@ def _check_tcm_pvc_updation_math(tc_text: str, fin_text: str) -> list[str]:
             mismatches.append(f"P0={p0}: weight sum `{w_sum:.2f}` != `100`")
         factor = fixed + sum(float(w) * (float(n) / float(d)) for w, n, d in terms if float(d) > 0)
         calc_p1 = (p0 / 100.0) * factor
-        tail = norm[m.end() : m.end() + 300]
-        m_st = re.search(r"(?:P1\s*=|BASIC\s*RATE\s*(?:IS|Rs\.?))\s*([\d.]+)", tail, re.I)
+        tail = norm[m.end() : m.end() + 450]
+        m_st = re.search(
+            r"(?:P1\s*=\s*(?:[\d.]+\s*[xX×]\s*[\d.]+\s*=\s*)?|BASIC\s*RATE\s*(?:IS|Rs\.?)\s*)([\d.]+)(?!\s*[xX×*/+\[])",
+            tail,
+            re.I,
+        )
         if m_st:
             stated_p1 = float(m_st.group(1))
             if abs(calc_p1 - stated_p1) > 0.02:
                 mismatches.append(f"P0={p0}: calc P1 `{calc_p1:.4f}` != stated `{stated_p1:.4f}`")
 
+    # Check comparison table % rows: Updated AIC ... Present AIC ... X% LOWER/HIGHER
+    comp_rows = 0
+    for m_c in re.finditer(
+        r"Updated[^\n]{0,60}?([\d,]+\.\d{2,4})[^\n]{0,80}?Present[^\n]{0,60}?([\d,]+\.\d{2,4})[^\n]{0,60}?([\d.]+)\s*%\s*(?:LOWER|HIGHER)",
+        tc_text,
+        re.I,
+    ):
+        comp_rows += 1
+        upd_aic = _parse_num(m_c.group(1))
+        pres_aic = _parse_num(m_c.group(2))
+        claimed_pct = float(m_c.group(3))
+        if upd_aic > 0:
+            calc_pct = abs(pres_aic - upd_aic) / upd_aic * 100.0
+            if abs(calc_pct - claimed_pct) > 0.05:
+                mismatches.append(f"PVC table %: calc `{calc_pct:.2f}%` != stated `{claimed_pct:.2f}%`")
+
+    # Check reference tender opening date consistency
+    ref_dates: dict[str, set[str]] = {}
+    for m_rd in re.finditer(r"\b([0-9]{7,8}[A-Z]?)\b[^\n]{0,40}?opened\s+on\s+(\d{2})[./](\d{2})[./](\d{2,4})", tc_text, re.I):
+        tno = m_rd.group(1)
+        yy = m_rd.group(4)
+        yr = yy if len(yy) == 4 else f"20{yy}"
+        dt_norm = f"{m_rd.group(2)}/{m_rd.group(3)}/{yr}"
+        ref_dates.setdefault(tno, set()).add(dt_norm)
+    for tno, dts in ref_dates.items():
+        if len(dts) > 1:
+            mismatches.append(f"Ref tender `{tno}` cited with conflicting opening dates: {', '.join(sorted(dts))}")
+
     if not checked:
         return []
+    comp_lbl = f", `{comp_rows}` comparison row(s)" if comp_rows else ""
     if mismatches:
-        return [f"- **TCM Section 6.2 PVC Updation Math**: **⚠️ {len(mismatches)} MISMATCH(ES)** ({checked} eqs) — {'; '.join(mismatches[:4])}"]
-    return [f"- **TCM Section 6.2 PVC Updation Math**: **PASS — Verified `{checked}/{checked}` PVC updation equation(s)**"]
+        return [f"- **TCM Section 6.2 PVC Updation Math**: **⚠️ {len(mismatches)} ISSUE(S)** (`{checked}` eqs{comp_lbl}) — {'; '.join(mismatches[:4])}"]
+    return [f"- **TCM Section 6.2 PVC Updation Math**: **PASS — Verified `{checked}/{checked}` PVC updation equation(s){comp_lbl}**"]
 
 
 def _check_tcm_split_ratio_math(tc_text: str, fin_text: str) -> list[str]:

@@ -47,13 +47,20 @@ class TestUnitHelpers(unittest.TestCase):
             self.assertFalse((cache_dir / "123456_dummy.qr.json").exists())
 
     def test_pvc_updation_math(self) -> None:
-        ok_tc = "P1 = (78.25/100) X [20 + (46 X 28126/23783) + (14 X 105.9/107.3) + (10 X 153.2/149.9) + (10 X 105.2/111)] P1 = 84.4435"
+        ok_tc = (
+            "P1 = (82.30/100) X [20 + (46 X 28126/23783) + (14 X 105.9/107.3) + (10 X 153.2/149.9) + (10 X 105.2/111)] "
+            "P1 = 0.8230 X 107.915 = 88.8141"
+        )
         res_ok = checks._check_tcm_pvc_updation_math(ok_tc, "")
         self.assertTrue(res_ok and "PASS" in res_ok[0])
 
-        bad_tc = "P1 = (78.25/100) X [25 + (46 X 28126/23783) + (14 X 105.9/107.3) + (10 X 153.2/149.9) + (10 X 105.2/111)] P1 = 99.0000"
+        bad_tc = (
+            "P1 = (78.25/100) X [25 + (46 X 28126/23783) + (14 X 105.9/107.3) + (10 X 153.2/149.9) + (10 X 105.2/111)] P1 = 99.0000\n"
+            "Tender 03255635A opened on 05.06.2026\nTender 03255635A opened on 24.06.2026"
+        )
         res_bad = checks._check_tcm_pvc_updation_math(bad_tc, "")
         self.assertTrue(res_bad and "⚠️" in res_bad[0])
+        self.assertIn("03255635A", res_bad[0])
 
     def test_split_ratio_math(self) -> None:
         ok_tc = "SPLIT CLAUSE\n1) L2 = (9/(9+6+4) x 100) = 47.37%\n50% of 8,96,240 = 4,48,120\n597494 + 268872 = 8,66,366 numbers\n25% on NPQ i.e. 18,92,000 = 4,73,000"
@@ -90,6 +97,8 @@ class TestIntegrationTenders(unittest.TestCase):
             row = next((ln for ln in md.splitlines() if f"`{bid}`" in ln and ln.startswith("| L")), "")
             self.assertIn("QR ✅", row, f"Expected QR ✅ for {bid}")
         self.assertIn("TCM Section 6.2 PVC Updation Math", md)
+        self.assertNotIn("0.8230", md)
+        self.assertNotIn("0.7889", md)
         self.assertIn("TCM Section 6.3 Split-Ratio & Discharge Math", md)
         self.assertNotIn("`20775316`: Exempted from Security Money despite poor-performance", md)
         self.assertNotIn("`20772877`: Exempted from Security Money despite poor-performance", md)
