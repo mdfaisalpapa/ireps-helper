@@ -1037,32 +1037,36 @@ def _check_tcm_pvc_updation_math(tc_text: str, fin_text: str, tender_dir: Path |
         from tender_audit import ireps_po
 
         seen_pos: set[str] = set()
+        prev_end = 0
         for m in matches:
             p0 = float(m.group(1))
-            ctx_pre = norm[max(0, m.start() - 900) : m.start() + 300]
-            m_po_ref = re.search(r"\b(\d{14})\b", ctx_pre)
-            if not m_po_ref:
+            ctx_pre = norm[max(prev_end, m.start() - 2500) : m.start() + 300]
+            prev_end = m.end()
+            po_nos = list(dict.fromkeys(re.findall(r"\b(\d{14})\b", ctx_pre)))
+            if not po_nos:
                 continue
-            po_no = m_po_ref.group(1)
-            if po_no in seen_pos:
-                continue
-            seen_pos.add(po_no)
-            po_total += 1
-            m_rly = re.search(r"\b(SR|NER|SCR|WR|CR|ER|NR|NFR|SER|ECOR|ECR|NCR|NWR|SECR|SWR|WCR)\b", ctx_pre)
-            rly = m_rly.group(1) if m_rly else None
-            m_dt = re.search(rf"{po_no}[^\d]{{0,15}}(?:dt\.?|dated)\s*([0-9A-Za-z.-]+)", ctx_pre, re.I)
-            po_dt = m_dt.group(1).strip(".") if m_dt else None
-            try:
-                res = ireps_po.download_po_pdf(po_no, cache_dir=tender_dir / "_ireps_po_cache", rly_code=rly, po_date=po_dt)
-                if res["status"] in ("downloaded", "cached") and res["path"]:
-                    parsed_po = ireps_po.parse_po_pdf_rates(res["path"])
-                    po_checked += 1
-                    if parsed_po.get("basic_rate") is not None and abs(parsed_po["basic_rate"] - p0) > 0.02:
-                        mismatches.append(f"PO `{po_no}`: PDF Basic `{parsed_po['basic_rate']}` != TCM P0 `{p0}`")
-                    if parsed_po.get("tender_no") and parsed_po.get("tender_open_date"):
-                        po_open_dates[parsed_po["tender_no"]] = parsed_po["tender_open_date"]
-            except Exception:
-                pass
+            for po_no in po_nos:
+                if po_no in seen_pos:
+                    continue
+                seen_pos.add(po_no)
+                po_total += 1
+                m_rly = re.search(r"\b(SR|NER|SCR|WR|CR|ER|NR|NFR|SER|ECOR|ECR|NCR|NWR|SECR|SWR|WCR)\b", ctx_pre)
+                rly = m_rly.group(1) if m_rly else None
+                m_dt = re.search(rf"{po_no}[^\d]{{0,15}}(?:dt\.?|dated)\s*([0-9A-Za-z.-]+)", ctx_pre, re.I)
+                po_dt = m_dt.group(1).strip(".") if m_dt else None
+                try:
+                    res = ireps_po.download_po_pdf(po_no, cache_dir=tender_dir / "_ireps_po_cache", rly_code=rly, po_date=po_dt)
+                    if res["status"] in ("downloaded", "cached") and res["path"]:
+                        parsed_po = ireps_po.parse_po_pdf_rates(res["path"])
+                        po_checked += 1
+                        if parsed_po.get("basic_rate") is not None and abs(parsed_po["basic_rate"] - p0) > 0.02:
+                            mismatches.append(
+                                f"PO `{po_no}`: PDF Basic `{parsed_po['basic_rate']}` (Fr `{parsed_po.get('freight')}`, AIC `{parsed_po.get('all_in_rate')}`) != TCM P0 `{p0}`"
+                            )
+                        if parsed_po.get("tender_no") and parsed_po.get("tender_open_date"):
+                            po_open_dates[parsed_po["tender_no"]] = parsed_po["tender_open_date"]
+                except Exception:
+                    pass
 
     # Check reference tender opening date consistency
     ref_dates: dict[str, set[str]] = {}
