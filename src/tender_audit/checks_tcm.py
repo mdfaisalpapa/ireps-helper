@@ -1131,6 +1131,35 @@ def _check_tcm_pvc_updation_math(tc_text: str, fin_text: str, tender_dir: Path |
                             )
                         if parsed_po.get("tender_no") and parsed_po.get("tender_open_date"):
                             po_open_dates[parsed_po["tender_no"]] = parsed_po["tender_open_date"]
+                        # Check any Modification Advices cited in TCM context for this PO
+                        ma_ids = list(
+                            dict.fromkeys(
+                                re.findall(rf"{po_no}_(\d{{4,6}})\b", ctx_pre)
+                                + re.findall(r"\bM\.?A\.?\s*(?:No\.?|ID)?\s*[:.-]?\s*(?:\d{12,16}_)?(\d{4,6})\b", ctx_pre, re.I)
+                            )
+                        )
+                        for raw_ma in ma_ids:
+                            ma_res = ireps_po.download_ma_pdf(
+                                po_no,
+                                raw_ma,
+                                cache_dir=tender_dir / "_ireps_po_cache",
+                                year=res.get("year"),
+                                rly_code=res.get("rly_code") or rly,
+                                po_date=po_dt,
+                            )
+                            if ma_res.get("status") in ("downloaded", "cached"):
+                                ma_txt = ma_res.get("text", "")
+                                m_ma_rate = re.search(r"(?:Basic\s*Rate|Unit\s*Rate|Revised\s*Rate)[^\d]{0,20}Rs\.?\s*([\d,]+(?:\.\d+)?)", ma_txt, re.I)
+                                if m_ma_rate:
+                                    ma_rate = float(m_ma_rate.group(1).replace(",", ""))
+                                    if abs(ma_rate - p0) > 0.02:
+                                        mismatches.append(
+                                            f"PO `{po_no}` MA `{ma_res['ma_id']}`: amended rate `{ma_rate}` != TCM P0 `{p0}`"
+                                        )
+                                if re.search(r"\bPVC\b.*?(?:not\s+applicable|deleted|withdrawn|applicable)", ma_txt, re.I):
+                                    mismatches.append(
+                                        f"PO `{po_no}` MA `{ma_res['ma_id']}` amends PVC terms (review PVC impact)"
+                                    )
                 except (OSError, ValueError, RuntimeError) as exc:
                     _logger.warning("PO PDF check failed for %s: %s", po_no, exc)
 

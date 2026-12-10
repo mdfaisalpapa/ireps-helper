@@ -90,6 +90,73 @@ from tender_audit.checks_bidder_docs import (
     _verify_udyam_qr_cached,
 )
 
+def _fetch_ireps_po_and_mas_text(
+    root: Path,
+    po_no: str,
+    *,
+    rly_code: str | None = None,
+    po_date: str | None = None,
+    ma_ids: list[str] | None = None,
+    fallback_probe_zones: bool = False,
+) -> tuple[str, dict[str, Any] | None, list[dict[str, Any]]]:
+    """Fetch & cache an IREPS PO PDF (and any cited Modification Advice PDFs) and return combined text + parsed metadata."""
+    from tender_audit import ireps_po
+
+    cache_dir = root / "_ireps_po_cache"
+    res = ireps_po.download_po_pdf(
+        po_no,
+        cache_dir=cache_dir,
+        rly_code=rly_code,
+        po_date=po_date,
+        fallback_probe_zones=fallback_probe_zones,
+    )
+    if res.get("status") not in ("downloaded", "cached") or not res.get("path"):
+        return "", None, []
+
+    po_txt, _ = ireps_po.extract_pdf_text_with_ocr(res["path"], max_pages=4)
+    parsed_po = ireps_po.parse_po_pdf_text(po_txt)
+    parsed_po["_url"] = res.get("url", "")
+    parsed_po["_year"] = res.get("year")
+    parsed_po["_rly_code"] = res.get("rly_code", "")
+
+    parts = [po_txt] if po_txt else []
+    parsed_mas: list[dict[str, Any]] = []
+    seen_mas: set[str] = set()
+    for raw_ma in ma_ids or []:
+        ma_clean = ireps_po._normalize_ma_id(raw_ma)
+        if not ma_clean or ma_clean in seen_mas:
+            continue
+        seen_mas.add(ma_clean)
+        ma_res = ireps_po.download_ma_pdf(
+            po_no,
+            ma_clean,
+            cache_dir=cache_dir,
+            year=res.get("year"),
+            rly_code=res.get("rly_code") or rly_code,
+            po_date=po_date,
+            fallback_probe_zones=fallback_probe_zones,
+        )
+        if ma_res.get("status") in ("downloaded", "cached"):
+            ma_txt = ma_res.get("text", "")
+            if ma_txt:
+                parts.append(f"--- MODIFICATION ADVICE {ma_clean} ---\n{ma_txt}")
+            parsed_mas.append(ma_res.get("parsed") or {"ma_id": ma_clean})
+
+    return "\n".join(parts), parsed_po, parsed_mas
+
+
+def _extract_ma_ids_for_po(text: str, po_no: str) -> list[str]:
+    """Extract 4-6 digit Modification Advice IDs associated with a PO number from surrounding text."""
+    if not text:
+        return []
+    found: list[str] = []
+    for m_pair in re.finditer(rf"{re.escape(po_no)}_(\d{{4,6}})\b", text):
+        found.append(m_pair.group(1))
+    for m_ma in re.finditer(r"\bM\.?A\.?\s*(?:No\.?|ID)?\s*[:.-]?\s*(?:\d{12,16}_)?(\d{4,6})\b", text, re.I):
+        found.append(m_ma.group(1))
+    return list(dict.fromkeys(found))
+
+
 def _analyse_zonal_po_references(
     root: Path,
     corr_pdf: Path | None,
@@ -98,10 +165,7 @@ def _analyse_zonal_po_references(
     nit_text: str = "",
     fin_text: str = "",
 ) -> tuple[tuple[str, str, str] | None, list[str]]:
-    """OCR & compare Zonal Railway reference POs in eOffice against current tender item, PVC, FOR & L1/Approved rates."""
-    if not corr_pdf or not corr_pdf.is_file():
-        return None, []
-
+    """OCR & compare Zonal Railway reference POs in eOffice (with IREPS PO/MA fallback) against current tender item, PVC, FOR & L1/Approved rates."""
     po_entries = [
         (rec, subj, pgs)
         for rec, subj, _, pgs in corr_entries
@@ -144,13 +208,14 @@ def _analyse_zonal_po_references(
     dirty_cache = False
     parsed_pos: list[dict[str, Any]] = []
 
+    has_corr_file = bool(corr_pdf and corr_pdf.is_file())
     try:
         for rec, subj, pgs in po_entries:
             p_start = int(pgs.split("-")[0])
             p_end = int(pgs.split("-")[-1])
             ckey = f"{p_start}-{p_end}"
             txt = cache.get(ckey, "")
-            if not txt:
+            if not txt and has_corr_file:
                 if corr_doc is None:
                     corr_doc = pymupdf.open(corr_pdf)
                 pdf_s = p_start + has_cover_offset
@@ -174,7 +239,32 @@ def _analyse_zonal_po_references(
                 cache[ckey] = txt
                 dirty_cache = True
 
-            if re.search(r"MA\s+DETAILS|MODIFICATION\s+ADVICE|Purchase\s+Order\s+List|VENDOR\s+PERFORMANCE", txt, re.I):
+            m_po_no = re.search(r"\b(\d{14})\b", f"{subj} {txt}")
+            m_rly_hdr = re.match(r"^(WR|NWR|SECR|SER|SWR|ECoR|WCR|NR|NER|CR|ER|SCR|ECR|NFR|NCR|SR|SRLY)\b", subj, re.I)
+            rly_hint = m_rly_hdr.group(1) if m_rly_hdr else None
+            m_dt_hdr = re.search(r"dated\s*(\d{2}[-./](?:[A-Za-z]{3}|\d{2})[-./]\d{2,4})", f"{subj} {txt}", re.I)
+            dt_hint = m_dt_hdr.group(1) if m_dt_hdr else None
+            ma_hints = _extract_ma_ids_for_po(f"{subj}\n{txt}", m_po_no.group(1)) if m_po_no else []
+
+            ireps_url = ""
+            if m_po_no and (not txt or ma_hints or not re.search(r"Total\s*Order\s*Value|Basic\s*Rate", txt, re.I)):
+                ireps_txt, parsed_ireps, _ = _fetch_ireps_po_and_mas_text(
+                    root,
+                    m_po_no.group(1),
+                    rly_code=rly_hint,
+                    po_date=dt_hint,
+                    ma_ids=ma_hints,
+                )
+                if ireps_txt:
+                    txt = f"{txt}\n{ireps_txt}".strip() if txt else ireps_txt
+                    cache[ckey] = txt
+                    dirty_cache = True
+                    if parsed_ireps:
+                        ireps_url = parsed_ireps.get("_url", "")
+
+            if not txt:
+                continue
+            if re.search(r"MA\s+DETAILS|MODIFICATION\s+ADVICE|Purchase\s+Order\s+List|VENDOR\s+PERFORMANCE", txt, re.I) and not re.search(r"Total\s*Order\s*Value|Basic\s*Rate", txt, re.I):
                 continue
             pdf_pg = p_start + has_cover_offset
             m_val = re.search(r"Total\s*Order\s*Value\s*:\s*Rs\.?\s*([\d,]+\.\d{2})", txt, re.I)
@@ -212,6 +302,7 @@ def _analyse_zonal_po_references(
                 "subj": subj,
                 "pgs": pgs,
                 "pdf_pg": pdf_pg,
+                "ireps_url": ireps_url,
                 "same_item": same_item,
                 "qty": qty,
                 "tur": tur,
@@ -239,18 +330,27 @@ def _analyse_zonal_po_references(
         d_min = (l1_tur - max(turs)) / max(turs) * 100.0
         vs_l1 = f" (current L1 `Rs.{l1_tur:,.0f}` is `{d_min:+.2f}%` vs. latest Zonal PO `Rs.{max(turs):,.0f}`)"
 
+    def _zonal_src_link(p_item: dict[str, Any], short: bool = True) -> str:
+        lbl = p_item["subj"].split(" dated")[0]
+        if corr_pdf and corr_pdf.is_file():
+            tag = f"F/{p_item['pgs']}" if short else f"p.{p_item['pdf_pg']}"
+            return f"[{lbl} ({tag})]({corr_pdf.name}#page={p_item['pdf_pg']})"
+        if p_item.get("ireps_url"):
+            return f"[{lbl} (F/{p_item['pgs']})]({p_item['ireps_url']})"
+        return f"{lbl} (F/{p_item['pgs']})"
+
     pvc_lbl = "PVC Applicable" if nit_pvc else "Firm/No PVC"
     row = (
         "Reference Rate Justification (Zonal POs)",
         f"{'✅' if comp_list else '⚠️'} `{len(comp_list)}/{len(parsed_pos)}` comparable Zonal PO(s) "
         f"(Same Item, {pvc_lbl}, FOR Dest.); All-Incl TUR {rng_str}{vs_l1}",
-        ", ".join(f"[{p['subj'].split(' dated')[0]} (F/{p['pgs']})]({corr_pdf.name}#page={p['pdf_pg']})" for p in parsed_pos[:4]),
+        ", ".join(_zonal_src_link(p, short=True) for p in parsed_pos[:4]),
     )
 
     bullets = [
         f"- **Zonal PO Rate & Condition Justification (`{len(comp_list)}/{len(parsed_pos)}` comparable — Same Item, PVC=`{'Yes' if nit_pvc else 'Not Applicable'}`, FOR=`Dest.`)**: "
         + "; ".join(
-            f"[{p['subj'].split(' dated')[0]} (p.{p['pdf_pg']})]({corr_pdf.name}#page={p['pdf_pg']}): "
+            f"{_zonal_src_link(p, short=False)}: "
             f"`Rs.{p['tur']:,.0f}` (`{int(p['qty'])}` nos., PVC={p['pvc']}, {p['for']}, {p['insp']})"
             for p in parsed_pos
         )
@@ -432,11 +532,34 @@ def _build_rate_justification_section(
 
     comp_turs: list[float] = []
     comp_qtys: list[float] = []
-    for rec, subj, _, pgs in corr_entries:
+    unresolved_toc: list[tuple[str, str, str, str]] = []
+    dirty_rj_cache = False
+    for rec, subj, dt_col, pgs in corr_entries:
         p_start = int(pgs.split("-")[0])
         p_end = int(pgs.split("-")[-1])
-        txt = cache.get(f"{p_start}-{p_end}", "")
+        ckey = f"{p_start}-{p_end}"
+        txt = cache.get(ckey, "")
         if not txt:
+            m_po_no = re.search(r"\b(\d{14})\b", subj)
+            m_rly_hdr = re.match(r"^(WR|NWR|SECR|SER|SWR|ECoR|WCR|NR|NER|CR|ER|SCR|ECR|NFR|NCR|SR|SRLY)\b", subj, re.I)
+            rly_hint = m_rly_hdr.group(1) if m_rly_hdr else None
+            m_dt_hdr = re.search(r"dated\s*(\d{2}[-./](?:[A-Za-z]{3}|\d{2})[-./]\d{2,4})", subj, re.I)
+            dt_hint = m_dt_hdr.group(1) if m_dt_hdr else None
+            ma_hints = _extract_ma_ids_for_po(subj, m_po_no.group(1)) if m_po_no else []
+            if m_po_no:
+                ireps_txt, _, _ = _fetch_ireps_po_and_mas_text(
+                    root,
+                    m_po_no.group(1),
+                    rly_code=rly_hint,
+                    po_date=dt_hint,
+                    ma_ids=ma_hints,
+                )
+                if ireps_txt:
+                    txt = ireps_txt
+                    cache[ckey] = txt
+                    dirty_rj_cache = True
+        if not txt:
+            unresolved_toc.append((rec, subj, dt_col, pgs))
             continue
         pdf_pg = p_start + has_cover
         m_val = re.search(r"Total\s*Order\s*Value\s*:\s*Rs\.?\s*([\d,]+\.\d{2})", txt, re.I)
@@ -534,8 +657,11 @@ def _build_rate_justification_section(
             else:
                 out.append(f"- **Financial Tabulation Math Check**: **PASS — All `{math_rows}/{math_rows}` bidder rows verified (TUR & All-Incl Value)**")
         out.append(f"- **Ineligible L1 Excluded**: Overall `L1` (`{l1_name.split('-')[0].strip()}`, `Rs.{l1_tur:,.0f}`) is **Not in UVAM** and excluded from Rate Justification.")
-    if corr_entries and not corr_pdf:
-        po_toc_lbls = [f"`{s}` (F/{p})" for _, s, _, p in corr_entries]
+    if dirty_rj_cache:
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        cache_path.write_text(json.dumps(cache, indent=2), encoding="utf-8")
+    if unresolved_toc and not corr_pdf:
+        po_toc_lbls = [f"`{s}` (F/{p})" for _, s, _, p in unresolved_toc]
         out.append("")
 
         # Financial Tabulation Line-Item Arithmetic Check
@@ -1010,10 +1136,26 @@ def _check_eoffice(
                     rqty = sum(int(r[4]) for r in prows)
                     sts = {r[5] for r in prows}
                     vshort = vend.split("-")[0].strip()[:26]
+                    ma_note = ""
+                    if "OX" in sts or (pqty >= 10 and (rqty / pqty) < 0.5):
+                        hs_mas = _extract_ma_ids_for_po(blk, po_no)
+                        if re.fullmatch(r"\d{14}", po_no):
+                            _, parsed_hs_po, parsed_hs_mas = _fetch_ireps_po_and_mas_text(
+                                root,
+                                po_no,
+                                rly_code="06",
+                                po_date=dt,
+                                ma_ids=hs_mas,
+                            )
+                            if parsed_hs_mas:
+                                ma_tags = [f"MA `{m.get('ma_id')}`" + (f" dt.{m['ma_date']}" if m.get("ma_date") else "") for m in parsed_hs_mas]
+                                ma_note = f" [IREPS {', '.join(ma_tags)}]"
+                            elif parsed_hs_po:
+                                ma_note = " [IREPS PO verified, 0 cited MAs]"
                     if "OX" in sts:
-                        ox_list.append(f"`{po_no}` ({vshort}, `{pqty}` nos. @ `Rs.{rate:,.0f}`)")
+                        ox_list.append(f"`{po_no}` ({vshort}, `{pqty}` nos. @ `Rs.{rate:,.0f}`{ma_note})")
                     elif pqty >= 10 and (rqty / pqty) < 0.5:
-                        low_deliv.append(f"`{po_no}` ({vshort}, `{rqty}/{pqty}` = `{rqty/pqty*100:.1f}%` @ `Rs.{rate:,.0f}`)")
+                        low_deliv.append(f"`{po_no}` ({vshort}, `{rqty}/{pqty}` = `{rqty/pqty*100:.1f}%` @ `Rs.{rate:,.0f}`{ma_note})")
                     if len(po_summ) < 4:
                         po_summ.append(f"`{po_no}` ({dt}, {vshort}: `Rs.{rate:,.0f}`, `{rqty}/{pqty}` {','.join(sorted(sts))})")
                 ord_pg = min(len(corr_doc), pdf_s + 2)

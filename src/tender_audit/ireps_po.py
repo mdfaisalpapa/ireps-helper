@@ -8,6 +8,7 @@ import os
 import re
 import tempfile
 import urllib.error
+import urllib.parse
 import urllib.request
 from datetime import date, datetime, timezone
 from pathlib import Path
@@ -121,6 +122,56 @@ def extract_po_year(po_date: str | date | None = None, po_no: str | None = None)
 def build_po_pdf_url(po_no: str, year: int, rly_code: str) -> str:
     """Build direct IREPS MMIS PO PDF URL preserving leading zeros."""
     return f"{_BASE_URL}/{int(year)}/{int(rly_code):02d}/{po_no.strip()}.pdf"
+
+
+def _normalize_ma_id(ma_id: str) -> str:
+    """Normalize a Modification Advice ID (e.g. '005106', '5106', or '{PO}_005106') to a 6-digit string."""
+    raw = ma_id.strip()
+    if "_" in raw:
+        raw = raw.rsplit("_", 1)[-1].strip()
+    if raw.isdigit() and len(raw) <= 6:
+        return f"{int(raw):06d}"
+    return raw
+
+
+def build_ma_pdf_url(po_no: str, ma_id: str, year: int, rly_code: str) -> str:
+    """Build direct IREPS MMIS Modification Advice PDF URL preserving leading zeros."""
+    ma_clean = _normalize_ma_id(ma_id)
+    return f"{_BASE_URL}/{int(year)}/{int(rly_code):02d}/{po_no.strip()}_{ma_clean}.pdf"
+
+
+def candidate_ma_urls(
+    po_no: str,
+    ma_id: str,
+    *,
+    year: int | None = None,
+    rly_code: str | None = None,
+    po_date: str | date | None = None,
+    ma_date: str | date | None = None,
+    probe_adjacent_years: bool = True,
+) -> list[tuple[int, str, str]]:
+    """Return ordered list of (year, rly_code, url) candidates for a Modification Advice PDF."""
+    ma_clean = _normalize_ma_id(ma_id)
+    base_cands = candidate_po_urls(
+        po_no,
+        year=year,
+        rly_code=rly_code,
+        po_date=po_date,
+        probe_adjacent_years=probe_adjacent_years,
+    )
+    out: list[tuple[int, str, str]] = []
+    seen: set[tuple[int, str]] = set()
+    for y, c, _ in base_cands:
+        seen.add((y, c))
+        out.append((y, c, build_ma_pdf_url(po_no, ma_clean, y, c)))
+    if ma_date is not None:
+        codes = list(dict.fromkeys(c for _, c, _ in base_cands))
+        for my in extract_po_year(po_date=ma_date):
+            for c in codes:
+                if (my, c) not in seen:
+                    seen.add((my, c))
+                    out.append((my, c, build_ma_pdf_url(po_no, ma_clean, my, c)))
+    return out
 
 
 def candidate_po_urls(
@@ -341,3 +392,326 @@ def parse_po_pdf_rates(pdf_path: str | Path) -> dict[str, Any]:
     finally:
         doc.close()
     return parse_po_pdf_text(txt)
+
+
+def extract_pdf_text_with_ocr(pdf_path: str | Path, max_pages: int = 5) -> tuple[str, str]:
+    """Extract text from a PDF via pymupdf, falling back to RapidOCR or Tesseract for rasterized PDFs."""
+    import pymupdf
+
+    p = Path(pdf_path).expanduser().resolve()
+    doc = pymupdf.open(p)
+    try:
+        pages = list(doc[:max_pages])
+        native_parts = [(pg.get_text("text") or "").strip() for pg in pages]
+        native_txt = "\n".join(part for part in native_parts if part).strip()
+        if len(native_txt) >= 40:
+            return native_txt, "pymupdf"
+
+        png_pages: list[bytes] = []
+        for pg in pages:
+            pix = pg.get_pixmap(dpi=180)
+            png_pages.append(pix.tobytes("png"))
+    finally:
+        doc.close()
+
+    # 1. Try RapidOCR if available
+    try:
+        from rapidocr_onnxruntime import RapidOCR  # type: ignore
+
+        engine = RapidOCR()
+        ocr_parts: list[str] = []
+        for png_bytes in png_pages:
+            res, _ = engine(png_bytes)
+            if res:
+                ocr_parts.append("\n".join(str(item[1]) for item in res if len(item) >= 2 and item[1]))
+        ocr_txt = "\n".join(part for part in ocr_parts if part).strip()
+        if ocr_txt:
+            return ocr_txt, "rapidocr"
+    except Exception:
+        pass
+
+    # 2. Fallback to pytesseract + Pillow
+    try:
+        import io
+        import pytesseract  # type: ignore
+        from PIL import Image  # type: ignore
+
+        tess_parts: list[str] = []
+        for png_bytes in png_pages:
+            with Image.open(io.BytesIO(png_bytes)) as img:
+                t = (pytesseract.image_to_string(img) or "").strip()
+                if t:
+                    tess_parts.append(t)
+        tess_txt = "\n".join(tess_parts).strip()
+        if tess_txt:
+            return tess_txt, "tesseract"
+    except Exception:
+        pass
+
+    return native_txt, "none"
+
+
+def parse_ma_pdf_text(text: str) -> dict[str, Any]:
+    """Parse structured fields from an IREPS Modification Advice (MA) text."""
+    out: dict[str, Any] = {
+        "ma_id": None,
+        "ma_date": None,
+        "po_no": None,
+        "po_date": None,
+        "amendments": [],
+    }
+    if not text:
+        return out
+
+    m_ma = re.search(r"M\.?A\.?\s*No\.?\s*[:.]?\s*(?:\d{12,16}_)?(\d{4,8})(?:\s+dated\s+([0-9A-Za-z/-]+))?", text, re.I)
+    if m_ma:
+        out["ma_id"] = _normalize_ma_id(m_ma.group(1))
+        if m_ma.group(2):
+            out["ma_date"] = m_ma.group(2).strip()
+
+    m_po = re.search(r"P\.?O\.?\s*No\.?\s*[:.]?\s*(\d{12,16})(?:\s+(?:dt\.?|dated)\s+([0-9A-Za-z/-]+))?", text, re.I)
+    if m_po:
+        out["po_no"] = m_po.group(1).strip()
+        if m_po.group(2):
+            out["po_date"] = m_po.group(2).strip()
+
+    for m_sr in re.finditer(r"(?:^|\n)\s*(0\d{2})\s*[|\s]+([^\n]+)", text):
+        out["amendments"].append({"sr_no": m_sr.group(1), "text": re.sub(r"\s+", " ", m_sr.group(2)).strip()})
+
+    return out
+
+
+def download_ma_pdf(
+    po_no: str,
+    ma_id: str,
+    *,
+    cache_dir: str | Path,
+    year: int | None = None,
+    rly_code: str | None = None,
+    po_date: str | date | None = None,
+    ma_date: str | date | None = None,
+    force: bool = False,
+    timeout: float = 20.0,
+    probe_adjacent_years: bool = True,
+    fallback_probe_zones: bool = False,
+    extract_text: bool = True,
+) -> dict[str, Any]:
+    """Download an IREPS Modification Advice PDF with caching, %PDF validation, and OCR fallback."""
+    po_clean = po_no.strip()
+    ma_clean = _normalize_ma_id(ma_id)
+    stem = f"{po_clean}_{ma_clean}"
+    cdir = Path(cache_dir).expanduser().resolve()
+    cdir.mkdir(parents=True, exist_ok=True)
+    pdf_path = cdir / f"{stem}.pdf"
+    meta_path = cdir / f"{stem}.meta.json"
+    txt_path = cdir / f"{stem}.txt"
+
+    def _attach_text(res_dict: dict[str, Any], cached_meta: dict[str, Any]) -> dict[str, Any]:
+        if not extract_text:
+            return res_dict
+        if not force and txt_path.is_file():
+            txt = txt_path.read_text(encoding="utf-8", errors="replace")
+            method = cached_meta.get("ocr_method", "cached_txt")
+        else:
+            txt, method = extract_pdf_text_with_ocr(pdf_path)
+            if txt:
+                txt_path.write_text(txt, encoding="utf-8")
+            if meta_path.is_file():
+                try:
+                    m_obj = json.loads(meta_path.read_text(encoding="utf-8"))
+                except Exception:
+                    m_obj = {}
+                m_obj["ocr_method"] = method
+                meta_path.write_text(json.dumps(m_obj, indent=2), encoding="utf-8")
+        res_dict["text"] = txt
+        res_dict["ocr_method"] = method
+        res_dict["parsed"] = parse_ma_pdf_text(txt)
+        return res_dict
+
+    if not force and pdf_path.is_file() and pdf_path.stat().st_size >= 1024:
+        with pdf_path.open("rb") as fh:
+            if fh.read(4) == b"%PDF":
+                meta: dict[str, Any] = {}
+                if meta_path.is_file():
+                    try:
+                        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                    except Exception:
+                        meta = {}
+                out_cached: dict[str, Any] = {
+                    "status": "cached",
+                    "po_no": po_clean,
+                    "ma_id": ma_clean,
+                    "path": str(pdf_path),
+                    "url": meta.get("url", ""),
+                    "year": meta.get("year"),
+                    "rly_code": meta.get("rly_code", ""),
+                    "size_bytes": pdf_path.stat().st_size,
+                    "sha256": meta.get("sha256", ""),
+                    "error": "",
+                }
+                return _attach_text(out_cached, meta)
+
+    cands = candidate_ma_urls(
+        po_clean,
+        ma_clean,
+        year=year,
+        rly_code=rly_code,
+        po_date=po_date,
+        ma_date=ma_date,
+        probe_adjacent_years=probe_adjacent_years,
+    )
+    if fallback_probe_zones and rly_code:
+        existing_urls = {u for _, _, u in cands}
+        for y, c, u in candidate_ma_urls(
+            po_clean,
+            ma_clean,
+            year=year,
+            rly_code=None,
+            po_date=po_date,
+            ma_date=ma_date,
+            probe_adjacent_years=False,
+        ):
+            if u not in existing_urls:
+                cands.append((y, c, u))
+
+    last_err = "No candidate URLs"
+    for y, c, url in cands:
+        req = urllib.request.Request(url, headers={"User-Agent": _USER_AGENT})
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                data = resp.read()
+        except urllib.error.HTTPError as e:
+            last_err = f"HTTP {e.code} on {url}"
+            continue
+        except Exception as e:
+            last_err = f"{type(e).__name__}: {e}"
+            continue
+
+        if not data.startswith(b"%PDF") or len(data) < 1024:
+            last_err = f"Invalid PDF payload ({len(data)} bytes) from {url}"
+            continue
+
+        sha = hashlib.sha256(data).hexdigest()
+        fd, tmp_name = tempfile.mkstemp(dir=cdir, prefix=f".{stem}_", suffix=".tmp")
+        try:
+            with os.fdopen(fd, "wb") as tmp_f:
+                tmp_f.write(data)
+            os.replace(tmp_name, pdf_path)
+        except Exception:
+            if os.path.exists(tmp_name):
+                os.unlink(tmp_name)
+            raise
+
+        meta_obj: dict[str, Any] = {
+            "po_no": po_clean,
+            "ma_id": ma_clean,
+            "url": url,
+            "year": y,
+            "rly_code": c,
+            "size_bytes": len(data),
+            "sha256": sha,
+            "fetched_at": datetime.now(timezone.utc).isoformat(),
+        }
+        meta_path.write_text(json.dumps(meta_obj, indent=2), encoding="utf-8")
+        out_dl: dict[str, Any] = {
+            "status": "downloaded",
+            "po_no": po_clean,
+            "ma_id": ma_clean,
+            "path": str(pdf_path),
+            "url": url,
+            "year": y,
+            "rly_code": c,
+            "size_bytes": len(data),
+            "sha256": sha,
+            "error": "",
+        }
+        return _attach_text(out_dl, meta_obj)
+
+    return {
+        "status": "not_found",
+        "po_no": po_clean,
+        "ma_id": ma_clean,
+        "path": "",
+        "url": "",
+        "year": None,
+        "rly_code": "",
+        "size_bytes": 0,
+        "sha256": "",
+        "error": last_err,
+    }
+
+
+def parse_poview_html(html_text: str, base_url: str = "https://www.ireps.gov.in") -> dict[str, Any]:
+    """Parse an IREPS POVIEW HTML page listing a Purchase Order and its Modification Advices."""
+    out: dict[str, Any] = {
+        "po_no": None,
+        "po_date": None,
+        "po_url": None,
+        "year": None,
+        "rly_code": None,
+        "mas": [],
+    }
+    if not html_text:
+        return out
+
+    for m_a in re.finditer(r"<a\b[^>]*?href\s*=\s*['\"]([^'\"]+)['\"][^>]*>(.*?)</a>", html_text, re.I | re.S):
+        href = m_a.group(1).strip()
+        label = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", m_a.group(2))).strip()
+        full_url = urllib.parse.urljoin(base_url, href)
+        m_path = re.search(r"/MMIS/PO/(\d{4})/(\d{2})/([^/]+)\.pdf$", full_url, re.I)
+        yr = int(m_path.group(1)) if m_path else None
+        rc = m_path.group(2) if m_path else None
+        stem = m_path.group(3) if m_path else ""
+
+        if "_" in stem or re.search(r"\bM\.?A\.?\s*No", label, re.I):
+            ma_no = stem if "_" in stem else ""
+            ma_id = _normalize_ma_id(stem) if "_" in stem else ""
+            if not ma_id:
+                m_lbl_ma = re.search(r"(?:\d{12,16}_)?(\d{4,8})", label)
+                if m_lbl_ma:
+                    ma_id = _normalize_ma_id(m_lbl_ma.group(1))
+            m_dt = re.search(r"(?:dt\.?|dated)\s*([0-9A-Za-z/-]+)", label, re.I)
+            ma_dt = m_dt.group(1).strip() if m_dt else None
+            out["mas"].append(
+                {
+                    "ma_id": ma_id,
+                    "ma_no": ma_no or (f"{out['po_no']}_{ma_id}" if out["po_no"] and ma_id else ma_id),
+                    "ma_date": ma_dt,
+                    "url": full_url,
+                    "year": yr,
+                    "rly_code": rc,
+                }
+            )
+        elif stem or re.search(r"\bP\.?O\.?\s*No", label, re.I):
+            po_no = stem
+            if not po_no:
+                m_lbl_po = re.search(r"\b(\d{12,16})\b", label)
+                if m_lbl_po:
+                    po_no = m_lbl_po.group(1)
+            m_dt = re.search(r"(?:dt\.?|dated)\s*([0-9A-Za-z/-]+)", label, re.I)
+            out["po_no"] = po_no or None
+            out["po_date"] = m_dt.group(1).strip() if m_dt else None
+            out["po_url"] = full_url
+            out["year"] = yr
+            out["rly_code"] = rc
+
+    if not out["po_no"] and out["mas"]:
+        first_ma_no = out["mas"][0].get("ma_no", "")
+        if "_" in first_ma_no:
+            out["po_no"] = first_ma_no.split("_", 1)[0]
+
+    return out
+
+
+def fetch_poview(source: str, *, timeout: float = 20.0) -> dict[str, Any]:
+    """Fetch and parse an IREPS POVIEW page from an http(s) URL, local HTML path, or HTML string."""
+    src = source.strip()
+    if re.match(r"^https?://", src, re.I):
+        req = urllib.request.Request(src, headers={"User-Agent": _USER_AGENT})
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            html_text = resp.read().decode("utf-8", errors="replace")
+        return parse_poview_html(html_text, base_url=src)
+    p = Path(src).expanduser()
+    if p.is_file():
+        return parse_poview_html(p.read_text(encoding="utf-8", errors="replace"))
+    return parse_poview_html(src)

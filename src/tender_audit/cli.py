@@ -279,15 +279,82 @@ def learn_tcm_cmd(
 
 @app.command("fetch-po")
 def fetch_po_cmd(
-    po_no: str = typer.Argument(..., help="14-digit IREPS PO number."),
+    po_no: str = typer.Argument("", help="14-digit IREPS PO number (optional when --poview is provided)."),
+    ma: str = typer.Option("", "--ma", help="Modification Advice ID (e.g. 005106) to fetch {PO}_{MA}.pdf."),
+    poview: str = typer.Option("", "--poview", help="IREPS POVIEW URL or local HTML file to fetch PO and all listed MAs."),
     rly: str = typer.Option("", "--rly", help="Railway zone abbreviation, full name, or 2-digit code (e.g. SR, NER, SCR)."),
     year: int = typer.Option(0, "--year", help="Calendar year (e.g. 2026)."),
     date_str: str = typer.Option("", "--date", help="PO issue date (e.g. 28-JUN-26)."),
     out_dir: str = typer.Option(".", "--out", help="Output cache directory."),
     force: bool = typer.Option(False, "--force", help="Re-download even if cached."),
 ) -> None:
-    """Download an IREPS PO PDF directly with caching and %PDF validation."""
+    """Download an IREPS PO PDF, Modification Advice PDF (--ma), or full POVIEW bundle (--poview)."""
     from tender_audit import ireps_po
+
+    if poview.strip():
+        pv = ireps_po.fetch_poview(poview.strip())
+        pv_po = pv.get("po_no") or po_no.strip()
+        if not pv_po:
+            console.print("[red]FAILED[/red] Could not extract PO number from --poview source.")
+            raise typer.Exit(code=1)
+        pv_year = year or pv.get("year") or None
+        pv_rly = rly or pv.get("rly_code") or None
+        pv_date = date_str or pv.get("po_date") or None
+        po_res = ireps_po.download_po_pdf(
+            pv_po,
+            cache_dir=out_dir,
+            year=pv_year,
+            rly_code=pv_rly,
+            po_date=pv_date,
+            force=force,
+        )
+        if po_res["status"] in ("downloaded", "cached"):
+            console.print(f"[green]{po_res['status'].upper()}[/green] PO {po_res['path']} ({po_res['size_bytes']} bytes) <- {po_res['url']}")
+        else:
+            console.print(f"[red]FAILED[/red] PO {pv_po}: {po_res['error']}")
+            raise typer.Exit(code=1)
+        for item in pv.get("mas", []):
+            ma_id = item.get("ma_id", "")
+            if not ma_id:
+                continue
+            ma_res = ireps_po.download_ma_pdf(
+                pv_po,
+                ma_id,
+                cache_dir=out_dir,
+                year=item.get("year") or pv_year,
+                rly_code=item.get("rly_code") or pv_rly,
+                po_date=pv_date,
+                ma_date=item.get("ma_date"),
+                force=force,
+            )
+            if ma_res["status"] in ("downloaded", "cached"):
+                ocr_tag = f" [ocr={ma_res.get('ocr_method', 'none')}]" if ma_res.get("ocr_method") else ""
+                console.print(f"[green]{ma_res['status'].upper()}[/green] MA {ma_res['path']} ({ma_res['size_bytes']} bytes){ocr_tag} <- {ma_res['url']}")
+            else:
+                console.print(f"[yellow]WARN[/yellow] MA {pv_po}_{ma_id}: {ma_res['error']}")
+        return
+
+    if not po_no.strip():
+        console.print("[red]FAILED[/red] Provide a 14-digit PO_NO or --poview URL/file.")
+        raise typer.Exit(code=1)
+
+    if ma.strip():
+        res = ireps_po.download_ma_pdf(
+            po_no,
+            ma.strip(),
+            cache_dir=out_dir,
+            year=year or None,
+            rly_code=rly or None,
+            po_date=date_str or None,
+            force=force,
+        )
+        if res["status"] in ("downloaded", "cached"):
+            ocr_tag = f" [ocr={res.get('ocr_method', 'none')}]" if res.get("ocr_method") else ""
+            console.print(f"[green]{res['status'].upper()}[/green] {res['path']} ({res['size_bytes']} bytes){ocr_tag} <- {res['url']}")
+        else:
+            console.print(f"[red]FAILED[/red] {res['po_no']}_{res['ma_id']}: {res['error']}")
+            raise typer.Exit(code=1)
+        return
 
     res = ireps_po.download_po_pdf(
         po_no,

@@ -585,6 +585,106 @@ class TestUnitHelpers(unittest.TestCase):
             )
         )
 
+    def test_eoffice_zonal_po_and_ma_auto_fetch_fallback(self) -> None:
+        from tender_audit import checks_eoffice
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            po_pdf = root / "06220007203074.pdf"
+            ma_pdf = root / "06220007203074_005106.pdf"
+            po_pdf.write_bytes(b"%PDF-1.4\n" + b"0" * 1500)
+            ma_pdf.write_bytes(b"%PDF-1.4\n" + b"1" * 1500)
+
+            corr_entries = [
+                ("101/2026", "SR REFERENCE PO 06220007203074 dated 21-OCT-22", "01/11/2026 10:00 AM", "10-12"),
+            ]
+            po_text = (
+                "P.O.No.: 06220007203074 dated 21-OCT-22\n"
+                "PL No: 60110089\n"
+                "Total Order Value: Rs. 1,18,000.00\n"
+                "Item Qty : 1000 Nos.\n"
+                "Basic Rate: Rs. 100.00\n"
+                "GST @ 18 %\n"
+                "PVC: NOT APPLICABLE\n"
+                "F.O.R. Destination\n"
+                "Inspection agency: RITES\n"
+            )
+
+            def _fake_dl_po(po_no: str, **kwargs: object) -> dict[str, object]:
+                return {
+                    "status": "downloaded",
+                    "po_no": po_no,
+                    "path": str(po_pdf),
+                    "url": "https://www.ireps.gov.in/ireps/etender/pdfdocs/MMIS/PO/2022/06/06220007203074.pdf",
+                    "year": 2022,
+                    "rly_code": "06",
+                    "size_bytes": 1508,
+                    "sha256": "abc",
+                    "error": "",
+                }
+
+            with (
+                mock.patch("tender_audit.ireps_po.download_po_pdf", side_effect=_fake_dl_po),
+                mock.patch("tender_audit.ireps_po.extract_pdf_text_with_ocr", return_value=(po_text, "pymupdf")),
+            ):
+                row, bullets = checks_eoffice._analyse_zonal_po_references(
+                    root,
+                    None,
+                    corr_entries,
+                    0,
+                    nit_text="PL No: 60110089 | Price Variation Clause (PVC) | No",
+                    fin_text="| ACME / (L1) / [1001] | 1000 | Basic Rate- Rs.100.00, Uncond. Discount- 0%, Packing Charges- Rs.0, Forwarding- Rs.0 Freight- Rs.0, GST- Extra 18% | 118.00 | 118000.00 |",
+                )
+            self.assertIsNotNone(row)
+            assert row is not None
+            self.assertIn("1/1", row[1])
+            self.assertIn("Rs.118", row[1])
+            self.assertIn("06220007203074.pdf", row[2])
+            self.assertTrue(bullets and "Rs.118" in bullets[0])
+
+    def test_tcm_pvc_ma_rate_and_pvc_amendment_check(self) -> None:
+        from tender_audit import checks_tcm
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            tc_text = (
+                "6.2 PVC Updation\n"
+                "Reference PO No. 06220007203074 dt. 21-OCT-22 on SR with M.A. No. 005106.\n"
+                "P1 = (100.00 / 100) x [50 + (50 x 100 / 100)] = 100.00\n"
+            )
+            fake_po_res = {
+                "status": "cached",
+                "po_no": "06220007203074",
+                "path": str(root / "po.pdf"),
+                "url": "https://example.com/po.pdf",
+                "year": 2022,
+                "rly_code": "06",
+            }
+            fake_parsed_po = {
+                "po_no": "06220007203074",
+                "basic_rate": 100.0,
+                "freight": 0.0,
+                "all_in_rate": 118.0,
+                "tender_no": "03255635A",
+                "tender_open_date": "05/06/2026",
+            }
+            fake_ma_res = {
+                "status": "downloaded",
+                "po_no": "06220007203074",
+                "ma_id": "005106",
+                "text": "001 | Basic Rate amended to Rs. 95.00 and PVC deleted / not applicable",
+                "ocr_method": "tesseract",
+                "parsed": {"ma_id": "005106"},
+            }
+            with (
+                mock.patch("tender_audit.ireps_po.download_po_pdf", return_value=fake_po_res),
+                mock.patch("tender_audit.ireps_po.parse_po_pdf_rates", return_value=fake_parsed_po),
+                mock.patch("tender_audit.ireps_po.download_ma_pdf", return_value=fake_ma_res),
+            ):
+                res = "\n".join(checks_tcm._check_tcm_pvc_updation_math(tc_text, "", tender_dir=root))
+            self.assertIn("MA `005106`: amended rate `95.0` != TCM P0 `100.0`", res)
+            self.assertIn("MA `005106` amends PVC terms", res)
+
 
 class TestIntegrationTenders(unittest.TestCase):
     T032 = Path("~/tenders/03267025").expanduser()
