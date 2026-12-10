@@ -51,8 +51,13 @@ def _compute_sr_emd(advertised_value: float) -> dict[str, Any]:
     }
 
 
-def _extract_bidder_deviations(tech_md: str) -> list[dict[str, str]]:
-    """Parse substantive Commercial/Technical deviations from ireps_tech_tabulation.md."""
+def _extract_bidder_deviations(tech_md: str, include_non_substantive: bool = False) -> list[dict[str, str]]:
+    """Parse Commercial/Technical deviations from ireps_tech_tabulation.md.
+
+    Separates administrative enclosure notes and standard tender reiterations
+    (such as 'PVC/SVC applicable', 'UDYAM enclosed', 'Inspection as per tender')
+    from substantive deviations.
+    """
     if not tech_md:
         return []
     m_sec = re.search(r"^\s*\|\s*Deviations\s*\|.*$", tech_md, re.M | re.I)
@@ -76,6 +81,7 @@ def _extract_bidder_deviations(tech_md: str) -> list[dict[str, str]]:
         "0",
         ".",
     }
+
     def _is_benign_dev(val: str) -> bool:
         v = re.sub(r"\s+", " ", val).strip(" \t\r\n.,;:-").lower()
         if v in benign:
@@ -85,6 +91,54 @@ def _extract_bidder_deviations(tech_md: str) -> list[dict[str, str]]:
         if re.match(r"^as\s+per\s+tender(?:\s+(?:condition|document)s?)?\.?$", v):
             return True
         return False
+
+    def _is_non_substantive_item(item: str) -> bool:
+        s = re.sub(r"\s+", " ", item).strip(" \t\r\n.,;:-").lower()
+        if not s or _is_benign_dev(s):
+            return True
+        # Reject if explicit counter-terms or restrictions appear
+        if re.search(r"\b(?:not\s+applicable|not\s+agreed|not\s+acceptable|instead\s+of|except|excluded|subject\s+to|advance\s+payment)\b", s):
+            return False
+        # 1. Pure credential / declaration / bank-detail enclosure notes
+        if re.match(
+            r"^(?:udyam|msme|mse|gst(?:in)?|pan|rdso|uvam|bg|pooled\s+bg|bank\s+details?|neft|rtgs|mandate|authority\s+letter|authorization|performance\s+statement|certificate|declaration|bid[\s-]*(?:border|securing)|local\s+content|make\s+in\s+india|mii|land\s+border|hsn|itc|anti[\s-]*profiteering)[a-z0-9\s./()&,-]{0,95}\b(?:is\s+|are\s+)?(?:enclosed|attached|submitted|uploaded)\b\.?$",
+            s,
+        ):
+            return True
+        if re.match(r"^(?:bank\s+details?|neft|rtgs)\b.{0,65}\b(?:enclosed|attached|for\s+(?:neft|rtgs)\s+payment)\b\.?$", s):
+            return True
+        # 2. Informational HSN / GSTIN PO-addressing notes
+        if re.match(r"^(?:our\s+)?hsn(?:\s+code)?(?:\s+|is|:|-)*\d{4,8}\.?$", s):
+            return True
+        if re.match(r"^(?:please\s+)?(?:mention|incorporate|update)\s+(?:our\s+)?gst(?:in|\s+no\.?)?(?:\s+|:|-)*[0-9a-z]{15}\b.*$", s):
+            return True
+        # 3. Standard compliance / PVC / SVC reiterations
+        if re.match(
+            r"^(?:inspection|delivery|payment|warranty|guarantee|packing|forwarding|freight|option\s+clause|fall\s+clause|ld|liquidated\s+damages|sd|security\s+deposit|emd)\s+(?:as\s+per\s+(?:tender|nit|irs|rdso)\s*(?:condition|specification|term|clause)s?|accepted|complied)\.?$",
+            s,
+        ):
+            return True
+        if re.match(
+            r"^(?:pvc|price\s+variation(?:\s+clause)?|svc|statutory\s+variation(?:\s+clause)?)\s+(?:shall\s+be\s+|is\s+)?(?:applicable|accepted|as\s+per\s+(?:tender|nit|irs))\.?$",
+            s,
+        ):
+            return True
+        if ("variation in taxes" in s or "statutory variation" in s) and re.search(
+            r"\bto\s+(?:your|railways?|purchaser'?s)\s+account\b",
+            s,
+        ):
+            return True
+        return False
+
+    def _is_non_substantive_entry(c_det: str) -> bool:
+        raw = re.sub(r"\s+", " ", c_det).strip()
+        if not raw:
+            return True
+        parts = re.split(r"(?:^|\s+)\d{1,2}\s*[\)\.]\s*(?=[A-Za-z])", raw)
+        items = [p.strip() for p in parts if p.strip()]
+        if not items:
+            return True
+        return all(_is_non_substantive_item(it) for it in items)
 
     out: list[dict[str, str]] = []
     cur_bidder = ""
@@ -127,6 +181,9 @@ def _extract_bidder_deviations(tech_md: str) -> list[dict[str, str]]:
                     continue
                 if _is_benign_dev(c_det) or all(_is_benign_dev(c) for c in (c_clause, c_doc, c_desc, c_det)):
                     continue
+                is_non_sub = _is_non_substantive_entry(c_det)
+                if is_non_sub and not include_non_substantive:
+                    continue
                 detail = re.sub(r"\s+", " ", c_det or c_desc).strip()[:140]
                 out.append(
                     {
@@ -135,6 +192,7 @@ def _extract_bidder_deviations(tech_md: str) -> list[dict[str, str]]:
                         "kind": cur_kind,
                         "clause": c_clause,
                         "detail": detail,
+                        "substantive": "false" if is_non_sub else "true",
                     }
                 )
     return out
@@ -1370,10 +1428,17 @@ def _check_nit_and_eligibility(root: Path, nit_text: str, fin_text: str) -> list
         )
 
     # 5e. Statement of Deviations Check (Part A Para 9.0)
-    devs = _extract_bidder_deviations(tech_md)
+    all_devs = _extract_bidder_deviations(tech_md, include_non_substantive=True)
+    devs = [d for d in all_devs if d.get("substantive", "true") == "true"]
+    non_sub_bidders = sorted({f"{d['bidder']} ({d['bid_id']})" for d in all_devs if d.get("substantive") == "false"})
+    non_sub_note = (
+        f" (non-substantive administrative/reiterative remarks in Deviations tab ignored per IREPS confirmation: {', '.join(non_sub_bidders[:4])})"
+        if non_sub_bidders
+        else ""
+    )
     if not devs:
         out.append(
-            "- **Statement of Deviations (Part A Para 9.0)**: **PASS** — 0 substantive Commercial/Technical deviations quoted across bidders"
+            f"- **Statement of Deviations (Part A Para 9.0)**: **PASS** — 0 substantive Commercial/Technical deviations quoted across bidders{non_sub_note}"
         )
     else:
         by_bid = defaultdict(list)
@@ -1382,7 +1447,7 @@ def _check_nit_and_eligibility(root: Path, nit_text: str, fin_text: str) -> list
         previews = [f"{b} ({bid}): {'; '.join(items[:2])}" for (b, bid), items in list(by_bid.items())[:4]]
         out.append(
             f"- **Statement of Deviations (Part A Para 9.0)**: **⚠️ {len(by_bid)} BIDDER(S) WITH SUBSTANTIVE DEVIATIONS** — "
-            f"{'; '.join(previews)} (offers with IRS/Special Condition deviations liable to be ignored per Para `9.0(3)`)"
+            f"{'; '.join(previews)} (offers with IRS/Special Condition deviations liable to be ignored per Para `9.0(3)`){non_sub_note}"
         )
 
     # 5f. Allied / Sister Concerns & Code of Integrity Cross-Check (Part B Para 22.0–24.0)

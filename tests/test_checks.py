@@ -388,6 +388,12 @@ class TestUnitHelpers(unittest.TestCase):
             "No Commercial or Technical deviation submitted by the bidder.\n"
             "| DELTA IND (1004) |\n"
             "No Technical deviation submitted by the bidder.\n"
+            "| AVADH RAIL INFRA LIMITED-Lucknow (1005) |\n"
+            "Commercial Deviation\n"
+            "| NIL | NIL | NIL | 1.PVC shall be applicable 2.SVC shall be applicable 3. UDYAM enclosed 4. Inspection as per tender condition 5. Our HSN code is - 86080010 6. Please mention our GST No. 09AACCM8669A1ZB while issuing our Purchase order, certificate enclosed 7. Bank Details enclosed for NEFT payment 8. RDSO approval letter, RDSO UVAM Vendor Directory and Pooled BG are enclosed 9.BID- Border-GST-HSN Local content Declaration enclosed 10. Variation in Taxes/Duties/Or Govt. Levies-If there is any change at the time of despatch the same shall be to your account |\n"
+            "| MIXED BIDDER (1006) |\n"
+            "Commercial Deviation\n"
+            "| NIL | NIL | NIL | 1. PVC shall be applicable 2. Payment 100% advance against proforma invoice |\n"
             "| GAMMA IND (1003) |\n"
             "Technical Deviation\n"
             "| 4 | Spec | Material | Offered grade IS:2062 instead of IRS M41 |\n"
@@ -396,11 +402,15 @@ class TestUnitHelpers(unittest.TestCase):
             "| 1 | PO123 | Supply of Rail Pads | 1000 |\n"
         )
         devs = checks_ireps._extract_bidder_deviations(tech_md)
-        self.assertEqual(len(devs), 1)
-        self.assertEqual(devs[0]["bidder"], "GAMMA IND")
-        self.assertEqual(devs[0]["bid_id"], "1003")
-        self.assertEqual(devs[0]["kind"], "Technical")
-        self.assertIn("IS:2062", devs[0]["detail"])
+        self.assertEqual(len(devs), 2)
+        self.assertEqual([d["bid_id"] for d in devs], ["1006", "1003"])
+        self.assertEqual(devs[1]["bidder"], "GAMMA IND")
+        self.assertEqual(devs[1]["kind"], "Technical")
+        self.assertIn("IS:2062", devs[1]["detail"])
+        all_devs = checks_ireps._extract_bidder_deviations(tech_md, include_non_substantive=True)
+        avadh = [d for d in all_devs if d["bid_id"] == "1005"]
+        self.assertEqual(len(avadh), 1)
+        self.assertEqual(avadh[0]["substantive"], "false")
 
     def test_compute_sr_splitting_rule_regimes(self) -> None:
         from tender_audit import checks_tcm
