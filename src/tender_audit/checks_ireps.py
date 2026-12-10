@@ -6,6 +6,7 @@ from __future__ import annotations
 import difflib
 import html as _html
 import json
+import math
 import re
 import urllib.request
 from collections import defaultdict
@@ -17,6 +18,114 @@ from urllib.parse import quote, urlparse
 import pymupdf
 import pytesseract
 from PIL import Image
+
+
+def _compute_sr_emd(advertised_value: float) -> dict[str, Any]:
+    """Compute statutory Southern Railway EMD per Part A Para 2.1(a), 2.3."""
+    if advertised_value <= 2_500_000:
+        return {
+            "emd_amount": 0,
+            "slab": "Exempt (<= Rs. 25L, Para 2.1(a))",
+        }
+    if advertised_value <= 500_000_000:
+        raw_2pct = math.ceil(0.02 * advertised_value / 10) * 10
+        return {
+            "emd_amount": min(raw_2pct, 2_000_000),
+            "slab": "2% capped at Rs. 20L (Para 2.3)",
+        }
+    return {
+        "emd_amount": 5_000_000,
+        "slab": "Rs. 50L fixed (Para 2.3)",
+    }
+
+
+def _extract_bidder_deviations(tech_md: str) -> list[dict[str, str]]:
+    """Parse substantive Commercial/Technical deviations from ireps_tech_tabulation.md."""
+    if not tech_md:
+        return []
+    m_sec = re.search(r"^\s*\|\s*Deviations\s*\|.*$", tech_md, re.M | re.I)
+    if not m_sec:
+        return []
+    sec_txt = tech_md[m_sec.end() :]
+    benign = {
+        "",
+        "no",
+        "nil",
+        "na",
+        "n/a",
+        "none",
+        "x",
+        "-",
+        "--",
+        "as per tender",
+        "complied",
+        "accepted",
+        "not applicable",
+        "0",
+        ".",
+    }
+    def _is_benign_dev(val: str) -> bool:
+        v = re.sub(r"\s+", " ", val).strip(" \t\r\n.,;:-").lower()
+        if v in benign:
+            return True
+        if re.match(r"^(?:no|nil|none)\s*(?:commercial|technical|comm\.?|tech\.?)?\s*dev[a-z]{3,9}\.?$", v):
+            return True
+        if re.match(r"^as\s+per\s+tender(?:\s+(?:condition|document)s?)?\.?$", v):
+            return True
+        return False
+
+    out: list[dict[str, str]] = []
+    cur_bidder = ""
+    cur_bid_id = ""
+    cur_kind = "Commercial"
+    for line in sec_txt.splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        if re.search(r"All\s+Bidders\s+while\s+submitting\s+their\s+offer\s+have\s+confirmed", s, re.I):
+            break
+        if re.match(
+            r"^\|\s*(?:---End Of Report|Performance Statement|Commercial[- ]?Compliance|Technical[- ]?Compliance|Check\s*List|General\s+Compliance)\b",
+            s,
+            re.I,
+        ):
+            break
+        m_bid = re.match(r"^\s*\|\s*([^|\n]+?)\s*\((\d+)\)\s*\|?\s*$", line)
+        if m_bid:
+            cur_bidder = m_bid.group(1).strip()
+            cur_bid_id = m_bid.group(2).strip()
+            continue
+        if re.search(r"Commercial\s+Deviation", s, re.I):
+            cur_kind = "Commercial"
+            continue
+        if re.search(r"Technical\s+Deviation", s, re.I):
+            cur_kind = "Technical"
+            continue
+        if re.search(
+            r"no\s+(?:commercial|technical|commercial\s+or\s+technical)\s+deviation[s]?\s+submitted\s+by\s+the\s+bidder",
+            s,
+            re.I,
+        ):
+            continue
+        if s.startswith("|") and cur_bid_id:
+            cols = [c.strip() for c in s.strip("|").split("|")]
+            if len(cols) >= 4:
+                c_clause, c_doc, c_desc, c_det = cols[0], cols[1], cols[2], cols[3]
+                if c_clause.lower() in ("clause no", "s.no", "---", ":---"):
+                    continue
+                if _is_benign_dev(c_det) or all(_is_benign_dev(c) for c in (c_clause, c_doc, c_desc, c_det)):
+                    continue
+                detail = re.sub(r"\s+", " ", c_det or c_desc).strip()[:140]
+                out.append(
+                    {
+                        "bidder": cur_bidder,
+                        "bid_id": cur_bid_id,
+                        "kind": cur_kind,
+                        "clause": c_clause,
+                        "detail": detail,
+                    }
+                )
+    return out
 
 
 from tender_audit.checks_common import (
@@ -1162,6 +1271,75 @@ def _check_nit_and_eligibility(root: Path, nit_text: str, fin_text: str) -> list
             out.append(
                 "- **Fall Clause (Part B Para 9.1.1)**: **PASS** (N/A — Fixed Quantity Contract per Part B Para `9.1.1`)"
             )
+
+    # 5c. EMD Statutory Slab Verification (Part A Para 2.1, 2.3)
+    m_adv = re.search(r"Advertised\s*Value\s*\|\s*([\d,]+(?:\.\d+)?)", tech_md or "", re.I) or re.search(
+        r"Advertised\s*Value\s*[:|]\s*([\d,]+(?:\.\d+)?)", flat_nit, re.I
+    )
+    m_emd = re.search(r"Earnest\s*Money\s*\(INR\)\s*[:|]\s*([\d,]+(?:\.\d+)?)", tech_md or "", re.I) or re.search(
+        r"Earnest\s*Money\s*\(INR\)\s*[:|]\s*([\d,]+(?:\.\d+)?)", flat_nit, re.I
+    )
+    if m_adv and m_emd:
+        adv_val = _parse_num(m_adv.group(1))
+        nit_emd = _parse_num(m_emd.group(1))
+        emd_info = _compute_sr_emd(adv_val)
+        expected = emd_info["emd_amount"]
+        slab = emd_info["slab"]
+        if abs(nit_emd - expected) < 1.0:
+            out.append(
+                f"- **EMD Statutory Check (Part A Para 2.3)**: **PASS** — NIT EMD `Rs. {nit_emd:,.0f}` "
+                f"matches statutory slab ({slab}) on Advertised Value `Rs. {adv_val:,.0f}`"
+            )
+        else:
+            out.append(
+                f"- **EMD Statutory Check (Part A Para 2.3)**: **⚠️ MISMATCH** — NIT EMD `Rs. {nit_emd:,.0f}` "
+                f"vs statutory `Rs. {expected:,.0f}` ({slab}) on Advertised Value `Rs. {adv_val:,.0f}` "
+                "(verify Para `2.1(a)(ii)` / `2.4` competent authority approval)"
+            )
+
+    # 5d. Option Clause Check (Part B Para 2.4 / 2.5)
+    opt_ctx = ""
+    if tech_md:
+        m_opt_t = re.search(r"\|\s*Option\s+Clause\s*\|.*?(?=\n\s*#{1,3}\s|\Z)", tech_md, re.S | re.I)
+        if m_opt_t:
+            opt_ctx += " " + m_opt_t.group(0)
+    for m_opt_n in re.finditer(r"option\s+clause[^\n]{0,220}|increase\s+the\s+contract\s+quantity\s+up\s+to\s+\d+\s*%", flat_nit, re.I):
+        opt_ctx += " " + m_opt_n.group(0)
+    if opt_ctx.strip():
+        opt_pcts = re.findall(r"(\d+(?:\.\d+)?)\s*%", opt_ctx)
+        if any(p in ("30", "30.0") for p in opt_pcts):
+            out.append(
+                "- **Option Clause (Part B Para 2.4)**: **PASS** — Standard `+30%` quantity option clause "
+                "incorporated in NIT (exercisable within Delivery Period with reasonable notice per Para `2.5.1`)"
+            )
+        elif opt_pcts:
+            out.append(
+                f"- **Option Clause (Part B Para 2.4)**: **⚠️ NON-STANDARD** — Option Clause specifies `{opt_pcts[0]}%` (standard is `30%`)"
+            )
+        else:
+            out.append(
+                "- **Option Clause (Part B Para 2.4)**: **INFO** — Option Clause mentioned without explicit percentage"
+            )
+    else:
+        out.append(
+            "- **Option Clause (Part B Para 2.4)**: **INFO** — Not incorporated in NIT (applicable only where specifically mentioned per Para `2.4`)"
+        )
+
+    # 5e. Statement of Deviations Check (Part A Para 9.0)
+    devs = _extract_bidder_deviations(tech_md)
+    if not devs:
+        out.append(
+            "- **Statement of Deviations (Part A Para 9.0)**: **PASS** — 0 substantive Commercial/Technical deviations quoted across bidders"
+        )
+    else:
+        by_bid = defaultdict(list)
+        for d in devs:
+            by_bid[(d["bidder"], d["bid_id"])].append(f"[{d['kind']}] {d['detail']}")
+        previews = [f"{b} ({bid}): {'; '.join(items[:2])}" for (b, bid), items in list(by_bid.items())[:4]]
+        out.append(
+            f"- **Statement of Deviations (Part A Para 9.0)**: **⚠️ {len(by_bid)} BIDDER(S) WITH SUBSTANTIVE DEVIATIONS** — "
+            f"{'; '.join(previews)} (offers with IRS/Special Condition deviations liable to be ignored per Para `9.0(3)`)"
+        )
 
     if fin_text and consignee_qtys:
         total_qty = sum(consignee_qtys.values())

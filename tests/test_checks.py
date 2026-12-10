@@ -328,6 +328,78 @@ class TestUnitHelpers(unittest.TestCase):
             )
             self.assertIn("Liquidated Damages (Part B Para 7.7.1.1 / IRS 7.5(b))**: **⚠️ NON-STANDARD", bad_nit)
 
+    def test_compute_sr_emd_slabs(self) -> None:
+        from tender_audit import checks_ireps
+
+        e_ex = checks_ireps._compute_sr_emd(2_500_000)
+        self.assertEqual(e_ex["emd_amount"], 0)
+        self.assertIn("Exempt", e_ex["slab"])
+
+        e_5cr = checks_ireps._compute_sr_emd(50_000_000)
+        self.assertEqual(e_5cr["emd_amount"], 1_000_000)
+
+        e_17cr = checks_ireps._compute_sr_emd(171_300_000)
+        self.assertEqual(e_17cr["emd_amount"], 2_000_000)
+
+        e_60cr = checks_ireps._compute_sr_emd(600_000_000)
+        self.assertEqual(e_60cr["emd_amount"], 5_000_000)
+
+    def test_option_clause_check(self) -> None:
+        from tender_audit import checks_ireps
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            opt_30 = "\n".join(
+                checks_ireps._check_nit_and_eligibility(
+                    root,
+                    "Option Clause: Purchaser reserves the right to increase the contract quantity up to 30%.",
+                    "",
+                )
+            )
+            self.assertIn("Option Clause (Part B Para 2.4)**: **PASS**", opt_30)
+
+            opt_25 = "\n".join(
+                checks_ireps._check_nit_and_eligibility(
+                    root,
+                    "Option Clause: Quantity may be increased by 25%.",
+                    "",
+                )
+            )
+            self.assertIn("Option Clause (Part B Para 2.4)**: **⚠️ NON-STANDARD**", opt_25)
+
+            opt_abs = "\n".join(checks_ireps._check_nit_and_eligibility(root, "Open Tender for supply.", ""))
+            self.assertIn("Option Clause (Part B Para 2.4)**: **INFO**", opt_abs)
+
+    def test_extract_bidder_deviations(self) -> None:
+        from tender_audit import checks_ireps
+
+        tech_md = (
+            "| Deviations |\n"
+            "| ACME LTD (1001) |\n"
+            "Commercial Deviation\n"
+            "| 1 | NIT | Payment | NO |\n"
+            "| 2 | NIT | Delivery | NIL |\n"
+            "| 3 | NIT | Warranty | AS PER TENDER |\n"
+            "| 4 | NIT | Terms | No Deviation |\n"
+            "| 5 | NIT | Spec | NO COMMERCIAL DEVAIATION |\n"
+            "| BETA CORP (1002) |\n"
+            "No Commercial or Technical deviation submitted by the bidder.\n"
+            "| DELTA IND (1004) |\n"
+            "No Technical deviation submitted by the bidder.\n"
+            "| GAMMA IND (1003) |\n"
+            "Technical Deviation\n"
+            "| 4 | Spec | Material | Offered grade IS:2062 instead of IRS M41 |\n"
+            "All Bidders while submitting their offer have confirmed the following:\n"
+            "| Performance Statement |\n"
+            "| 1 | PO123 | Supply of Rail Pads | 1000 |\n"
+        )
+        devs = checks_ireps._extract_bidder_deviations(tech_md)
+        self.assertEqual(len(devs), 1)
+        self.assertEqual(devs[0]["bidder"], "GAMMA IND")
+        self.assertEqual(devs[0]["bid_id"], "1003")
+        self.assertEqual(devs[0]["kind"], "Technical")
+        self.assertIn("IS:2062", devs[0]["detail"])
+
 
 class TestIntegrationTenders(unittest.TestCase):
     T032 = Path("~/tenders/03267025").expanduser()
