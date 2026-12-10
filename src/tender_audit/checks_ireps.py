@@ -1391,7 +1391,7 @@ def _check_nit_and_eligibility(root: Path, nit_text: str, fin_text: str) -> list
         if not allied["flags"]:
             out.append(
                 f"- **Allied / Sister Concerns (Part B Para 22.0–24.0)**: **PASS** — "
-                f"0 cross-bidder collisions across PAN/GSTIN root, Bid IP, Email, Phone, and Address "
+                f"0 cross-bidder collisions across PAN/GSTIN root, Bid IP, Email, Phone, Address, and UVAM Sister Concerns "
                 f"(`{allied['bidders_checked']}` bidders checked; `{allied['pan_bidders']}` with PAN/GSTIN, `{allied['ip_bidders']}` with DSC/IP)"
             )
         else:
@@ -1993,7 +1993,9 @@ def _check_allied_sister_concerns(root: Path, tech_md: str) -> dict[str, Any]:
     Phone/Mobile number, and normalized PO Address across distinct bidders.
     """
     bid_to_label: dict[str, str] = {}
+    bkey_to_firm: dict[str, str] = {}
     name_to_key: dict[str, str] = {}
+    vid_to_bkey: dict[str, str] = {}
     all_keys: set[str] = set()
 
     pan_map: dict[str, set[str]] = defaultdict(set)
@@ -2026,6 +2028,7 @@ def _check_allied_sister_concerns(root: Path, tech_md: str) -> dict[str, Any]:
             addr = re.sub(r"\s+", " ", m.group(3)).strip()
             label = f"{firm} [{bid_id}]"
             bid_to_label[bid_id] = label
+            bkey_to_firm[bid_id] = firm
             name_to_key[_norm_firm(firm)] = bid_id
             all_keys.add(bid_id)
             addr_key = _normalize_address_key(addr)
@@ -2051,8 +2054,11 @@ def _check_allied_sister_concerns(root: Path, tech_md: str) -> dict[str, Any]:
             bid_ip = m_hdr.group(3).strip()
             nk = _norm_firm(firm)
             bkey = name_to_key.get(nk, f"v:{vendor_id}")
+            vid_to_bkey[vendor_id] = bkey
             if bkey not in bid_to_label:
                 bid_to_label[bkey] = f"{firm} ({vendor_id})"
+            if bkey not in bkey_to_firm:
+                bkey_to_firm[bkey] = firm
             all_keys.add(bkey)
             ip_bidders.add(bkey)
 
@@ -2098,6 +2104,117 @@ def _check_allied_sister_concerns(root: Path, tech_md: str) -> dict[str, Any]:
                 for p in found_pans:
                     pan_map[p].add(bid_id)
 
+    # 4. UVAM Vendor Directory -> Declared Allied / Sister Concerns
+    def _uvam_firm_matches(part_firm: str, cand_firm: str) -> bool:
+        bt = _core_firm_tokens(part_firm.split("-")[0])
+        tt = _core_firm_tokens(cand_firm.split("-")[0])
+        if not bt or not tt:
+            return False
+        ratio = difflib.SequenceMatcher(None, " ".join(bt), " ".join(tt)).ratio()
+        overlap = len(set(bt) & set(tt)) / max(len(set(bt)), len(set(tt)))
+        return ratio >= 0.78 or overlap >= 0.8
+
+    tech_html = root / "ireps_tech_tabulation.html"
+    if tech_html.is_file():
+        try:
+            html_txt = tech_html.read_text(encoding="utf-8", errors="ignore")
+            for vid, vname in re.findall(
+                r"viewVendordetails\s*\(\s*['\"](\d+)['\"]\s*,\s*['\"]([^'\"]+)['\"]\s*\)",
+                html_txt,
+            ):
+                if vid in vid_to_bkey:
+                    continue
+                vnk = _norm_firm(vname)
+                if vnk in name_to_key:
+                    vid_to_bkey[vid] = name_to_key[vnk]
+                else:
+                    for bk, pfirm in bkey_to_firm.items():
+                        if _uvam_firm_matches(pfirm, vname):
+                            vid_to_bkey[vid] = bk
+                            break
+        except OSError:
+            pass
+
+    def _clean_sister_entry(raw: str) -> str:
+        s = raw.strip()
+        s = re.sub(r"^M/s\.?\s+", "", s, flags=re.I)
+        s = re.sub(
+            r"[,;\s]+\b(?:regd\.?\s+)?office(?:\s*(?:&|and)?\s*(?:works?))?\s+(?:at|in)\b.*$",
+            "",
+            s,
+            flags=re.I,
+        )
+        return s.strip(" .,;:-\t\r\n")
+
+    uvam_pairs: dict[tuple[str, str], str] = {}
+    _, uvam_txt = _best_uvam_md(root)
+    if uvam_txt and bkey_to_firm:
+        norm_uvam = uvam_txt.replace("\xa0", " ")
+        vendor_hdrs = list(
+            re.finditer(r"(?:^|\n)\s*M/s\s+([^\n]+?)\s*(?:\n\s*)?\(ID-\s*(\d+)\)", norm_uvam, re.I)
+        )
+        for idx, m_vh in enumerate(vendor_hdrs):
+            v_name = re.sub(r"\s+", " ", m_vh.group(1)).strip()
+            v_id = m_vh.group(2).strip()
+            blk_end = vendor_hdrs[idx + 1].start() if idx + 1 < len(vendor_hdrs) else len(norm_uvam)
+            v_blk = norm_uvam[m_vh.end():blk_end]
+
+            src_bkey = vid_to_bkey.get(v_id) or name_to_key.get(_norm_firm(v_name))
+            if not src_bkey:
+                for bk, pfirm in bkey_to_firm.items():
+                    if _uvam_firm_matches(pfirm, v_name):
+                        src_bkey = bk
+                        break
+            if not src_bkey:
+                continue
+
+            m_rem = re.search(
+                r"(?:General\s+)?Remarks\s*:\s*(.+?)(?=\n\s*(?:Last\s+Quality\s+Audit|View\s+BoM|Current\s+status|Capacity)\b|$)",
+                v_blk,
+                re.I | re.S,
+            )
+            if not m_rem:
+                continue
+            rem_flat = re.sub(r"\s+", " ", m_rem.group(1)).strip()
+            if "sister" not in rem_flat.lower():
+                continue
+
+            declared_sisters: list[str] = []
+            m_allied = re.search(
+                r"(?:^|\s)ii\s*[\)\.]?\s*Allied\s*/?\s*Sister\s+concerns?\b"
+                r"(?:\s*\(?\s*Updated\s+on\s+[\d./-]+\s*\)?)?\s*[:\-]?\s*(.+?)"
+                r"(?=\s+(?:iii|iv|v)\s*[\)\.]|\s+(?:iii|iv|v)\s+(?:Firm|Production|Capacity|Prototype|Valid)\b|$)",
+                rem_flat,
+                re.I,
+            )
+            if m_allied:
+                raw_clause = m_allied.group(1).strip()
+                if not re.fullmatch(r"(?:nil|none|n/?a|not\s+applicable)\.?", raw_clause, re.I):
+                    parts = re.split(r"(?:^|\s+)\d+\s*[\)\.]\s+(?=[A-Z]|M/s\b)", raw_clause)
+                    for part in parts:
+                        for sub in part.split(";"):
+                            cleaned = _clean_sister_entry(sub)
+                            if cleaned and not re.fullmatch(r"(?:nil|none|n/?a)\.?", cleaned, re.I):
+                                declared_sisters.append(cleaned)
+            else:
+                for m_prose in re.finditer(
+                    r"\bsister\s+concern(?:\s+firm|\s+unit|\s+company)?\s+(?:of|to)\s+([^.;\n]+)",
+                    rem_flat,
+                    re.I,
+                ):
+                    cleaned = _clean_sister_entry(m_prose.group(1))
+                    if cleaned and not re.fullmatch(r"(?:nil|none|n/?a)\.?", cleaned, re.I):
+                        declared_sisters.append(cleaned)
+
+            for sis_name in declared_sisters:
+                for dst_bkey, dst_firm in bkey_to_firm.items():
+                    if dst_bkey == src_bkey:
+                        continue
+                    if _uvam_firm_matches(dst_firm, sis_name):
+                        pair = (src_bkey, dst_bkey) if src_bkey < dst_bkey else (dst_bkey, src_bkey)
+                        if pair not in uvam_pairs:
+                            uvam_pairs[pair] = f"UVAM ID-{v_id} lists {sis_name}"
+
     flags: list[dict[str, Any]] = []
     for kind, bucket in (
         ("Shared PAN/GSTIN Root", pan_map),
@@ -2115,6 +2232,14 @@ def _check_allied_sister_concerns(root: Path, tech_md: str) -> dict[str, Any]:
                         "bidders": sorted(bid_to_label.get(k, k) for k in bkeys),
                     }
                 )
+    for (b1, b2), evidence in sorted(uvam_pairs.items()):
+        flags.append(
+            {
+                "kind": "UVAM Declared Sister Concern",
+                "value": evidence,
+                "bidders": sorted(bid_to_label.get(k, k) for k in (b1, b2)),
+            }
+        )
 
     return {
         "bidders_checked": len(all_keys),

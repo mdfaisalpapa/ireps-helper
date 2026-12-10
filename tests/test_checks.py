@@ -496,6 +496,62 @@ class TestUnitHelpers(unittest.TestCase):
                 self.assertEqual(len(f["bidders"]), 2)
                 self.assertNotIn("GAMMA WORKS-DELHI [1003]", f["bidders"])
 
+    def test_uvam_declared_sister_concerns(self) -> None:
+        from tender_audit import checks_ireps
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "ireps_tech_tabulation.html").write_text(
+                "<a onclick=\"viewVendordetails('12341', 'HOLDWELL. COMPONENTS PVT LTD-RAIPUR');\">\n"
+                "<a onclick=\"viewVendordetails('26312', 'ROYAL ELASTOMERS PVT. LTD.-RAIPUR');\">\n"
+                "<a onclick=\"viewVendordetails('54126', 'RAVINDRA INDUSTRIES-BAHADURGARH');\">\n"
+                "<a onclick=\"viewVendordetails('79010', 'DISHITA ENTERPRISES PVT LTD-KOLKATA');\">\n"
+                "<a onclick=\"viewVendordetails('20993808', 'ELECTRONIC EQUIPMENT COMPANY PVT.LTD.-KOLKATA');\">\n",
+                encoding="utf-8",
+            )
+            tech_md = (
+                "| PO to be placed |\n"
+                "| S.No | Bidder's Name | In the name of | At Address |\n"
+                "| 1 | HOLDWELL. COMPONENTS PVT LTD-RAIPUR [101] | Bidder | Plot 1, Raipur, 492003 |\n"
+                "| 2 | ROYAL ELASTOMERS PVT. LTD.-RAIPUR [102] | Bidder | Plot 2, Raipur, 492003 |\n"
+                "| 3 | RAVINDRA INDUSTRIES-BAHADURGARH [103] | Bidder | Plot 3, Bahadurgarh, 124507 |\n"
+                "| 4 | DISHITA ENTERPRISES PVT LTD-KOLKATA [104] | Bidder | Plot 4, Kolkata, 700001 |\n"
+                "| 5 | ELECTRONIC EQUIPMENT COMPANY PVT.LTD.-KOLKATA [105] | Bidder | Plot 5, Kolkata, 700001 |\n"
+                "| 6 | SHAKTI INDUSTRIES-HARIDWAR [106] | Bidder | Plot 6, Haridwar, 249401 |\n"
+                "| ---End Of Report--- |\n"
+            )
+            (root / "uvam_directory_3100584.md").write_text(
+                "M/s HOLDWELL. COMPONENTS PVT LTD-RAIPUR\n"
+                " (ID- 12341)\n"
+                "Remarks:  i)Prototypes approved: 6 mm NCR GRSP ii) Allied/Sister concern 1. Royal Elastomers Pvt. Ltd. 2. Royal Fasteners NE Pvt. Ltd iii) Firm compliant\n\n"
+                "M/s ROYAL ELASTOMERS PVT. LTD.-RAIPUR\n"
+                " (ID- 26312)\n"
+                "General Remarks: i) Prototypes approved: 6mm NCR GRSP ii) Allied/Sister concern : 1) Holdwell Components Pvt Ltd 2) M/s Royal Fastners (NE) Pvt Ltd iii) Firm compliant\n\n"
+                "M/s RAVINDRA INDUSTRIES-BAHADURGARH\n"
+                " (ID- 54126)\n"
+                "General Remarks: i) Prototypes approved ii) Allied/Sister concern (Updated on 05/01/2024): Parul Rubber Products Pvt.Ltd. office & works at Howrah iii) Firm compliant\n\n"
+                "M/s DISHITA ENTERPRISES PVT LTD-KOLKATA\n"
+                " (ID- 79010)\n"
+                "General Remarks: This firm is sister concern firm of Electronic Equipment Company PVT LTD.\n\n"
+                "M/s SHAKTI INDUSTRIES-HARIDWAR\n"
+                " (ID- 1029573)\n"
+                "General Remarks: i) Prototypes approved ii) Allied/Sister concern (Updated on 05/01/2024): Nil iii) Firm compliant\n",
+                encoding="utf-8",
+            )
+
+            res = checks_ireps._check_allied_sister_concerns(root, tech_md)
+            uvam_flags = [f for f in res["flags"] if f["kind"] == "UVAM Declared Sister Concern"]
+            # Mutual HOLDWELL <-> ROYAL deduplicated into 1 flag + DISHITA -> ELECTRONIC EQUIPMENT = 2 flags total
+            self.assertEqual(len(uvam_flags), 2)
+            self.assertEqual(
+                uvam_flags[0]["bidders"],
+                ["HOLDWELL. COMPONENTS PVT LTD-RAIPUR [101]", "ROYAL ELASTOMERS PVT. LTD.-RAIPUR [102]"],
+            )
+            self.assertEqual(
+                uvam_flags[1]["bidders"],
+                ["DISHITA ENTERPRISES PVT LTD-KOLKATA [104]", "ELECTRONIC EQUIPMENT COMPANY PVT.LTD.-KOLKATA [105]"],
+            )
+
     def test_is_standard_clause_delivery_schedule_guard(self) -> None:
         from tender_audit import checks_ireps
 
