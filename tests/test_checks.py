@@ -179,13 +179,15 @@ class TestUnitHelpers(unittest.TestCase):
         nit = (
             "## Special Conditions\n"
             "1 | Custom delivery schedule for this tender.\n"
-            "## Undertakings\n"
+            "# **6. Bidders shall confirm and certify on the behalf of the tenderer including its constituents as under:**\n"
             "1 | I/we the tenderer (s) am/are signing this document after carefully reading the contents.\n"
+            "8 | I/we understand that if the contents of the certificate submitted by us are found to be forged/false at any time during process for evaluation of tenders.\n"
         )
         clauses = checks._extract_nit_clauses(nit)
-        self.assertEqual(len(clauses), 2)
+        self.assertEqual(len(clauses), 3)
         self.assertEqual(clauses[0][0], "Special Conditions")
         self.assertEqual(clauses[1][0], "Undertakings")
+        self.assertEqual(clauses[2][0], "Undertakings")
 
     def test_technical_attachment_tiering(self) -> None:
         import json as _json

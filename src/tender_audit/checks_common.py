@@ -113,7 +113,7 @@ def _extract_nit_clauses(clean_text: str) -> list[tuple[str, str, str]]:
         r"(ELIGIBILITY CONDITIONS|Special Eligibility Criteria|COMPLIANCE CONDITIONS|Check List|"
         r"Commercial-Compliance|General Instructions|Other Conditions|Special Conditions|"
         r"Technical-Compliances|DOCUMENTS ATTACHED WITH TENDER|RESPONSIVENESS|T AND C|"
-        r"Undertakings?|Bidder Certifications?)\b",
+        r"Undertakings?|Bidder Certifications?|Bidders shall confirm and certify\b[^:\n]*)",
         re.I,
     )
     row_start_re = re.compile(r"^\|?\s*(\d{1,2})\s*(?:\||\s)\s*(.+)$")
@@ -131,10 +131,15 @@ def _extract_nit_clauses(clean_text: str) -> list[tuple[str, str, str]]:
         s = line.strip()
         if not s:
             continue
-        m_sec = section_re.search(s.replace("*", ""))
-        if m_sec and len(s) < 90:
+        s_plain = s.replace("*", "").strip()
+        m_sec = section_re.search(s_plain)
+        if m_sec and len(s_plain) < 130:
             flush()
-            section = m_sec.group(1).strip()
+            sec_raw = m_sec.group(1).strip()
+            if re.match(r"^Bidders\s+shall\s+confirm\s+and\s+certify\b", sec_raw, re.I):
+                section = "Undertakings"
+            else:
+                section = sec_raw
             continue
         # Skip boilerplate table header lines
         if re.match(r"^\|?\s*\*?\*?S\.No\*?\*?", s, re.I):
