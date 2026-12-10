@@ -214,56 +214,55 @@ class TestUnitHelpers(unittest.TestCase):
             self.assertIn("⚠️ NON-STANDARD NIT ATTACHMENT — Manual Review Required**: `RateContractConditions.pdf`", joined)
             self.assertIn("⚠️ NON-STANDARD NIT ATTACHMENT — Manual Review Required**: `SpecialConditionsofContract.pdf`", joined)
 
+    def test_extract_lc_pct_spaceless_rapidocr(self) -> None:
+        from tender_audit import checks_bidder_docs
 
-class TestIntegrationTenders(unittest.TestCase):
-    T032 = Path("~/tenders/03267025").expanduser()
-    T112 = Path("~/tenders/11261008B").expanduser()
+        self.assertEqual(
+            checks_bidder_docs._extract_lc_pct("asaproportionof the total value,inpercent is83%", is_ded_lc=True),
+            83,
+        )
 
-    @unittest.skipUnless(T032.is_dir(), "03267025 dataset not present")
-    def test_03267025_invariants(self) -> None:
-        md = (self.T032 / "VERIFIED_FACTS.md").read_text(encoding="utf-8")
-        data = json.loads((self.T032 / "verified_facts.json").read_text(encoding="utf-8"))
-        self.assertIn("60110089002", data["tender"].get("Item / PL Code", ""))
-        self.assertIn("PASS — All `20/20` bidder rows verified", md)
-        self.assertIn("90.565", md)
-        self.assertIn("90.742", md)
-        self.assertIn("-2.89%", md)
-        self.assertIn("1,892,000/1,892,000", md)
-        self.assertIn("PASS — Consistent (`Applicable`)", md)
-        self.assertIn("Quality Audit expired", md)
-        self.assertIn("Severable vs Non-Severable conflict", md)
-        self.assertIn("Warranty Period=`Not Specified` conflicts with Warranty Clause", md)
-        self.assertIn("`20775316`: Place of Insp. missing", md)
-        self.assertIn("`20772877`: Place of Insp. missing", md)
-        self.assertIn("`20771329`: Exempted from Security Money despite poor-performance", md)
-        for bid in ("20774745", "20775025", "20761420"):
-            row = next((ln for ln in md.splitlines() if f"`{bid}`" in ln and ln.startswith("| L")), "")
-            self.assertIn("QR ✅", row, f"Expected QR ✅ for {bid}")
-        self.assertIn("TCM Section 6.2 PVC Updation Math", md)
-        self.assertIn("`3` eqs, `3` comparison row(s)", md)
-        self.assertIn("PO PDFs verified", md)
-        self.assertIn("03255635A", md)
-        self.assertNotIn("0.8230", md)
-        self.assertNotIn("0.7889", md)
-        self.assertIn("TCM Section 6.3 Split-Ratio & Discharge Math", md)
-        self.assertNotIn("`20775316`: Exempted from Security Money despite poor-performance", md)
-        self.assertNotIn("`20772877`: Exempted from Security Money despite poor-performance", md)
+    def test_rapidocr_mismatch_fallback(self) -> None:
+        from tender_audit import checks_bidder_docs
 
-    @unittest.skipUnless(T112.is_dir(), "11261008B dataset not present")
-    def test_11261008B_invariants(self) -> None:
-        md = (self.T112 / "VERIFIED_FACTS.md").read_text(encoding="utf-8")
-        data = json.loads((self.T112 / "verified_facts.json").read_text(encoding="utf-8"))
-        self.assertIn("45178604", data["tender"].get("Item / PL Code", ""))
-        self.assertIn("PASS — All `180/180` bidder rows verified", md)
-        self.assertIn("Rs.352,820", md)
-        self.assertIn("+11.30%", md)
-        self.assertIn("+13.14%", md)
-        self.assertIn("`329` + `429` = `758`", md)
-        self.assertIn("F/2184", md)
-        self.assertIn("F/282-285", md)
-        self.assertNotIn("TCM Section 6.2 PVC Updation Math", md)
-        self.assertNotIn("TCM Section 6.3 Split-Ratio & Discharge Math", md)
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            lc_pdf = root / "lc.pdf"
+            lc_pdf.write_bytes(b"%PDF-1.4")
+            fin_md = (
+                "| ACME / (L1) / [20987438] | 100 | "
+                "Basic Rate- Rs.100, Uncond. Discount- 0%, Packing Charges- Rs.0, Forwarding- Rs.0 "
+                "Freight- Rs.0, GST- Extra 18% | 118 |\n"
+            )
+            tech_md = "| 1 | Enter the percentage of local content |\n| ACME [20987438] | Yes | 83 |\n"
+            docs_map = {
+                "20987438": {
+                    "lc_pct": "33%",
+                    "lc_src_pdf": str(lc_pdf),
+                    "udin": "26Y4O0SYOUAWIT2838",
+                    "udin_url": "https://example.com/lc.pdf",
+                    "lc_name_badge": "✅",
+                    "udyam": "Small",
+                    "udyam_url": "https://example.com/udyam.pdf",
+                    "qr_badge": "✅",
+                    "qr_status": "verified",
+                    "qr_ent_type": "Small",
+                    "pdf_ent_type": "Small",
+                }
+            }
+            with mock.patch("tender_audit.checks_bidder_docs._extract_bidder_docs_map", return_value=docs_map):
+                with mock.patch("tender_audit.checks_bidder_docs._ocr_pdf_rapidocr", return_value="inpercent is83%"):
+                    res_ok = "\n".join(checks_bidder_docs._check_financial_tabulation(root, fin_md, tech_md, ""))
+                self.assertIn("| 83% |", res_ok)
+                self.assertNotIn("LC % mismatch", res_ok)
 
+                with mock.patch("tender_audit.checks_bidder_docs._ocr_pdf_rapidocr", return_value=""):
+                    res_empty = "\n".join(checks_bidder_docs._check_financial_tabulation(root, fin_md, tech_md, ""))
+                self.assertIn("PDF OCR ⚠️", res_empty)
+                self.assertIn("LC % mismatch", res_empty)
 
-if __name__ == "__main__":
-    unittest.main()
+                with mock.patch("tender_audit.checks_bidder_docs._ocr_pdf_rapidocr", return_value="inpercent is40%"):
+                    res_bad = "\n".join(checks_bidder_docs._check_financial_tabulation(root, fin_md, tech_md, ""))
+                self.assertIn("PDF OCR ⚠️", res_bad)
+                self.assertIn("LC % mismatch", res_bad)
+

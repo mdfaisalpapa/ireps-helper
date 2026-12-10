@@ -22,6 +22,32 @@ from PIL import Image
 _logger = logging.getLogger(__name__)
 
 
+def _extract_lc_pct(txt: str, is_ded_lc: bool = False) -> int | None:
+    """Extract Local Content % (0..100) from OCR/PDF text, tolerating spaceless RapidOCR output."""
+    txt_lc = re.sub(r"[oO0]\s*/\s*[oO09%]", "%", txt)
+    txt_lc = re.sub(r"\b[lI1][oO0]{2}\s*%", "100%", txt_lc)
+    txt_lc = re.sub(
+        r"minimum\s+local\s+content\s*(?:is\s*)?\(?\s*50\s*%\s*(?:and|or)?\s*(?:above)?\s*\)?",
+        "",
+        txt_lc,
+        flags=re.I,
+    )
+    txt_lc = re.sub(r"local\s+content\s+is\s+minimum\s+50\s*%", "", txt_lc, flags=re.I)
+    txt_lc = re.sub(r"95\s*%\s*(?:payment|against|balance)", "", txt_lc, flags=re.I)
+    m_pct = (
+        re.search(r"in\s*percent\s*is\s*\(?(\d{2,3}(?:\.\d+)?)", txt_lc, re.I)
+        or re.search(r"local\s*content[^\d\n]{0,50}(\d{2,3}(?:\.\d+)?)\s*%?", txt_lc, re.I)
+        or re.search(r"(\d{2,3}(?:\.\d+)?)\s*%\s*local\s+content", txt_lc, re.I)
+        or re.search(r"\bis\s+(\d{2,3}(?:\.\d+)?)\s*%", txt_lc, re.I)
+        or (re.search(r"(\d{2,3}(?:\.\d+)?)\s*%", txt_lc) if is_ded_lc else None)
+    )
+    if m_pct:
+        pct_num = round(float(m_pct.group(1)))
+        if 0 <= pct_num <= 100:
+            return pct_num
+    return None
+
+
 from tender_audit.checks_common import (
     _BIDDER_DOC_KEYWORDS,
     _FIRM_STOP_WORDS,
@@ -40,6 +66,7 @@ from tender_audit.checks_common import (
     _firm_name_matches,
     _fmt_rate,
     _ireps_doc_url_map,
+    _ocr_pdf_rapidocr,
     _parse_num,
     _read,
     clear_run_cache,
@@ -158,22 +185,10 @@ def _check_bidder_docs(root: Path, fin_text: str, nit_text: str) -> list[str]:
                     k in pdf.name.lower()
                     for k in ("local", "makeinindia", "-lc", "_lc", "self_decla", "delcer", "cacert")
                 )
-                txt_lc = re.sub(r"[oO0]\s*/\s*[oO09%]", "%", txt)
-                txt_lc = re.sub(r"\b[lI1][oO0]{2}\s*%", "100%", txt_lc)
-                txt_lc = re.sub(r"minimum\s+local\s+content\s*(?:is\s*)?\(?\s*50\s*%\s*(?:and|or)?\s*(?:above)?\s*\)?", "", txt_lc, flags=re.I)
-                txt_lc = re.sub(r"local\s+content\s+is\s+minimum\s+50\s*%", "", txt_lc, flags=re.I)
-                txt_lc = re.sub(r"95\s*%\s*(?:payment|against|balance)", "", txt_lc, flags=re.I)
-                m_pct = (
-                    re.search(r"in\s+percent\s+is\s*\(?(\d{2,3}(?:\.\d+)?)", txt_lc, re.I)
-                    or re.search(r"local\s+content[^\d\n]{0,50}(\d{2,3}(?:\.\d+)?)\s*%?", txt_lc, re.I)
-                    or re.search(r"(\d{2,3}(?:\.\d+)?)\s*%\s*local\s+content", txt_lc, re.I)
-                    or re.search(r"\bis\s+(\d{2,3}(?:\.\d+)?)\s*%", txt_lc, re.I)
-                    or (re.search(r"(\d{2,3}(?:\.\d+)?)\s*%", txt_lc) if is_ded_lc else None)
-                )
-                if m_pct and (lc_pct == "?" or is_ded_lc):
-                    pct_num = round(float(m_pct.group(1)))
-                    if 0 <= pct_num <= 100:
-                        lc_pct = f"{pct_num}%"
+                pct_num = _extract_lc_pct(txt, is_ded_lc=is_ded_lc)
+                m_pct = pct_num is not None
+                if pct_num is not None and (lc_pct == "?" or is_ded_lc):
+                    lc_pct = f"{pct_num}%"
                 found_udin = _extract_udin(txt)
                 if found_udin and udin == "?":
                     udin = found_udin
@@ -428,8 +443,23 @@ def _check_financial_tabulation(root: Path, fin_text: str, tech_md: str = "", ni
             if dinfo.get("lc_pct", "?") == "?" and not udin_url:
                 review_notes.append("No LC/MII doc")
             elif ireps_lc is not None and pdf_lc_num is not None and ireps_lc != pdf_lc_num:
-                lc_cell = f"{ireps_lc}% (IREPS) / {dinfo['lc_pct']} (PDF OCR ⚠️)"
-                review_notes.append(f"LC % mismatch: IREPS={ireps_lc}% vs PDF OCR={pdf_lc_num}% (verify scan)")
+                resolved_by_rapidocr = False
+                lc_src_pdf_str = dinfo.get("lc_src_pdf", "")
+                if lc_src_pdf_str and Path(lc_src_pdf_str).is_file():
+                    r_txt = _ocr_pdf_rapidocr(
+                        Path(lc_src_pdf_str),
+                        root / "_extracted" / "bidder_docs_cache",
+                        bid_id,
+                    )
+                    r_pct = _extract_lc_pct(r_txt, is_ded_lc=True) if r_txt else None
+                    if r_pct == ireps_lc:
+                        date_suffix = str(dinfo.get("lc_pct", ""))[len(m_lc_num.group(0)) :].lstrip("%") if m_lc_num else ""
+                        pdf_lc_num = ireps_lc
+                        lc_cell = f"{ireps_lc}%{date_suffix}"
+                        resolved_by_rapidocr = True
+                if not resolved_by_rapidocr:
+                    lc_cell = f"{ireps_lc}% (IREPS) / {dinfo['lc_pct']} (PDF OCR ⚠️)"
+                    review_notes.append(f"LC % mismatch: IREPS={ireps_lc}% vs PDF OCR={pdf_lc_num}% (verify scan)")
             elif pdf_lc_num is not None and pdf_lc_num < 50:
                 review_notes.append(f"LC {pdf_lc_num}% (<50%)")
             if "Post-opening" in str(dinfo.get("lc_pct", "")):
@@ -1036,22 +1066,10 @@ def _extract_bidder_docs_map(root: Path, fin_text: str, nit_text: str) -> dict[s
                     k in pdf.name.lower()
                     for k in ("local", "makeinindia", "-lc", "_lc", "self_decla", "delcer", "cacert")
                 )
-                txt_lc = re.sub(r"[oO0]\s*/\s*[oO09%]", "%", txt)
-                txt_lc = re.sub(r"\b[lI1][oO0]{2}\s*%", "100%", txt_lc)
-                txt_lc = re.sub(r"minimum\s+local\s+content\s*(?:is\s*)?\(?\s*50\s*%\s*(?:and|or)?\s*(?:above)?\s*\)?", "", txt_lc, flags=re.I)
-                txt_lc = re.sub(r"local\s+content\s+is\s+minimum\s+50\s*%", "", txt_lc, flags=re.I)
-                txt_lc = re.sub(r"95\s*%\s*(?:payment|against|balance)", "", txt_lc, flags=re.I)
-                m_pct = (
-                    re.search(r"in\s+percent\s+is\s*\(?(\d{2,3}(?:\.\d+)?)", txt_lc, re.I)
-                    or re.search(r"local\s+content[^\d\n]{0,50}(\d{2,3}(?:\.\d+)?)\s*%?", txt_lc, re.I)
-                    or re.search(r"(\d{2,3}(?:\.\d+)?)\s*%\s*local\s+content", txt_lc, re.I)
-                    or re.search(r"\bis\s+(\d{2,3}(?:\.\d+)?)\s*%", txt_lc, re.I)
-                    or (re.search(r"(\d{2,3}(?:\.\d+)?)\s*%", txt_lc) if is_ded_lc else None)
-                )
-                if m_pct and (lc_pct == "?" or is_ded_lc):
-                    pct_num = round(float(m_pct.group(1)))
-                    if 0 <= pct_num <= 100:
-                        lc_pct = f"{pct_num}%"
+                pct_num = _extract_lc_pct(txt, is_ded_lc=is_ded_lc)
+                m_pct = pct_num is not None
+                if pct_num is not None and (lc_pct == "?" or is_ded_lc):
+                    lc_pct = f"{pct_num}%"
                 found_udin = _extract_udin(txt)
                 if found_udin and udin == "?":
                     udin = found_udin
@@ -1216,6 +1234,7 @@ def _extract_bidder_docs_map(root: Path, fin_text: str, nit_text: str) -> dict[s
             udyam_url = udyam_src_pdf.resolve().as_uri()
         docs_map[bid_id] = {
             "lc_pct": f"{lc_pct}{lc_date_note}",
+            "lc_src_pdf": str(lc_src_pdf) if lc_src_pdf else "",
             "udin": udin,
             "udin_url": udin_url,
             "lc_name_badge": lc_name_badge,

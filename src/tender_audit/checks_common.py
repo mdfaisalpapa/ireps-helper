@@ -5,6 +5,7 @@ from __future__ import annotations
 import difflib
 import html as _html
 import json
+import logging
 import re
 import urllib.request
 from collections import defaultdict
@@ -17,7 +18,9 @@ import pymupdf
 import pytesseract
 from PIL import Image
 
+_logger = logging.getLogger(__name__)
 _RUN_CACHE: dict[str, Any] = {}
+_RAPIDOCR_ENGINE: Any = None
 
 
 def clear_run_cache() -> None:
@@ -306,4 +309,42 @@ def _ireps_doc_url_map(root: Path) -> dict[tuple[str, str], str]:
                 f"https://www.ireps.gov.in{base_prefix}/{bid_id}/{doc_id}-{quote(fname, safe='._-()')}"
             )
     return url_map
+
+
+def _ocr_pdf_rapidocr(pdf_path: Path, cache_dir: Path, bid_id: str, max_pages: int = 5) -> str:
+    """Optional cached RapidOCR fallback for PDFs when Tesseract LC% disagrees with IREPS."""
+    global _RAPIDOCR_ENGINE
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    cached = cache_dir / f"{bid_id}_{pdf_path.stem}.rapidocr.md"
+    if cached.is_file() and cached.stat().st_size > 0:
+        return cached.read_text(encoding="utf-8", errors="replace")
+
+    try:
+        import numpy as np  # type: ignore
+        from rapidocr_onnxruntime import RapidOCR  # type: ignore
+    except ImportError:
+        return ""
+
+    try:
+        if _RAPIDOCR_ENGINE is None:
+            _RAPIDOCR_ENGINE = RapidOCR()
+        doc = pymupdf.open(pdf_path)
+        pages_out: list[str] = []
+        try:
+            for i in range(min(max_pages, len(doc))):
+                pix = doc[i].get_pixmap(dpi=200)
+                ch = 4 if pix.alpha else 3
+                arr = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, ch)
+                res, _ = _RAPIDOCR_ENGINE(arr)
+                lines = [item[1] for item in (res or []) if len(item) >= 2 and item[1]]
+                pages_out.append(f"<!-- Page {i + 1} -->\n" + "\n".join(lines))
+        finally:
+            doc.close()
+        text = "\n\n".join(pages_out).strip()
+        if text:
+            cached.write_text(text, encoding="utf-8")
+        return text
+    except (OSError, RuntimeError, ValueError) as exc:
+        _logger.debug("RapidOCR failed for %s: %s", pdf_path, exc)
+        return ""
 
