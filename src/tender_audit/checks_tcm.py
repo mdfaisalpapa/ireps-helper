@@ -100,6 +100,18 @@ from tender_audit.checks_eoffice import (
 _logger = logging.getLogger(__name__)
 
 
+def _compute_sr_splitting_rule(l1_rate: float, l2_rate: float) -> dict[str, Any]:
+    """Compute statutory Southern Railway Pre-Decided Splitting band per Part B Para 5.2.2."""
+    diff_pct = round((l2_rate - l1_rate) / l1_rate * 100.0, 2) if l1_rate > 0 else 0.0
+    if diff_pct <= 3.0:
+        return {"diff_pct": diff_pct, "min_l1_pct": 60.0, "max_l2_pct": 40.0, "allow_split": True, "ratio": "60:40 (Para 5.2.2)"}
+    if diff_pct <= 5.0:
+        return {"diff_pct": diff_pct, "min_l1_pct": 65.0, "max_l2_pct": 35.0, "allow_split": True, "ratio": "65:35 (Para 5.2.2)"}
+    if diff_pct <= 15.0:
+        return {"diff_pct": diff_pct, "min_l1_pct": 65.0, "max_l2_pct": 35.0, "allow_split": True, "ratio": ">=65% on L1 (Para 5.2.2)"}
+    return {"diff_pct": diff_pct, "min_l1_pct": 100.0, "max_l2_pct": 0.0, "allow_split": False, "ratio": "No splitting normally (>15%, Para 5.2.2)"}
+
+
 def _check_eoffice_performance_vs_eligibility(root: Path, nit_text: str, eo_text: str, tc_text: str) -> list[str]:
     """Verify eOffice performance/PO folios (referenced in TCM/eOffice) match NIT Eligibility item/spec."""
     complete_pdf = _find_eoffice_correspondence_pdf(root)
@@ -463,6 +475,54 @@ def _check_sr_tender_condition_rules(
             app_pct = round(app_qty / tot_rec * 100.0, 1)
             flag_80 = "**PASS**" if app_pct >= 80.0 else "**⚠️ VIOLATION (< 80% on Approved)**"
             out.append(f"- **Approved Vendor Share (`Part B Para 3.2.3`)**: `{app_qty:,.0f}/{tot_rec:,.0f}` nos. (`{app_pct}%`) recommended on Approved vendors -> {flag_80}")
+
+    # 8. Pre-Decided Splitting (Part B Para 5.0 / 5.2.2 / 5.5)
+    has_nit_split = bool(
+        re.search(r"pre-decided.*split|split\s+clause|para\s*5\.2|para\s*5\.0\s+of\s+part\s*b", f"{plain_nit}\n{tech_md or ''}", re.I)
+    )
+    bid_turs: list[tuple[str, float]] = []
+    if fin_text:
+        seen_b: set[str] = set()
+        for m_t in re.finditer(
+            r"\|\s*[^|/\n]+/\s*\(\s*L\d+\s*\)\s*/\s*\[(\d+)\][^|]*\|[^|]*\|[^|]*\|\s*([\d,]+(?:\.\d{1,4})?)\s*\|",
+            fin_text,
+        ):
+            bid_id_t = m_t.group(1)
+            if bid_id_t in seen_b:
+                continue
+            seen_b.add(bid_id_t)
+            bid_turs.append((bid_id_t, _parse_num(m_t.group(2))))
+    if uvam_status:
+        app_turs = [(b, r) for b, r in bid_turs if uvam_status.get(b) == "Approved"]
+        if len(app_turs) >= 2:
+            bid_turs = app_turs
+    bid_turs.sort(key=lambda x: x[1])
+    if len(bid_turs) >= 2:
+        (l1_bid_s, l1_tur_s), (l2_bid_s, l2_tur_s) = bid_turs[0], bid_turs[1]
+        sp_rule = _compute_sr_splitting_rule(l1_tur_s, l2_tur_s)
+        nit_lbl = "Pre-decided splitting ENABLED" if has_nit_split else "Not stipulated in NIT (Para 5.1)"
+        rec_by_bid: dict[str, float] = {}
+        if tc_text and "7.0" in tc_text:
+            sec7_s = tc_text.split("7.0", 1)[1]
+            for bid_id_r, q_r in re.findall(r"\[BidId\s*:\s*(\d+)\]\s*(?:\t|\|)\s*L\d+\s*(?:\t|\|)\s*(?!Passover)[^\t|\n]+\s*(?:\t|\|)\s*([\d,.]+)", sec7_s, re.I):
+                rec_by_bid[bid_id_r] = rec_by_bid.get(bid_id_r, 0.0) + _parse_num(q_r)
+        tot_rec_s = sum(rec_by_bid.values())
+        status_s = "**PASS**"
+        if tot_rec_s > 0:
+            n_rec_firms = sum(1 for v in rec_by_bid.values() if v > 0)
+            l1_share = round(rec_by_bid.get(l1_bid_s, 0.0) / tot_rec_s * 100.0, 1)
+            if n_rec_firms > 1 and not has_nit_split:
+                status_s = "**⚠️ REVIEW** (No NIT split clause — requires L1 capacity justification per Para `5.1`)"
+            elif n_rec_firms > 1 and sp_rule["diff_pct"] > 15.0:
+                status_s = "**⚠️ REVIEW** (L1–L2 diff > 15% — splitting requires TC merits justification per Para `5.2.2`)"
+            elif n_rec_firms > 1 and l1_share < sp_rule["min_l1_pct"]:
+                status_s = f"**⚠️ VIOLATION** (L1 share `{l1_share}%` < statutory min `{sp_rule['min_l1_pct']}%` per Para `5.2.2`)"
+            elif n_rec_firms == 1 and has_nit_split and sp_rule["diff_pct"] <= 15.0:
+                status_s = "**INFO** (100% on L1 — ensure non-splitting reason is recorded per Para `5.5`)"
+        out.append(
+            f"- **Pre-Decided Splitting (`Part B Para 5.0 / 5.2.2`)**: {nit_lbl}; "
+            f"L1 vs L2 diff = `{sp_rule['diff_pct']:.2f}%` -> statutory band `{sp_rule['ratio']}` | {status_s}"
+        )
 
     return out
 

@@ -400,6 +400,53 @@ class TestUnitHelpers(unittest.TestCase):
         self.assertEqual(devs[0]["kind"], "Technical")
         self.assertIn("IS:2062", devs[0]["detail"])
 
+    def test_compute_sr_splitting_rule_regimes(self) -> None:
+        from tender_audit import checks_tcm
+
+        r1 = checks_tcm._compute_sr_splitting_rule(100.0, 102.5)
+        self.assertEqual(r1["min_l1_pct"], 60.0)
+        self.assertTrue(r1["allow_split"])
+
+        r2 = checks_tcm._compute_sr_splitting_rule(100.0, 104.0)
+        self.assertEqual(r2["min_l1_pct"], 65.0)
+        self.assertEqual(r2["ratio"], "65:35 (Para 5.2.2)")
+
+        r3 = checks_tcm._compute_sr_splitting_rule(100.0, 110.0)
+        self.assertEqual(r3["min_l1_pct"], 65.0)
+        self.assertEqual(r3["ratio"], ">=65% on L1 (Para 5.2.2)")
+
+        r4 = checks_tcm._compute_sr_splitting_rule(100.0, 120.0)
+        self.assertEqual(r4["min_l1_pct"], 100.0)
+        self.assertFalse(r4["allow_split"])
+
+        with tempfile.TemporaryDirectory() as td:
+            fin_ml = (
+                "| ACME / (L1) / [1001] | 100 | Basic Rate- Rs.76.00,\nGST- Extra 18.00% | 90.5650 |\n"
+                "| BETA / (L2) / [1002] | 100 | Basic Rate- Rs.76.15,\nGST- Extra 18.00% | 90.7420 |\n"
+            )
+            res = "\n".join(checks_tcm._check_sr_tender_condition_rules(Path(td), tc_text="7.0\n", fin_text=fin_ml, tech_md="", nit_text="Split Clause applies"))
+            self.assertIn("Pre-Decided Splitting (`Part B Para 5.0 / 5.2.2`)", res)
+            self.assertIn("60:40 (Para 5.2.2)", res)
+
+    def test_parse_warranty_months_and_compliance(self) -> None:
+        from tender_audit import checks_ireps
+
+        self.assertEqual(checks_ireps._parse_warranty_months("60 months from commissioning or 72 months from supply"), 60)
+        self.assertEqual(checks_ireps._parse_warranty_months("8 years"), 96)
+        self.assertEqual(checks_ireps._parse_warranty_months("30 months"), 30)
+        self.assertIsNone(checks_ireps._parse_warranty_months("As per IRS conditions"))
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            tech_md = (
+                "| 1 | Guarantee / Warranty: 60 months from commissioning |\n"
+                "| ACME [1001] | Yes | As per tender |\n"
+                "| BETA [1002] | Yes | 12 months only |\n"
+            )
+            res = "\n".join(checks_ireps._check_guarantee_warranty("", tech_md, root))
+            self.assertIn("DOWNWARD WARRANTY DEVIATION (`12m` < `60m`", res)
+            self.assertNotIn("ACME [1001]", res)
+
 
 class TestIntegrationTenders(unittest.TestCase):
     T032 = Path("~/tenders/03267025").expanduser()

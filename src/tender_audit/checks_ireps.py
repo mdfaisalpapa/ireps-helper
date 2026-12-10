@@ -20,6 +20,18 @@ import pytesseract
 from PIL import Image
 
 
+def _parse_warranty_months(text: str) -> int | None:
+    """Parse explicit warranty duration in months (returning minimum if multiple appear)."""
+    if not text:
+        return None
+    months: list[int] = []
+    for m in re.finditer(r"(\d+)\s*months?\b", text, re.I):
+        months.append(int(m.group(1)))
+    for m in re.finditer(r"(\d+)\s*years?\b", text, re.I):
+        months.append(int(m.group(1)) * 12)
+    return min(months) if months else None
+
+
 def _compute_sr_emd(advertised_value: float) -> dict[str, Any]:
     """Compute statutory Southern Railway EMD per Part A Para 2.1(a), 2.3."""
     if advertised_value <= 2_500_000:
@@ -791,13 +803,29 @@ def _check_guarantee_warranty(nit_text: str, tech_md: str, root: Path) -> list[s
                         reqs.append(f"{md_p.stem}: `{re.sub(r'\\s+', ' ', m_gw.group(1)).strip()[:140]}`")
                         break
 
+    req_months: int | None = None
+    for r_item in reqs:
+        pm = _parse_warranty_months(r_item)
+        if pm is not None:
+            req_months = pm if req_months is None else min(req_months, pm)
+    if req_months is None and tech_md:
+        for t_line in tech_md.splitlines():
+            if "warranty" in t_line.lower() or "guarantee" in t_line.lower():
+                pm = _parse_warranty_months(t_line)
+                if pm is not None:
+                    req_months = pm if req_months is None else min(req_months, pm)
+
     if not reqs:
+        if req_months is None:
+            req_months = 30
         out.append(
             "- **Guarantee / Warranty Requirement**: Not explicitly specified in NIT/Spec — "
-            "**Default: Warranty as per IRS Conditions of Contract applies**"
+            "**Default: SR Part B Para `11.0(b)` (30 months from delivery; 60-day rectification/replacement SLA per Para `11.0(c)`)**"
         )
     else:
-        out.append("- **Guarantee / Warranty Requirement**: " + " | ".join(reqs[:3]))
+        if req_months is None:
+            req_months = 30
+        out.append("- **Guarantee / Warranty Requirement** (`Part B Para 11.0(b)`): " + " | ".join(reqs[:3]))
 
     if not tech_md:
         return out
@@ -833,19 +861,35 @@ def _check_guarantee_warranty(nit_text: str, tech_md: str, root: Path) -> list[s
         total_bidders = max(total_bidders, len(fmap))
         for firm, (comp, rem) in sorted(fmap.items()):
             rem_low = rem.lower()
-            if comp.lower() not in ("yes", "y") or (
+            q_months = _parse_warranty_months(rem)
+            downward = (
+                q_months is not None
+                and req_months is not None
+                and q_months < req_months
+                and "as per tender" not in rem_low
+                and "no deviation" not in rem_low
+            )
+            if downward:
+                deviations.append(
+                    f"{cl_label} `{firm}` DOWNWARD WARRANTY DEVIATION (`{q_months}m` < `{req_months}m` required per Part B Para `11.0(b)`; Remarks=`{rem}`)"
+                )
+            elif comp.lower() not in ("yes", "y") or (
                 any(k in rem_low for k in ("deviation", "instead", "except", "not agreed", "months only"))
                 and "no deviation" not in rem_low
             ):
                 deviations.append(f"{cl_label} `{firm}` (Complied=`{comp}`, Remarks=`{rem}`)")
 
-    # Also check Deviations table in ireps_tech_tabulation.md & bidder_offers/
-    dev_idx = tech_md.find("| Deviations")
-    if dev_idx != -1:
-        for line in tech_md[dev_idx : dev_idx + 6000].splitlines():
-            low = line.lower()
-            if ("warranty" in low or "guarantee" in low) and "no deviation" not in low:
-                deviations.append(f"Deviations table: `{re.sub(r'\\s+', ' ', line).strip()[:120]}`")
+    # Also check Deviations table via _extract_bidder_deviations & bidder_offers/
+    for d in _extract_bidder_deviations(tech_md):
+        det_low = d["detail"].lower()
+        if "warranty" in det_low or "guarantee" in det_low:
+            q_months = _parse_warranty_months(d["detail"])
+            if q_months is not None and req_months is not None and q_months < req_months:
+                deviations.append(
+                    f"Deviations ({d['bidder']} `{d['bid_id']}`): DOWNWARD WARRANTY DEVIATION (`{q_months}m` < `{req_months}m` required per Part B Para `11.0(b)`)"
+                )
+            else:
+                deviations.append(f"Deviations ({d['bidder']} `{d['bid_id']}`): `{d['detail'][:120]}`")
 
     offers_dir = root / "bidder_offers"
     if offers_dir.is_dir():
