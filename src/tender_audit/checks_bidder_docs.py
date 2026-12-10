@@ -6,6 +6,7 @@ from __future__ import annotations
 import difflib
 import html as _html
 import json
+import logging
 import re
 import urllib.request
 from collections import defaultdict
@@ -17,6 +18,8 @@ from urllib.parse import quote, urlparse
 import pymupdf
 import pytesseract
 from PIL import Image
+
+_logger = logging.getLogger(__name__)
 
 
 from tender_audit.checks_common import (
@@ -155,11 +158,15 @@ def _check_bidder_docs(root: Path, fin_text: str, nit_text: str) -> list[str]:
                     k in pdf.name.lower()
                     for k in ("local", "makeinindia", "-lc", "_lc", "self_decla", "delcer", "cacert")
                 )
-                txt_lc = re.sub(r"minimum\s+local\s+content\s*\(?\s*50\s*%\s*(?:and|or)\s*above\s*\)?", "", txt, flags=re.I)
+                txt_lc = re.sub(r"[oO0]\s*/\s*[oO09%]", "%", txt)
+                txt_lc = re.sub(r"\b[lI1][oO0]{2}\s*%", "100%", txt_lc)
+                txt_lc = re.sub(r"minimum\s+local\s+content\s*(?:is\s*)?\(?\s*50\s*%\s*(?:and|or)?\s*(?:above)?\s*\)?", "", txt_lc, flags=re.I)
+                txt_lc = re.sub(r"local\s+content\s+is\s+minimum\s+50\s*%", "", txt_lc, flags=re.I)
                 txt_lc = re.sub(r"95\s*%\s*(?:payment|against|balance)", "", txt_lc, flags=re.I)
                 m_pct = (
                     re.search(r"in\s+percent\s+is\s*\(?(\d{2,3}(?:\.\d+)?)", txt_lc, re.I)
                     or re.search(r"local\s+content[^\d\n]{0,50}(\d{2,3}(?:\.\d+)?)\s*%?", txt_lc, re.I)
+                    or re.search(r"(\d{2,3}(?:\.\d+)?)\s*%\s*local\s+content", txt_lc, re.I)
                     or re.search(r"\bis\s+(\d{2,3}(?:\.\d+)?)\s*%", txt_lc, re.I)
                     or (re.search(r"(\d{2,3}(?:\.\d+)?)\s*%", txt_lc) if is_ded_lc else None)
                 )
@@ -1029,11 +1036,15 @@ def _extract_bidder_docs_map(root: Path, fin_text: str, nit_text: str) -> dict[s
                     k in pdf.name.lower()
                     for k in ("local", "makeinindia", "-lc", "_lc", "self_decla", "delcer", "cacert")
                 )
-                txt_lc = re.sub(r"minimum\s+local\s+content\s*\(?\s*50\s*%\s*(?:and|or)\s*above\s*\)?", "", txt, flags=re.I)
+                txt_lc = re.sub(r"[oO0]\s*/\s*[oO09%]", "%", txt)
+                txt_lc = re.sub(r"\b[lI1][oO0]{2}\s*%", "100%", txt_lc)
+                txt_lc = re.sub(r"minimum\s+local\s+content\s*(?:is\s*)?\(?\s*50\s*%\s*(?:and|or)?\s*(?:above)?\s*\)?", "", txt_lc, flags=re.I)
+                txt_lc = re.sub(r"local\s+content\s+is\s+minimum\s+50\s*%", "", txt_lc, flags=re.I)
                 txt_lc = re.sub(r"95\s*%\s*(?:payment|against|balance)", "", txt_lc, flags=re.I)
                 m_pct = (
                     re.search(r"in\s+percent\s+is\s*\(?(\d{2,3}(?:\.\d+)?)", txt_lc, re.I)
                     or re.search(r"local\s+content[^\d\n]{0,50}(\d{2,3}(?:\.\d+)?)\s*%?", txt_lc, re.I)
+                    or re.search(r"(\d{2,3}(?:\.\d+)?)\s*%\s*local\s+content", txt_lc, re.I)
                     or re.search(r"\bis\s+(\d{2,3}(?:\.\d+)?)\s*%", txt_lc, re.I)
                     or (re.search(r"(\d{2,3}(?:\.\d+)?)\s*%", txt_lc) if is_ded_lc else None)
                 )
@@ -1659,22 +1670,22 @@ def _try_decode_qr_image(img: Any, det: Any) -> str:
             for r in res:
                 if r.text and r.text.strip():
                     return r.text.strip()
-    except Exception:
-        pass
+    except (ImportError, RuntimeError, ValueError, TypeError) as exc:
+        _logger.debug("zxingcpp QR decode failed: %s", exc)
     try:
         val, _, _ = det.detectAndDecode(img)
         if val and val.strip():
             return val.strip()
-    except Exception:
-        pass
+    except (ImportError, RuntimeError, ValueError, TypeError) as exc:
+        _logger.debug("zxingcpp QR decode failed: %s", exc)
     try:
         ok, vals, _, _ = det.detectAndDecodeMulti(img)
         if ok:
             for v in vals:
                 if v and v.strip():
                     return v.strip()
-    except Exception:
-        pass
+    except (ImportError, RuntimeError, ValueError, TypeError) as exc:
+        _logger.debug("zxingcpp QR decode failed: %s", exc)
     return ""
 
 
@@ -1759,7 +1770,8 @@ def _verify_udyam_qr_cached(
                 qcache.write_text(json.dumps(res), encoding="utf-8")
                 return res
             raw_html = resp.read().decode("utf-8", errors="replace")
-    except Exception:
+    except (OSError, ValueError) as exc:
+        _logger.warning("Udyam QR live verification failed for %s: %s", qr_url, exc)
         return {"status": "offline", "qr_url": qr_url}
 
     fields: dict[str, str] = {}

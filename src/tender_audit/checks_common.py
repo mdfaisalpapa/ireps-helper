@@ -184,11 +184,27 @@ def _parse_num(s: str) -> float:
 
 def _extract_nit_pl(plain_nit: str) -> str:
     """Extract 8-to-12 digit PL / Unified PL (UPL) code from cleaned NIT text."""
-    m_lbl = re.search(r"(?:Item\s*Code|PL\s*No\.?)\s*[:|]?\s*(\d{8,12})\b", plain_nit, re.I)
+    m_lbl = re.search(
+        r"(?:Unified\s*PL|UPL|Item\s*Code|PL\s*No\.?)\s*[:|]?\s*(\d{8,12})\b",
+        plain_nit,
+        re.I,
+    )
     if m_lbl:
         return m_lbl.group(1)
-    m_fb = re.search(r"\b(\d{8,12})\b", plain_nit)
-    return m_fb.group(1) if m_fb else ""
+    m_row = re.search(r"^\|\s*\d+\s*\|\s*(\d{8,12})\s*\|", plain_nit, re.M)
+    if m_row:
+        return m_row.group(1)
+    m_tno = re.search(r"Tender\s*No\.?\s*[:|]?\s*([0-9A-Z]+)", plain_nit, re.I)
+    tender_no = m_tno.group(1) if m_tno else ""
+    for m_fb in re.finditer(r"\b(\d{8,12})\b", plain_nit):
+        cand = m_fb.group(1)
+        if tender_no and cand == tender_no:
+            continue
+        prefix = plain_nit[max(0, m_fb.start() - 30) : m_fb.start()]
+        if re.search(r"Tender\s*No\.?\s*[:|]?\s*$", prefix, re.I):
+            continue
+        return cand
+    return ""
 
 
 def _extract_pdf_cached(pdf_path: Path, cache_dir: Path, bid_id: str) -> str:
@@ -227,11 +243,20 @@ def _read(path: Path | None) -> str:
 
 
 def _extract_udin(txt: str) -> str | None:
-    """Extract an 18-char ICAI/ICMAI UDIN (tolerating OCR spaces) or 16-20 char fallback."""
-    m = re.search(r"UDIN[:\s-]*([0-9]{2}[0-9A-Z]{6}(?:\s*[0-9A-Z]){10})", txt, re.I) or re.search(
-        r"UDIN[:\s-]*([0-9A-Z]{16,20})", txt, re.I
-    )
-    return re.sub(r"\s+", "", m.group(1)).upper() if m else None
+    """Extract an 18-char ICAI/ICMAI UDIN (tolerating OCR spaces/noise) or 16-20 char fallback."""
+    for pat in (
+        r"UDIN[: \t-]*([0-9]{2}[0-9A-Z]{6}(?:[ \t]*[0-9A-Z]){10})",
+        r"UDIN[: \t-]*([0-9A-Z]{16,20})",
+    ):
+        for m in re.finditer(pat, txt, re.I):
+            cleaned = re.sub(r"\s+", "", m.group(1)).upper()
+            if 16 <= len(cleaned) <= 20:
+                return cleaned
+    for m_noisy in re.finditer(r"UDIN[: \t-]*([^\n]{16,30})", txt, re.I):
+        cleaned = re.sub(r"[\s|]+", "", m_noisy.group(1)).upper()
+        if 16 <= len(cleaned) <= 20 and cleaned[:2].isdigit() and re.fullmatch(r"[0-9A-Z]+", cleaned):
+            return cleaned
+    return None
 
 
 def _find_file(root: Path, names: list[str], prefix: str | None = None) -> Path | None:

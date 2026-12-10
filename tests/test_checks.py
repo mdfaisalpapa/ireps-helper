@@ -91,6 +91,90 @@ class TestUnitHelpers(unittest.TestCase):
         res_bad = checks._check_tcm_split_ratio_math(bad_tc, "")
         self.assertTrue(res_bad and "⚠️" in res_bad[0])
 
+    def test_extract_udin_ocr_noise(self) -> None:
+        self.assertEqual(checks._extract_udin("UDIn: 26Y4o|0 SYOuAWIT2838"), "26Y4O0SYOUAWIT2838")
+
+    def test_extract_udin_blank_line_before_real_udin(self) -> None:
+        txt = "UDIN:\nDate: 12/05/2026\nSome text\nUDIn: 26Y4o|0 SYOuAWIT2838"
+        self.assertEqual(checks._extract_udin(txt), "26Y4O0SYOUAWIT2838")
+
+    def test_extract_bidder_docs_map_ca_cgrsp_local_content(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            bdir = root / "bidder_docs" / "1234567"
+            bdir.mkdir(parents=True)
+            pdf = bdir / "82015652-CA-CGRSP.pdf"
+            pdf.write_bytes(b"%PDF-1.4")
+            fin = "| ACME / (L1) / [1234567] | 100 |"
+            ocr_txt = "The bidder is using 100% Local Content for this item."
+            with mock.patch("tender_audit.checks_bidder_docs._extract_pdf_cached", return_value=ocr_txt):
+                bmap = checks._extract_bidder_docs_map(root, fin, "")
+            self.assertEqual(bmap["1234567"]["lc_pct"], "100%")
+
+    def test_extract_bidder_docs_map_ocr_local_content(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            bdir = root / "bidder_docs" / "1234567"
+            bdir.mkdir(parents=True)
+            pdf = bdir / "local_content_cert.pdf"
+            pdf.write_bytes(b"%PDF-1.4")
+            fin = "| ACME / (L1) / [1234567] | 100 |"
+            ocr_txt = "Local content is minimum 50o/o. Our local content in percent is lOOo/9."
+            with mock.patch("tender_audit.checks_bidder_docs._extract_pdf_cached", return_value=ocr_txt):
+                bmap = checks._extract_bidder_docs_map(root, fin, "")
+            self.assertEqual(bmap["1234567"]["lc_pct"], "100%")
+
+    def test_eoffice_performance_multipage_folio(self) -> None:
+        import pymupdf
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            eo_dir = root / "_extracted"
+            eo_dir.mkdir(parents=True)
+            pdf_path = root / "eoffice_correspondence.pdf"
+            doc = pymupdf.open()
+            p1 = doc.new_page()
+            p1.insert_text((72, 72), "Digitally Signed by Authorized Signatory\n" + ("Header line\n" * 6))
+            p2 = doc.new_page()
+            p2.insert_text((72, 72), "Supply of Bearing Adapter Drawing T-32145 for LHB coaches\n" + ("Detail line\n" * 6))
+            doc.save(pdf_path)
+            doc.close()
+
+            nit = "Tender Title | Bearing Adapter\nItem Description | Adapter as per T-32145"
+            eo_toc = "1 | Performance Statement | 1-2"
+            res = checks._check_eoffice_performance_vs_eligibility(root, nit, eo_toc, "")
+            self.assertEqual(len(res), 1)
+            self.assertIn("PASS", res[0])
+
+    def test_extract_nit_pl_skips_tender_no(self) -> None:
+        nit_upl = "Tender No: 03267025\n|1|60110089002|Goods (Y)|Non Stock|\n"
+        self.assertEqual(checks._extract_nit_pl(nit_upl), "60110089002")
+        nit_pl = "Tender No: 11261008B\n|1|45178604|Goods (Y)|Stock|\n"
+        self.assertEqual(checks._extract_nit_pl(nit_pl), "45178604")
+
+    def test_eoffice_performance_no_spill_past_pe_plus_1(self) -> None:
+        import pymupdf
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "_extracted").mkdir(parents=True)
+            pdf_path = root / "eoffice_correspondence.pdf"
+            doc = pymupdf.open()
+            for idx in range(1, 5):
+                pg = doc.new_page()
+                if idx == 4:
+                    pg.insert_text((72, 72), "Next folio: Bearing Adapter Drawing T-32145\n" + ("Line\n" * 6))
+                else:
+                    pg.insert_text((72, 72), f"Unrelated folio content page {idx}\n" + ("Line\n" * 6))
+            doc.save(pdf_path)
+            doc.close()
+
+            nit = "Tender Title | Bearing Adapter\nItem Description | Adapter as per T-32145"
+            eo_toc = "1 | Performance Statement | 1-2"
+            res = checks._check_eoffice_performance_vs_eligibility(root, nit, eo_toc, "")
+            self.assertEqual(len(res), 1)
+            self.assertNotIn("PASS", res[0])
+
 
 class TestIntegrationTenders(unittest.TestCase):
     T032 = Path("~/tenders/03267025").expanduser()

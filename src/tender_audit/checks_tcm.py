@@ -6,6 +6,7 @@ from __future__ import annotations
 import difflib
 import html as _html
 import json
+import logging
 import re
 import urllib.request
 from collections import defaultdict
@@ -96,6 +97,9 @@ from tender_audit.checks_eoffice import (
     _notings_qty_fallback,
 )
 
+_logger = logging.getLogger(__name__)
+
+
 def _check_eoffice_performance_vs_eligibility(root: Path, nit_text: str, eo_text: str, tc_text: str) -> list[str]:
     """Verify eOffice performance/PO folios (referenced in TCM/eOffice) match NIT Eligibility item/spec."""
     complete_pdf = _find_eoffice_correspondence_pdf(root)
@@ -107,11 +111,22 @@ def _check_eoffice_performance_vs_eligibility(root: Path, nit_text: str, eo_text
     m_spec = re.search(r"([A-Z]{2,6}/[A-Z0-9/.-]+/\d{3,5})", plain_nit)
     nit_spec = m_spec.group(1).lower() if m_spec else ""
 
-    # Extract meaningful item keywords from Item Details / Eligibility (e.g. "4.5", "battery", "charger")
+    # Extract meaningful item keywords from Tender Title + Item Description plus drawing/spec tokens
     m_title = re.search(r"Tender\s*Title\s*\|\s*([^\n|]+)", plain_nit, re.I)
     title_str = m_title.group(1).strip() if m_title else ""
-    stop = {"for", "and", "the", "with", "cum", "type", "item", "supply", "goods", "lhb", "coaches", "as", "per"}
-    item_kws = [w.lower() for w in re.findall(r"[A-Za-z0-9.]{3,}", title_str) if w.lower() not in stop][:6]
+    m_desc = re.search(r"Item\s*Description\s*\|\s*([^\n|]+)", plain_nit, re.I)
+    desc_str = m_desc.group(1).strip() if m_desc else ""
+    item_blob = f"{title_str} {desc_str}".strip()
+    stop = {
+        "for", "and", "the", "with", "cum", "type", "item", "supply", "goods", "lhb", "coaches", "as", "per",
+        "rate", "contract", "manufacture", "use", "plate", "rdso",
+    }
+    item_kws = list(dict.fromkeys(
+        w.lower() for w in re.findall(r"[A-Za-z0-9.]{3,}", item_blob) if w.lower() not in stop
+    ))[:8]
+    draw_spec_tokens = list(dict.fromkeys(
+        t.lower() for t in re.findall(r"\b(?:T-\d{3,5}|T-\d{2}-\d{4}|[A-Z]{2,6}/[A-Z0-9/.-]+/\d{3,5})\b", plain_nit)
+    ))
 
     perf_toc: list[tuple[str, int, int]] = []
     for line in eo_text.splitlines():
@@ -135,17 +150,22 @@ def _check_eoffice_performance_vs_eligibility(root: Path, nit_text: str, eo_text
     try:
         total_pages = len(doc)
         for ttl, p_s, p_e in perf_toc[:5]:
-            # Check p_s .. min(p_e+2, p_s+2) for content (eOffice TOC offset +1)
-            matched_txt = ""
-            used_p = p_s
-            for pno in range(max(1, p_s), min(total_pages, p_e + 2) + 1):
+            # Aggregate up to 3 non-empty content pages in [start_p, min(total_pages, p_e + 1)]
+            # eOffice TOC folio F/p_s corresponds to PDF page p_s + 1 (1-page TOC offset)
+            start_p = p_s + 1 if p_s + 1 <= total_pages else max(1, p_s)
+            matched_pages: list[str] = []
+            used_p = start_p
+            for pno in range(start_p, min(total_pages, p_e + 1) + 1):
                 raw_t = (doc[pno - 1].get_text("text") or "").strip()
                 # Strip standard eOffice footer before checking length
                 body_t = re.sub(r"File No\..*Generated from eOffice[^\n]*\n?\d*\s*$", "", raw_t, flags=re.S | re.I).strip()
                 if len(body_t) >= 80:
-                    matched_txt = body_t
-                    used_p = pno
-                    break
+                    if not matched_pages:
+                        used_p = pno
+                    matched_pages.append(body_t)
+                    if len(matched_pages) >= 3:
+                        break
+            matched_txt = "\n".join(matched_pages)
             if not matched_txt:
                 # OCR the first content page (p_s+1 if within range, else p_s) and cache it
                 ocr_p = min(total_pages, p_s + 1) if p_s < p_e + 2 else p_s
@@ -159,14 +179,19 @@ def _check_eoffice_performance_vs_eligibility(root: Path, nit_text: str, eo_text
                     cfile.write_text(matched_txt, encoding="utf-8")
                 used_p = ocr_p
 
-            low_m = matched_txt.lower()
+            low_m = f"{ttl}\n{matched_txt}".lower()
             kw_hits = [k for k in item_kws if k in low_m]
+            draw_hits = [t for t in draw_spec_tokens if t in low_m]
             pl_hit = bool(nit_pl and nit_pl in matched_txt)
-            spec_hit = bool(nit_spec and nit_spec in low_m)
+            spec_hit = bool((nit_spec and nit_spec in low_m) or draw_hits)
 
             if pl_hit or spec_hit or len(kw_hits) >= max(2, len(item_kws) // 2):
                 folio_lbl = f"[{ttl} (p.{used_p})]({complete_pdf.name}#page={used_p})"
-                match_parts = ([f"PL `{nit_pl}`"] if pl_hit else []) + [f"keywords: {', '.join(kw_hits[:4])}"] if kw_hits else []
+                match_parts = (
+                    ([f"PL `{nit_pl}`"] if pl_hit else [])
+                    + ([f"drawing/spec: {', '.join(draw_hits[:3])}"] if draw_hits else [])
+                    + ([f"keywords: {', '.join(kw_hits[:4])}"] if kw_hits else [])
+                )
                 out.append(
                     f"- **eOffice Performance Folio ({folio_lbl})**: **PASS — Folio pertains to the same tendered item** "
                     f"({'; '.join(match_parts)})"
@@ -180,25 +205,6 @@ def _check_eoffice_performance_vs_eligibility(root: Path, nit_text: str, eo_text
                 )
     finally:
         doc.close()
-
-    zp_cache = root / "_extracted" / "zonal_pos_cache.json"
-    if zp_cache.is_file():
-        try:
-            zp_data = json.loads(zp_cache.read_text(encoding="utf-8"))
-            for zk, zv in zp_data.items():
-                if not isinstance(zv, str):
-                    continue
-                for m_pvc in re.finditer(r"PVC\s*[:|=]\s*(NOT\s*APPLICABLE|APPLICABLE)", zv, re.I):
-                    val = re.sub(r"\s+", " ", m_pvc.group(1)).strip().upper()
-                    if val == "NOT APPLICABLE":
-                        prev_na_hits.append(f"ZonalPO F/{zk}")
-                    else:
-                        prev_app_hits.append(f"ZonalPO F/{zk}")
-                if not prev_app_hits and re.search(r"Price\s*Variation\s*Clause\b", zv, re.I):
-                    if any(k in zv.lower() for k in ("p.o.no", "purchase order", "history sheet")):
-                        prev_app_hits.append(f"ZonalPO F/{zk}")
-        except Exception:
-            pass
 
     return out
 
@@ -1065,8 +1071,8 @@ def _check_tcm_pvc_updation_math(tc_text: str, fin_text: str, tender_dir: Path |
                             )
                         if parsed_po.get("tender_no") and parsed_po.get("tender_open_date"):
                             po_open_dates[parsed_po["tender_no"]] = parsed_po["tender_open_date"]
-                except Exception:
-                    pass
+                except (OSError, ValueError, RuntimeError) as exc:
+                    _logger.warning("PO PDF check failed for %s: %s", po_no, exc)
 
     # Check reference tender opening date consistency
     ref_dates: dict[str, set[str]] = {}
