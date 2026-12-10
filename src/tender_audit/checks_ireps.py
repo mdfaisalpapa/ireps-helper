@@ -905,10 +905,20 @@ def _check_nit_and_eligibility(root: Path, nit_text: str, fin_text: str) -> list
     # 1. Attached documents vs _common_docs/manifest.json
     docs_md = _read(_find_file(root, ["ireps_03_viewDocsDetails.md"])) or nit_text
     manifest_entries: list[dict] = []
+    tech_patterns: list[str] = [
+        r"\bdrawing\b",
+        r"\birs\s+specification\b",
+        r"\brdso\s+specification\b",
+        r"\bguidelines\s+and\s+str\b",
+        r"\bstr\b",
+    ]
     if common_dir and (common_dir / "manifest.json").is_file():
         try:
-            manifest_entries = json.loads((common_dir / "manifest.json").read_text(encoding="utf-8")).get("common_attachments", [])
-        except Exception:
+            manifest_data = json.loads((common_dir / "manifest.json").read_text(encoding="utf-8"))
+            manifest_entries = manifest_data.get("common_attachments", [])
+            if "technical_attachment_patterns" in manifest_data:
+                tech_patterns = manifest_data["technical_attachment_patterns"]
+        except (OSError, ValueError, json.JSONDecodeError):
             manifest_entries = []
 
     attached_rows: list[tuple[str, str]] = []
@@ -925,6 +935,7 @@ def _check_nit_and_eligibility(root: Path, nit_text: str, fin_text: str) -> list
 
     if attached_rows:
         std_docs: list[str] = []
+        tech_docs: list[str] = []
         non_std_docs: list[str] = []
         for fname, desc in attached_rows:
             matched = None
@@ -941,12 +952,20 @@ def _check_nit_and_eligibility(root: Path, nit_text: str, fin_text: str) -> list
                     std_docs.append(f"[`{fname}` ({desc})](../_common_docs/{matched})")
                 else:
                     std_docs.append(f"`{fname}` ({desc} -> `_common_docs/{matched}`)")
+            elif any(re.search(pat, desc, re.I) or re.search(pat, fname, re.I) for pat in tech_patterns):
+                local_pdf = root / fname
+                tech_docs.append(f"[`{fname}` ({desc})]({fname})" if local_pdf.is_file() else f"`{fname}` ({desc})")
             else:
                 local_pdf = root / fname
                 non_std_docs.append(f"[`{fname}` ({desc})]({fname})" if local_pdf.is_file() else f"`{fname}` ({desc})")
-        out.append(f"- **NIT Attached Documents**: `{len(std_docs)}` standard in `_common_docs/`, `{len(non_std_docs)}` tender-specific/new")
+        out.append(
+            f"- **NIT Attached Documents**: `{len(std_docs)}` standard in `_common_docs/`, "
+            f"`{len(tech_docs)}` technical/spec, `{len(non_std_docs)}` tender-specific/new"
+        )
         if std_docs:
             out.append(f"  - Standard: {', '.join(std_docs)}")
+        if tech_docs:
+            out.append(f"  - ℹ️ Technical / Spec: {', '.join(tech_docs)}")
         for nd in non_std_docs:
             out.append(f"  - **⚠️ NON-STANDARD NIT ATTACHMENT — Manual Review Required**: {nd}")
 
@@ -996,7 +1015,7 @@ def _check_nit_and_eligibility(root: Path, nit_text: str, fin_text: str) -> list
     if common_dir and (common_dir / "standard_nit_clauses.json").is_file():
         try:
             baseline = json.loads((common_dir / "standard_nit_clauses.json").read_text(encoding="utf-8"))
-        except Exception:
+        except (OSError, ValueError, json.JSONDecodeError):
             baseline = {}
 
     if baseline:

@@ -175,6 +175,45 @@ class TestUnitHelpers(unittest.TestCase):
             self.assertEqual(len(res), 1)
             self.assertNotIn("PASS", res[0])
 
+    def test_extract_nit_clauses_undertakings_section(self) -> None:
+        nit = (
+            "## Special Conditions\n"
+            "1 | Custom delivery schedule for this tender.\n"
+            "## Undertakings\n"
+            "1 | I/we the tenderer (s) am/are signing this document after carefully reading the contents.\n"
+        )
+        clauses = checks._extract_nit_clauses(nit)
+        self.assertEqual(len(clauses), 2)
+        self.assertEqual(clauses[0][0], "Special Conditions")
+        self.assertEqual(clauses[1][0], "Undertakings")
+
+    def test_technical_attachment_tiering(self) -> None:
+        import json as _json
+        from tender_audit import checks_ireps
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            cdir = base / "_common_docs"
+            cdir.mkdir()
+            (cdir / "manifest.json").write_text(_json.dumps({"common_attachments": []}), encoding="utf-8")
+            tdir = base / "03267025"
+            tdir.mkdir()
+            (tdir / "ireps_03_viewDocsDetails.md").write_text(
+                "| 1 | 12Drawing.pdf | Drawing |\n"
+                "| 2 | 13IRSSpecificationT-55-2025.pdf | IRS Specification T 55 2025 |\n"
+                "| 3 | RateContractConditions.pdf | Rate Contract conditions |\n"
+                "| 4 | SpecialConditionsofContract.pdf | Special Conditions of Contract |\n",
+                encoding="utf-8",
+            )
+            out = checks_ireps._check_nit_and_eligibility(tdir, "Tender No: 03267025", "")
+            joined = "\n".join(out)
+            self.assertIn("`0` standard in `_common_docs/`, `2` technical/spec, `2` tender-specific/new", joined)
+            self.assertIn("ℹ️ Technical / Spec:", joined)
+            self.assertIn("12Drawing.pdf", joined)
+            self.assertIn("13IRSSpecificationT-55-2025.pdf", joined)
+            self.assertIn("⚠️ NON-STANDARD NIT ATTACHMENT — Manual Review Required**: `RateContractConditions.pdf`", joined)
+            self.assertIn("⚠️ NON-STANDARD NIT ATTACHMENT — Manual Review Required**: `SpecialConditionsofContract.pdf`", joined)
+
 
 class TestIntegrationTenders(unittest.TestCase):
     T032 = Path("~/tenders/03267025").expanduser()

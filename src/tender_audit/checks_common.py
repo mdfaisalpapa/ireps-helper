@@ -110,7 +110,7 @@ def _extract_nit_clauses(clean_text: str) -> list[tuple[str, str, str]]:
         r"(ELIGIBILITY CONDITIONS|Special Eligibility Criteria|COMPLIANCE CONDITIONS|Check List|"
         r"Commercial-Compliance|General Instructions|Other Conditions|Special Conditions|"
         r"Technical-Compliances|DOCUMENTS ATTACHED WITH TENDER|RESPONSIVENESS|T AND C|"
-        r"Bidder Certifications?)\b",
+        r"Undertakings?|Bidder Certifications?)\b",
         re.I,
     )
     row_start_re = re.compile(r"^\|?\s*(\d{1,2})\s*(?:\||\s)\s*(.+)$")
