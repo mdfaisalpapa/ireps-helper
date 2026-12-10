@@ -447,6 +447,76 @@ class TestUnitHelpers(unittest.TestCase):
             self.assertIn("DOWNWARD WARRANTY DEVIATION (`12m` < `60m`", res)
             self.assertNotIn("ACME [1001]", res)
 
+    def test_allied_sister_concerns_detection(self) -> None:
+        from tender_audit import checks_ireps
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ext = root / "_extracted_bidder"
+            ext.mkdir()
+            # Bidder 1001 (WB GSTIN) and Bidder 1002 (MH GSTIN) share embedded PAN AABCA1234E
+            (ext / "1001_10-GSTCERT.md").write_text("Registration Number : 19AABCA1234E1Z5", encoding="utf-8")
+            (ext / "1002_20-GSTCERT.md").write_text("Registration Number : 27AABCA1234E2Z3", encoding="utf-8")
+            # Bidder 1003 has distinct PAN
+            (ext / "1003_30-PANCARD.md").write_text("Permanent Account Number: AAFCB9876K", encoding="utf-8")
+
+            tech_md = (
+                "| PO to be placed |\n"
+                "| S.No | Bidder's Name | In the name of | At Address |\n"
+                "| 1 | ALPHA CORP-KOLKATA [1001] | Bidder | Plot 42, Industrial Area Phase II, Kolkata, 700001 |\n"
+                "| 2 | BETA ALLIED-MUMBAI [1002] | Bidder | Plot 42, Industrial Area Phase II, Kolkata, 700001 |\n"
+                "| 3 | GAMMA WORKS-DELHI [1003] | Bidder | 99 Okhla Industrial Estate Phase III, New Delhi, 110020 |\n"
+                "| Digital Certificates Used |\n"
+                "| Bidder's Name | Bidder User Details | Certificate Details | Issuer Details | Expiry Date |\n"
+                "| ALPHA CORP-KOLKATA (501)\n"
+                "103.21.44.10\n"
+                "29/09/2026 10:00:00 | Name: RAVI SHARMA, Email:common@alphagroup.in, Cell No:919811112222 | CN=RAVI | CA | 2027 |\n"
+                "| BETA ALLIED-MUMBAI (502)\n"
+                "103.21.44.10\n"
+                "29/09/2026 10:05:00 | Name: AMIT SHARMA, Email:common@alphagroup.in, Cell No:09811112222 | CN=AMIT | CA | 2027 |\n"
+                "| GAMMA WORKS-DELHI (503)\n"
+                "49.37.12.88\n"
+                "29/09/2026 11:00:00 | Name: SURESH VERMA, Email:sales@gammaworks.in, Cell No:919822223333 | CN=SURESH | CA | 2027 |\n"
+                "| ---End Of Report--- |\n"
+            )
+
+            res = checks_ireps._check_allied_sister_concerns(root, tech_md)
+            self.assertEqual(res["bidders_checked"], 3)
+            kinds = {f["kind"]: f for f in res["flags"]}
+            self.assertIn("Shared PAN/GSTIN Root", kinds)
+            self.assertEqual(kinds["Shared PAN/GSTIN Root"]["value"], "AABCA1234E")
+            self.assertIn("Shared Bid IP", kinds)
+            self.assertEqual(kinds["Shared Bid IP"]["value"], "103.21.44.10")
+            self.assertIn("Shared Email", kinds)
+            self.assertIn("Shared Phone", kinds)
+            self.assertIn("Shared PO Address", kinds)
+            for f in res["flags"]:
+                self.assertEqual(len(f["bidders"]), 2)
+                self.assertNotIn("GAMMA WORKS-DELHI [1003]", f["bidders"])
+
+    def test_is_standard_clause_delivery_schedule_guard(self) -> None:
+        from tender_audit import checks_ireps
+
+        baseline = {
+            "standard_clauses": {
+                "Check List": ["free delivery"],
+                "Special Conditions": ["part quantity supply, inspection and payment are allowed"],
+            }
+        }
+        custom_sched = (
+            "i) Delivery Terms: FOR Free delivery up to destination by Road. "
+            "ii) DELIVERY SCHEDULE: Delivery shall commence on the date of the purchase order. "
+            "25% of the LOA quantity shall be supplied by the end of 3 months from the date of issue of LOA."
+        )
+        self.assertFalse(checks_ireps._is_standard_clause("Special Conditions", custom_sched, baseline))
+        self.assertTrue(
+            checks_ireps._is_standard_clause(
+                "Special Conditions",
+                "Part quantity supply, inspection and payment are allowed. Normal Applicable to all bidders",
+                baseline,
+            )
+        )
+
 
 class TestIntegrationTenders(unittest.TestCase):
     T032 = Path("~/tenders/03267025").expanduser()

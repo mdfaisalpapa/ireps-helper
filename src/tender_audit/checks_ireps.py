@@ -1385,6 +1385,26 @@ def _check_nit_and_eligibility(root: Path, nit_text: str, fin_text: str) -> list
             f"{'; '.join(previews)} (offers with IRS/Special Condition deviations liable to be ignored per Para `9.0(3)`)"
         )
 
+    # 5f. Allied / Sister Concerns & Code of Integrity Cross-Check (Part B Para 22.0–24.0)
+    allied = _check_allied_sister_concerns(root, tech_md)
+    if allied["bidders_checked"] > 0:
+        if not allied["flags"]:
+            out.append(
+                f"- **Allied / Sister Concerns (Part B Para 22.0–24.0)**: **PASS** — "
+                f"0 cross-bidder collisions across PAN/GSTIN root, Bid IP, Email, Phone, and Address "
+                f"(`{allied['bidders_checked']}` bidders checked; `{allied['pan_bidders']}` with PAN/GSTIN, `{allied['ip_bidders']}` with DSC/IP)"
+            )
+        else:
+            previews = [
+                f"{f['kind']}=`{f['value']}` ({', '.join(f['bidders'])})"
+                for f in allied["flags"][:6]
+            ]
+            out.append(
+                f"- **Allied / Sister Concerns (Part B Para 22.0–24.0)**: **⚠️ {len(allied['flags'])} CROSS-BIDDER MATCH(ES) — REVIEW** — "
+                f"{'; '.join(previews)} "
+                "(verify Para `22.0(c)/(e)/(f)` & `23.0(a)` Code of Integrity disclosures; offers from allied/sister concerns liable to be ignored)"
+            )
+
     if fin_text and consignee_qtys:
         total_qty = sum(consignee_qtys.values())
         m_l1_tur = re.search(r"\bL1(?:/L\d+)*\s*\|[^|]*\|[^|]*\|[^|]*\|[^|]*\|[^|]*\|\s*([\d,]+\.\d{2})\s*\|", fin_text)
@@ -1936,6 +1956,174 @@ def _check_supplier_class_and_local_content(
     return out
 
 
+_PAN_STRICT_RE = re.compile(r"\b([A-Z]{3}[CPHFATBLJG][A-Z]\d{4}[A-Z])\b")
+_GSTIN_STRICT_RE = re.compile(r"\b(\d{2}[A-Z]{3}[CPHFATBLJG][A-Z]\d{4}[A-Z][1-9A-Z]Z[0-9A-Z])\b")
+_BIDDER_DOC_ALLOW_RE = re.compile(r"(?:gst|pan|udyam|nsic|msme|reg(?:n|istration)?)", re.I)
+_BIDDER_DOC_SKIP_RE = re.compile(r"(?:^|[^a-z])(?:ca|auditor|rdso|pvc|approval|letter|po|order|localcontent|landborder)(?:[^a-z]|$)", re.I)
+
+
+def _normalize_address_key(addr: str) -> str:
+    """Normalize a postal address for cross-bidder equality checks."""
+    s = re.sub(r"[^a-z0-9\s]", " ", addr.lower())
+    s = re.sub(r"\bindia\b", " ", s)
+    s = re.sub(r"\s+", " ", s).strip()
+    return s
+
+
+def _normalize_phone_key(raw: str) -> str:
+    """Normalize Indian phone/mobile numbers to their last 10 digits (if valid)."""
+    digits = re.sub(r"\D", "", raw)
+    if len(digits) < 10:
+        return ""
+    if len(digits) > 10 and digits.startswith("91"):
+        digits = digits[2:]
+    if len(digits) > 10 and digits.startswith("0"):
+        digits = digits.lstrip("0")
+    if len(digits) != 10:
+        return ""
+    if len(set(digits)) <= 2:
+        return ""
+    return digits
+
+
+def _check_allied_sister_concerns(root: Path, tech_md: str) -> dict[str, Any]:
+    """Cross-check bidders for Allied/Sister Concern indicators (Part B Para 22.0–24.0).
+
+    Checks shared PAN / GSTIN root (10-char PAN slice), Bid IP address, Email,
+    Phone/Mobile number, and normalized PO Address across distinct bidders.
+    """
+    bid_to_label: dict[str, str] = {}
+    name_to_key: dict[str, str] = {}
+    all_keys: set[str] = set()
+
+    pan_map: dict[str, set[str]] = defaultdict(set)
+    ip_map: dict[str, set[str]] = defaultdict(set)
+    email_map: dict[str, set[str]] = defaultdict(set)
+    phone_map: dict[str, set[str]] = defaultdict(set)
+    addr_map: dict[str, set[str]] = defaultdict(set)
+
+    def _norm_firm(name: str) -> str:
+        base = re.sub(r"\s*\[\d+\]\s*$|\s*\(\d+\)\s*$", "", name).strip()
+        return re.sub(r"[^a-z0-9]+", "", base.lower())
+
+    # 1. PO to be placed table -> BidId, Firm Name, PO Address
+    if tech_md and "| PO to be placed" in tech_md:
+        po_blk = re.split(
+            r"\n\s*\|\s*(?:GST Jurisdictional|Industry and Ownership|Digital Certificates Used)\b",
+            tech_md.split("| PO to be placed", 1)[1],
+            maxsplit=1,
+            flags=re.I,
+        )[0]
+        for line in po_blk.splitlines():
+            m = re.match(
+                r"^\s*\|\s*\d+\s*\|\s*([^|\n]+?)\s*\[(\d+)\]\s*\|\s*[^|\n]*\|\s*([^|\n]+)",
+                line,
+            )
+            if not m:
+                continue
+            firm = re.sub(r"\s+", " ", m.group(1)).strip()
+            bid_id = m.group(2).strip()
+            addr = re.sub(r"\s+", " ", m.group(3)).strip()
+            label = f"{firm} [{bid_id}]"
+            bid_to_label[bid_id] = label
+            name_to_key[_norm_firm(firm)] = bid_id
+            all_keys.add(bid_id)
+            addr_key = _normalize_address_key(addr)
+            if len(addr_key) >= 20:
+                addr_map[addr_key].add(bid_id)
+
+    # 2. Digital Certificates Used table -> Bid IP, Email, Phone/Cell
+    ip_bidders: set[str] = set()
+    if tech_md and "| Digital Certificates Used" in tech_md:
+        dsc_blk = tech_md.split("| Digital Certificates Used", 1)[1]
+        dsc_blk = re.split(r"\|\s*---End Of Report---", dsc_blk, maxsplit=1, flags=re.I)[0]
+        # Each bidder entry starts with "| FIRM NAME (vendor_id)\nIP\nDD/MM/YYYY HH:MM:SS | Name:" 
+        entries = re.split(r"(?=\n\s*\|\s*[A-Z0-9][^|\n]*\(\d+\)\s*\n)", dsc_blk)
+        for entry in entries:
+            m_hdr = re.match(
+                r"\s*\|\s*([^|\n]+?)\s*\((\d+)\)\s*\n\s*(\d{1,3}(?:\.\d{1,3}){3})\b",
+                entry,
+            )
+            if not m_hdr:
+                continue
+            firm = re.sub(r"\s+", " ", m_hdr.group(1)).strip()
+            vendor_id = m_hdr.group(2).strip()
+            bid_ip = m_hdr.group(3).strip()
+            nk = _norm_firm(firm)
+            bkey = name_to_key.get(nk, f"v:{vendor_id}")
+            if bkey not in bid_to_label:
+                bid_to_label[bkey] = f"{firm} ({vendor_id})"
+            all_keys.add(bkey)
+            ip_bidders.add(bkey)
+
+            if bid_ip not in ("127.0.0.1", "0.0.0.0"):
+                ip_map[bid_ip].add(bkey)
+
+            for em in re.findall(r"(?:Email|EMAILADDRESS)\s*[:=]\s*([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})", entry, re.I):
+                email_map[em.strip().lower()].add(bkey)
+
+            for ph in re.findall(r"(?:Cell\s*No|Phone\s*No)\s*:\s*([+\d\-\s]{8,18})", entry, re.I):
+                pk = _normalize_phone_key(ph)
+                if pk:
+                    phone_map[pk].add(bkey)
+
+    # 3. _extracted_bidder/*.md -> PAN & GSTIN (10-char PAN root)
+    pan_bidders: set[str] = set()
+    ext_dir = root / "_extracted_bidder"
+    if ext_dir.is_dir():
+        for md_file in sorted(ext_dir.glob("*.md")):
+            m_fn = re.match(r"^(\d+)_(.+)\.md$", md_file.name)
+            if not m_fn:
+                continue
+            bid_id = m_fn.group(1)
+            doc_slug = m_fn.group(2)
+            if _BIDDER_DOC_SKIP_RE.search(doc_slug) and not _BIDDER_DOC_ALLOW_RE.search(doc_slug):
+                continue
+            if not _BIDDER_DOC_ALLOW_RE.search(doc_slug):
+                continue
+            try:
+                txt = md_file.read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                continue
+            found_pans: set[str] = set()
+            for g in _GSTIN_STRICT_RE.findall(txt):
+                found_pans.add(g[2:12])
+            for p in _PAN_STRICT_RE.findall(txt):
+                found_pans.add(p)
+            if found_pans:
+                all_keys.add(bid_id)
+                if bid_id not in bid_to_label:
+                    bid_to_label[bid_id] = f"BidId [{bid_id}]"
+                pan_bidders.add(bid_id)
+                for p in found_pans:
+                    pan_map[p].add(bid_id)
+
+    flags: list[dict[str, Any]] = []
+    for kind, bucket in (
+        ("Shared PAN/GSTIN Root", pan_map),
+        ("Shared Bid IP", ip_map),
+        ("Shared Email", email_map),
+        ("Shared Phone", phone_map),
+        ("Shared PO Address", addr_map),
+    ):
+        for val, bkeys in sorted(bucket.items()):
+            if len(bkeys) > 1:
+                flags.append(
+                    {
+                        "kind": kind,
+                        "value": val,
+                        "bidders": sorted(bid_to_label.get(k, k) for k in bkeys),
+                    }
+                )
+
+    return {
+        "bidders_checked": len(all_keys),
+        "pan_bidders": len(pan_bidders),
+        "ip_bidders": len(ip_bidders),
+        "flags": flags,
+    }
+
+
 def _is_standard_clause(section: str, text: str, baseline: dict) -> bool:
     """Return True if clause text matches any standard NIT clause signature in baseline."""
     cleaned = re.sub(
@@ -1946,19 +2134,31 @@ def _is_standard_clause(section: str, text: str, baseline: dict) -> bool:
     )
     cleaned = re.sub(r"\b(?:Yes|No)\s+(?:Not\s+Allowed|Allowed)\b.*$", "", cleaned, flags=re.I | re.S)
     norm = re.sub(r"\s+", " ", cleaned.lower()).strip()
+
+    # Guard: custom/phased delivery schedules are tender-specific and must stay flagged
+    if "delivery schedule" in norm and re.search(
+        r"(?:\d+\s*%.*?(?:month|day|week)|commence\s+on|phased\s+delivery|within\s+(?:\d+|one|two|three|four|six|nine|twelve)\s+(?:month|day|week)s?)",
+        norm,
+    ):
+        return False
+
     norm_alnum = re.sub(r"[^a-z0-9]+", "", norm)
     std_map: dict[str, list[str]] = baseline.get("standard_clauses", {})
     # Check matching section first, then all standard sections as fallback
-    candidate_lists: list[list[str]] = []
+    candidate_lists: list[tuple[bool, list[str]]] = []
     for k, v in std_map.items():
-        if k.lower() in section.lower() or section.lower() in k.lower():
-            candidate_lists.insert(0, v)
+        is_same_sec = k.lower() in section.lower() or section.lower() in k.lower()
+        if is_same_sec:
+            candidate_lists.insert(0, (True, v))
         else:
-            candidate_lists.append(v)
+            candidate_lists.append((False, v))
 
-    for sigs in candidate_lists:
+    for is_same_sec, sigs in candidate_lists:
         for sig in sigs:
             sig_l = sig.lower()
+            # Prevent short cross-section keywords (e.g. 'free delivery') from swallowing long special clauses
+            if not is_same_sec and len(sig_l) < 25 and len(norm) > 180:
+                continue
             if sig_l in norm:
                 return True
             sig_alnum = re.sub(r"[^a-z0-9]+", "", sig_l)
