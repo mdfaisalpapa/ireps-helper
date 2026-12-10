@@ -6,6 +6,7 @@ from __future__ import annotations
 import difflib
 import html as _html
 import json
+import math
 import re
 import urllib.request
 from collections import defaultdict
@@ -17,6 +18,32 @@ from urllib.parse import quote, urlparse
 import pymupdf
 import pytesseract
 from PIL import Image
+
+
+def _compute_sr_security_deposit(contract_value: float) -> dict[str, Any]:
+    """Compute statutory Southern Railway Security Deposit per Part A Para 10.0(A)(a), 10.2, 10.2.1."""
+    if contract_value <= 2_500_000:
+        return {
+            "sd_amount": 0,
+            "slab": "Exempt (<= Rs. 25L, Para 10.0(A)(a))",
+            "capped": False,
+            "uncapped_5pct": 0,
+        }
+    raw_5pct = math.ceil(0.05 * contract_value / 10) * 10
+    if contract_value <= 500_000_000:
+        capped = raw_5pct > 5_000_000
+        return {
+            "sd_amount": min(raw_5pct, 5_000_000),
+            "slab": "5% capped at Rs. 50L (Para 10.2)",
+            "capped": capped,
+            "uncapped_5pct": raw_5pct,
+        }
+    return {
+        "sd_amount": 10_000_000,
+        "slab": "Rs. 1 Cr fixed (Para 10.2)",
+        "capped": True,
+        "uncapped_5pct": raw_5pct,
+    }
 
 
 from tender_audit.checks_common import (
@@ -1140,10 +1167,16 @@ def _check_finance_and_capacity_risks(
         rec_bid, (rec_nm, rec_tur) = min(elig_bids, key=lambda kv: kv[1][1]) if elig_bids else (l1_bid, (l1_nm, l1_tur))
         l1_elig = (not uvam_status) or (uvam_status.get(l1_bid) in ("Approved", "Developmental"))
         rec_val = rec_tur * total_qty
-        sd_5 = 0.05 * rec_val
+        sd_info = _compute_sr_security_deposit(rec_val)
+        uncap_note = (
+            f" (uncapped 5% = Rs. {sd_info['uncapped_5pct']:,.0f} only if raised under Para 10.2.1)"
+            if sd_info["capped"]
+            else ""
+        )
         out.append(
-            f"- **Estimated Contract Value & 5% SD**: Based on `{rec_nm}` (`{rec_bid}`, `Rs.{rec_tur:,.0f}` x `{int(total_qty)}`) = "
-            f"**`Rs. {rec_val:,.0f}` (`Rs. {rec_val/1e7:.2f} Cr`)**; 5% Security Deposit = `Rs. {sd_5:,.0f}`"
+            f"- **Estimated Contract Value & Statutory SD**: Based on `{rec_nm}` (`{rec_bid}`, `Rs.{rec_tur:,.0f}` x `{int(total_qty)}`) = "
+            f"**`Rs. {rec_val:,.0f}` (`Rs. {rec_val/1e7:.2f} Cr`)**; "
+            f"Statutory SD = `Rs. {sd_info['sd_amount']:,.0f}` [{sd_info['slab']}; valid 60d beyond warranty per Para 10.3]{uncap_note}"
         )
         if est_total > 0:
             est_unit = est_total / total_qty

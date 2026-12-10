@@ -266,3 +266,118 @@ class TestUnitHelpers(unittest.TestCase):
                 self.assertIn("PDF OCR ⚠️", res_bad)
                 self.assertIn("LC % mismatch", res_bad)
 
+    def test_compute_sr_security_deposit_slabs(self) -> None:
+        from tender_audit import checks_eoffice
+
+        s_ex = checks_eoffice._compute_sr_security_deposit(2_500_000)
+        self.assertEqual(s_ex["sd_amount"], 0)
+        self.assertFalse(s_ex["capped"])
+        self.assertIn("Exempt", s_ex["slab"])
+
+        s_1cr = checks_eoffice._compute_sr_security_deposit(10_000_000)
+        self.assertEqual(s_1cr["sd_amount"], 500_000)
+        self.assertFalse(s_1cr["capped"])
+
+        s_17cr = checks_eoffice._compute_sr_security_deposit(171_300_000)
+        self.assertEqual(s_17cr["sd_amount"], 5_000_000)
+        self.assertTrue(s_17cr["capped"])
+        self.assertEqual(s_17cr["uncapped_5pct"], 8_565_000)
+
+        s_60cr = checks_eoffice._compute_sr_security_deposit(600_000_000)
+        self.assertEqual(s_60cr["sd_amount"], 10_000_000)
+        self.assertTrue(s_60cr["capped"])
+        self.assertEqual(s_60cr["uncapped_5pct"], 30_000_000)
+
+    def test_fall_clause_applicability(self) -> None:
+        from tender_audit import checks_ireps
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            rc_with = "\n".join(checks_ireps._check_nit_and_eligibility(root, "Rate Contract for supply. Fall Clause applies.", ""))
+            self.assertIn("Fall Clause (Part B Para 9.1.1–9.1.3)**: **PASS**", rc_with)
+
+            rc_without = "\n".join(checks_ireps._check_nit_and_eligibility(root, "Rate Contract for supply.", ""))
+            self.assertIn("Fall Clause (Part B Para 9.1.1–9.1.3)**: **⚠️ REVIEW**", rc_without)
+
+            fq_without = "\n".join(checks_ireps._check_nit_and_eligibility(root, "Open Tender for fixed quantity supply.", ""))
+            self.assertIn("Fall Clause (Part B Para 9.1.1)**: **PASS**", fq_without)
+
+            fq_with = "\n".join(checks_ireps._check_nit_and_eligibility(root, "Open Tender for fixed quantity. Fall Clause applies.", ""))
+            self.assertIn("Fall Clause (Part B Para 9.1.1)**: **⚠️ NON-COMPLIANT**", fq_with)
+
+    def test_liquidated_damages_check(self) -> None:
+        from tender_audit import checks_ireps
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            std_nit = "\n".join(
+                checks_ireps._check_nit_and_eligibility(
+                    root,
+                    "Liquidated Damages at 0.5% per week, maximum 10% of contract value.",
+                    "",
+                )
+            )
+            self.assertIn("Liquidated Damages (Part B Para 7.7.1.1 / IRS 7.5(b))**: **PASS**", std_nit)
+
+            bad_nit = "\n".join(
+                checks_ireps._check_nit_and_eligibility(
+                    root,
+                    "Liquidated Damages at 1.0% per week, maximum 15% of contract value.",
+                    "",
+                )
+            )
+            self.assertIn("Liquidated Damages (Part B Para 7.7.1.1 / IRS 7.5(b))**: **⚠️ NON-STANDARD", bad_nit)
+
+
+class TestIntegrationTenders(unittest.TestCase):
+    T032 = Path("~/tenders/03267025").expanduser()
+    T112 = Path("~/tenders/11261008B").expanduser()
+
+    @unittest.skipUnless(T032.is_dir(), "03267025 dataset not present")
+    def test_03267025_invariants(self) -> None:
+        md = (self.T032 / "VERIFIED_FACTS.md").read_text(encoding="utf-8")
+        data = json.loads((self.T032 / "verified_facts.json").read_text(encoding="utf-8"))
+        self.assertIn("60110089002", data["tender"].get("Item / PL Code", ""))
+        self.assertIn("PASS — All `20/20` bidder rows verified", md)
+        self.assertIn("90.565", md)
+        self.assertIn("90.742", md)
+        self.assertIn("-2.89%", md)
+        self.assertIn("1,892,000/1,892,000", md)
+        self.assertIn("PASS — Consistent (`Applicable`)", md)
+        self.assertIn("Quality Audit expired", md)
+        self.assertIn("Severable vs Non-Severable conflict", md)
+        self.assertIn("Warranty Period=`Not Specified` conflicts with Warranty Clause", md)
+        self.assertIn("`20775316`: Place of Insp. missing", md)
+        self.assertIn("`20772877`: Place of Insp. missing", md)
+        self.assertIn("`20771329`: Exempted from Security Money despite poor-performance", md)
+        for bid in ("20774745", "20775025", "20761420"):
+            row = next((ln for ln in md.splitlines() if f"`{bid}`" in ln and ln.startswith("| L")), "")
+            self.assertIn("QR ✅", row, f"Expected QR ✅ for {bid}")
+        self.assertIn("TCM Section 6.2 PVC Updation Math", md)
+        self.assertIn("`3` eqs, `3` comparison row(s)", md)
+        self.assertIn("PO PDFs verified", md)
+        self.assertIn("03255635A", md)
+        self.assertNotIn("0.8230", md)
+        self.assertNotIn("0.7889", md)
+        self.assertIn("TCM Section 6.3 Split-Ratio & Discharge Math", md)
+        self.assertNotIn("`20775316`: Exempted from Security Money despite poor-performance", md)
+        self.assertNotIn("`20772877`: Exempted from Security Money despite poor-performance", md)
+
+    @unittest.skipUnless(T112.is_dir(), "11261008B dataset not present")
+    def test_11261008B_invariants(self) -> None:
+        md = (self.T112 / "VERIFIED_FACTS.md").read_text(encoding="utf-8")
+        data = json.loads((self.T112 / "verified_facts.json").read_text(encoding="utf-8"))
+        self.assertIn("45178604", data["tender"].get("Item / PL Code", ""))
+        self.assertIn("PASS — All `180/180` bidder rows verified", md)
+        self.assertIn("Rs.352,820", md)
+        self.assertIn("+11.30%", md)
+        self.assertIn("+13.14%", md)
+        self.assertIn("`329` + `429` = `758`", md)
+        self.assertIn("F/2184", md)
+        self.assertIn("F/282-285", md)
+        self.assertNotIn("TCM Section 6.2 PVC Updation Math", md)
+        self.assertNotIn("TCM Section 6.3 Split-Ratio & Discharge Math", md)
+
+
+if __name__ == "__main__":
+    unittest.main()

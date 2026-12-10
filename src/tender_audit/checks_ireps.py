@@ -1085,10 +1085,83 @@ def _check_nit_and_eligibility(root: Path, nit_text: str, fin_text: str) -> list
                 out.append(f"- **Non-Stock Delivery Schedule (`{sec} #{no}`)**: {len(sched_map)} consignees (`{int(sched_sum)}` nos.){gap_flag}")
             break
 
-    # 5. MII > Rs. 10 Cr CA Certificate Trigger & SD / Land Border / Integrity Checks
+    # 5. MII > Rs. 10 Cr CA Certificate Trigger & SD / LD / Fall Clause / Land Border / Integrity Checks
     m_sd = re.search(r"security deposit[^.\n]*?(\d+%)", flat_nit, re.I)
     if m_sd:
         out.append(f"- **Security Deposit (NIT)**: `{m_sd.group(1)}` required (check exemption/applicability in TCM & draft PO)")
+
+    tech_md = _read(root / "ireps_tech_tabulation.md")
+
+    # 5a. Liquidated Damages (LD) Check (Part B Para 7.7.1.1 / IRS Clause 7.5(b))
+    ld_blocks = [m.group(0) for m in re.finditer(r"liquidated\s+damages[^\n]{0,220}", flat_nit, re.I)]
+    ld_rates = [
+        m.group(1)
+        for blk in ld_blocks
+        for m in re.finditer(r"(\d+(?:\.\d+)?|1/2)\s*%\s*(?:per\s*week|/\s*week|per\s*wk)", blk, re.I)
+    ]
+    ld_caps = [
+        m.group(1)
+        for blk in ld_blocks
+        for m in re.finditer(r"(?:max(?:imum)?|upper\s+limit|capped\s+at|subject\s+to)[^.\n]{0,40}?(\d+(?:\.\d+)?)\s*%", blk, re.I)
+    ]
+    non_std_ld_rate = [r for r in ld_rates if r not in ("0.5", "0.50", "1/2")]
+    non_std_ld_cap = [c for c in ld_caps if c not in ("10", "10.0")]
+    ld_bidder_dev = bool(
+        tech_md
+        and re.search(r"(?:liquidated\s+damages|failure\s+consequences)[^\n]{0,160}\bNo\b", tech_md, re.I)
+    )
+    if non_std_ld_rate or non_std_ld_cap or ld_bidder_dev:
+        reasons = []
+        if non_std_ld_rate:
+            reasons.append(f"rate={','.join(non_std_ld_rate)}%/wk")
+        if non_std_ld_cap:
+            reasons.append(f"cap={','.join(non_std_ld_cap)}%")
+        if ld_bidder_dev:
+            reasons.append("bidder deviation in TechTab")
+        out.append(
+            f"- **Liquidated Damages (Part B Para 7.7.1.1 / IRS 7.5(b))**: **⚠️ NON-STANDARD / DEVIATION — Manual Review Required** ({'; '.join(reasons)})"
+        )
+    elif ld_rates or ld_caps:
+        out.append(
+            "- **Liquidated Damages (Part B Para 7.7.1.1 / IRS 7.5(b))**: **PASS** (NIT explicit `0.5%/wk, max 10%`)"
+        )
+    else:
+        out.append(
+            "- **Liquidated Damages (Part B Para 7.7.1.1 / IRS 7.5(b))**: **PASS** (Governed by IRS Clause `7.5(b)` / SR Part B Para `7.7.1.1` — `0.5%/wk, max 10%`)"
+        )
+
+    # 5b. Fall Clause Applicability Check (Part B Para 9.1.1 / 9.1.2 / 9.1.3)
+    rc_pdfs = sorted(root.glob("*RateContract*.pdf")) + sorted(root.glob("*rate_contract*.pdf"))
+    is_rate_contract = bool(
+        rc_pdfs
+        or re.search(r"\bRate\s+Contract\b", flat_nit, re.I)
+    )
+    rc_pdf_txt = ""
+    for rcp in rc_pdfs[:2]:
+        c_rc = root / "_extracted" / f"{rcp.stem}.md"
+        if c_rc.is_file():
+            rc_pdf_txt += "\n" + _read(c_rc)
+    fall_in_nit = bool(re.search(r"\bfall\s+clause\b", flat_nit, re.I))
+    fall_in_rc_pdf = bool(re.search(r"\bfall\s+clause\b", rc_pdf_txt, re.I))
+    fall_not_app = bool(re.search(r"\bfall\s+clause\b[^.\n]{0,60}\bnot\s+applicable\b", flat_nit, re.I))
+    if is_rate_contract:
+        if fall_in_nit or fall_in_rc_pdf:
+            out.append(
+                "- **Fall Clause (Part B Para 9.1.1–9.1.3)**: **PASS** (Rate Contract — Fall Clause present; enforce Para `9.1.3` price-reduction certificate with each bill)"
+            )
+        else:
+            out.append(
+                "- **Fall Clause (Part B Para 9.1.1–9.1.3)**: **⚠️ REVIEW** (Rate Contract — Fall Clause not detected in NIT text; verify Para `9.1.2` inclusion in attached Rate Contract Conditions & PO)"
+            )
+    else:
+        if fall_in_nit and not fall_not_app:
+            out.append(
+                "- **Fall Clause (Part B Para 9.1.1)**: **⚠️ NON-COMPLIANT** (Fixed Quantity Contract — Fall Clause must NOT be applied per Part B Para `9.1.1`)"
+            )
+        else:
+            out.append(
+                "- **Fall Clause (Part B Para 9.1.1)**: **PASS** (N/A — Fixed Quantity Contract per Part B Para `9.1.1`)"
+            )
 
     if fin_text and consignee_qtys:
         total_qty = sum(consignee_qtys.values())
@@ -1101,7 +1174,6 @@ def _check_nit_and_eligibility(root: Path, nit_text: str, fin_text: str) -> list
                     "CA/Cost Accountant local content certificate mandatory within 21 days of last supply / first bill (`Clause 16.1(c)`)"
                 )
 
-    tech_md = _read(root / "ireps_tech_tabulation.md")
     if tech_md:
         dealer_reqs = re.findall(
             r"\|\s*([^|\n]+\[(\d+)\])\s*\|\s*([^|\n]+?)\s*/\s*Our Authorized Dealer",
