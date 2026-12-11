@@ -10,3 +10,13 @@ dist/
 .DS_Store
 
 .bridge/
+app/
+reports/
+BrowserProfile/
+tenders/
+Start_Audit.*
+dist_bundle/
+lan_server/wheels/
+lan_server/runtime/
+lan_server/modules/
+

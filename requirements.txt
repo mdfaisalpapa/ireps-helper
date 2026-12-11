@@ -1,0 +1,22 @@
+# Python runtime: >=3.12 (matches pyproject.toml)
+# Install with: pip install -r requirements.txt
+#
+# Non-Python / OS-level prerequisites (install separately per OS, not via pip):
+# - Browser / CDP: Chrome or Edge installed on the host, or run `playwright install chromium`
+# - OCR binary (for pytesseract): system Tesseract (`tesseract-ocr` on Linux/macOS, UB-Mannheim installer on Windows)
+#   Note: `rapidocr-onnxruntime` provides ONNX-based OCR without a separate Tesseract binary.
+#
+# Optional / platform-specific packages (uncomment if needed):
+# - Barcode / CV helpers used conditionally in checks_bidder_docs.py: opencv-python-headless, numpy, zxing-cpp
+# - Windows-specific helpers (if ever needed): pywin32; sys_platform == "win32"
+
+httpx>=0.29.0,<1.0.0
+markdown-it-py>=3.0.0,<5.0.0
+pillow>=13.0.0,<14.0.0
+playwright>=1.65.3,<2.0.0
+pymupdf>=2.2,<3.0.0
+pymupdf4llm>=2.2,<3.0.0
+pytesseract>=0.3.13,<1.0.0
+rapidocr-onnxruntime>=1.4.4,<2.0.0
+rich>=15.0.0,<16.0.0
+typer>=0.29.3,<1.0.0

@@ -37,6 +37,7 @@ from tender_audit.checks_common import (
     _find_file,
     _firm_name_matches,
     _fmt_rate,
+    _format_multi_items,
     _ireps_doc_url_map,
     _parse_num,
     _read,
@@ -333,7 +334,7 @@ def _check_mse_scst_women_benefits(root: Path, nit_text: str, tech_md: str, fin_
         tcm_issues.append("MSE purchase preference (`25%` / `15%` margin) not discussed in TCM")
 
     if tcm_issues:
-        out.append("- **TCM MSE / SC-ST / Women Benefits Check**: **⚠️ REVIEW REQUIRED** — " + "; ".join(tcm_issues))
+        out.append("- **TCM MSE / SC-ST / Women Benefits Check**: **⚠️ REVIEW REQUIRED**" + _format_multi_items(tcm_issues, indent="  "))
     else:
         out.append("- **TCM MSE / SC-ST / Women Benefits Check**: **PASS** — Applicable MSE / SC-ST / Women-MSE classifications and benefits reflected in TCM")
 
@@ -421,7 +422,7 @@ def _check_sr_tender_condition_rules(
                 if cond_re.search(ln) and "ignored" not in ln.lower():
                     cond_hits.append(f"{op.name}: `{re.sub(r'\\s+', ' ', ln).strip()[:100]}`")
     if cond_hits:
-        out.append(f"- **Conditional Discounts (`Part B Para 13.0(a)`)**: **⚠️ {len(cond_hits)} HIT(S)** — " + "; ".join(cond_hits[:4]))
+        out.append(f"- **Conditional Discounts (`Part B Para 13.0(a)`)**: **⚠️ {len(cond_hits)} HIT(S)**" + _format_multi_items(cond_hits, indent="  ", limit=4))
     else:
         out.append("- **Conditional Discounts (`Part B Para 13.0(a)`)**: **PASS — 0 conditional discount terms detected**")
 
@@ -852,7 +853,10 @@ def _check_tcm_section8_draft_po(root: Path, tc_text: str, nit_text: str) -> lis
                     issues.append(f"`{bid_id}`: Purchase Value `{pv_val:,.2f}` != calc `{calc_pv:,.2f}`")
 
     if issues:
-        return [f"- **TCM Section 8.0 (Draft PO / LOA Terms)**: **⚠️ {len(issues)} DRAFTING RISK(S)** (checked `{len(blocks)}` vendor blocks, total Qty `{tot_s8_qty:,.0f}`) — {'; '.join(issues[:15])}"]
+        lines_out = [f"- **TCM Section 8.0 (Draft PO / LOA Terms)**: **⚠️ {len(issues)} DRAFTING RISK(S)** (checked `{len(blocks)}` vendor blocks, total Qty `{tot_s8_qty:,.0f}`)"]
+        for iss in issues[:15]:
+            lines_out.append(f"  - {iss}")
+        return lines_out
     return [f"- **TCM Section 8.0 (Draft PO / LOA Terms)**: **PASS** — `{len(blocks)}` vendor blocks checked (total Qty `{tot_s8_qty:,.0f}`)"]
 
 
@@ -1014,13 +1018,17 @@ def _verify_tcm_folio_references(root: Path, tc_text: str, eo_text: str) -> list
     issues = len(out_of_range) + len(irrelevant)
     status = f"**⚠️ {issues} ISSUE(S)**" if issues else "**PASS**"
     parts = [f"{status} — `{matched_refs}/{total_refs}` `F/...` citations verified against eOffice TOC & page count"]
+    out_lines = [f"- **TCM Folio Linkages & Relevance**: {parts[0]}"]
     if out_of_range:
-        parts.append(f"  - ⚠️ **Typo / Missing Folio**: {'; '.join(out_of_range)}")
+        for it in out_of_range:
+            out_lines.append(f"  - ⚠️ Typo / Missing Folio: {it.lstrip()}")
     if irrelevant:
-        parts.append(f"  - ⚠️ **Relevance / Date Mismatch**: {'; '.join(irrelevant[:5])}")
+        for it in irrelevant[:5]:
+            out_lines.append(f"  - ⚠️ Relevance / Date Mismatch: {it.lstrip()}")
     if stale_notes:
-        parts.append(f"  - ℹ️ **Newer History Sheet Available**: {'; '.join(stale_notes)}")
-    return [f"- **TCM Folio Linkages & Relevance**: {parts[0]}", *parts[1:]]
+        for it in stale_notes:
+            out_lines.append(f"  - ℹ️ Newer History Sheet Available: {it.lstrip()}")
+    return out_lines
 
 
 
@@ -1185,7 +1193,10 @@ def _check_tcm_pvc_updation_math(tc_text: str, fin_text: str, tender_dir: Path |
         parts_lbl.append(f"`{po_checked}/{po_total}` PO PDFs verified")
     lbl_str = ", ".join(parts_lbl)
     if mismatches:
-        return [f"- **TCM Section 6.2 PVC Updation Math**: **⚠️ {len(mismatches)} ISSUE(S)** ({lbl_str}) — {'; '.join(mismatches[:4])}"]
+        lines_out = [f"- **TCM Section 6.2 PVC Updation Math**: **⚠️ {len(mismatches)} ISSUE(S)** ({lbl_str})"]
+        for mm in mismatches[:4]:
+            lines_out.append(f"  - {mm}")
+        return lines_out
     return [f"- **TCM Section 6.2 PVC Updation Math**: **PASS — Verified `{checked}/{checked}` PVC updation equation(s)** ({lbl_str})"]
 
 
@@ -1227,5 +1238,5 @@ def _check_tcm_split_ratio_math(tc_text: str, fin_text: str) -> list[str]:
     if not ratio_hits and not mismatches:
         return []
     if mismatches:
-        return [f"- **TCM Section 6.3 Split-Ratio & Discharge Math**: **⚠️ {len(mismatches)} MISMATCH(ES)** — {'; '.join(mismatches[:4])}"]
+        return [f"- **TCM Section 6.3 Split-Ratio & Discharge Math**: **⚠️ {len(mismatches)} MISMATCH(ES)**" + _format_multi_items(mismatches, indent="  ", limit=4)]
     return [f"- **TCM Section 6.3 Split-Ratio & Discharge Math**: **PASS — All split ratios, 50% restriction, redistribution & discharge scenarios verified** (`{len(ratio_hits)}` ratio shares checked)"]

@@ -204,26 +204,35 @@ def _tabulate_section_lines(
     fin_link = "[FinTab](ireps_fin_tabulation.html)" if (root / "ireps_fin_tabulation.html").is_file() else "FinTab"
     uvam_url = _uvam_pdf_url(root)
     uvam_link = f"[UVAM]({uvam_url})" if uvam_url else "UVAM"
-    tcm_link = (
-        "[TCM](01_TC_Minutes_Page.html)"
-        if (root / "01_TC_Minutes_Page.html").is_file()
-        else ("[TCM](01_TC_Minutes_Page.md)" if (root / "01_TC_Minutes_Page.md").is_file() else "TCM")
+    tcm_base = (
+        "01_TC_Minutes_Page.html"
+        if ((root / "01_TC_Minutes_Page.html").is_file() or (root / "01_TC_Minutes_Page.md").is_file())
+        else ""
     )
+    tcm_link = f"[TCM]({tcm_base})" if tcm_base else "TCM"
 
     def _guess_src(lbl: str, val: str) -> str:
         low = f"{lbl} {val}".lower()
         if tcm_mode:
+            tcm_ref = tcm_link
+            if tcm_base:
+                m_sec = re.search(r"\b(?:section\s*)?(6\.2|6\.3|6\.4|7\.0|8\.0)\b", low, re.I)
+                m_note = re.search(r"\bnote\s*#?(\d+)\b", low)
+                if m_sec:
+                    tcm_ref = f"[TCM §{m_sec.group(1)}]({tcm_base}#tcm-sec-{m_sec.group(1).replace('.', '-')})"
+                elif m_note:
+                    tcm_ref = f"[TCM Note #{m_note.group(1)}]({tcm_base}#tcm-note-{m_note.group(1)})"
             if "eoffice note" in low:
-                return f"{tcm_link} · [eOffice Notings](eoffice_notings.pdf)"
+                return f"{tcm_ref} · [eOffice Notings](eoffice_notings.pdf)"
             if "performance folio" in low or "tcm folio" in low:
-                return f"{tcm_link} · [eOffice Corr.](eoffice_correspondence.pdf)"
+                return f"{tcm_ref} · [eOffice Corr.](eoffice_correspondence.pdf)"
             if "lpr" in low or "estimated value" in low or "recommended" in low:
-                return f"{tcm_link} · {fin_link}"
+                return f"{tcm_ref} · {fin_link}"
             if "mse" in low:
-                return f"{tcm_link} · {tech_link}"
+                return f"{tcm_ref} · {tech_link}"
             if "inspection" in low or "delivery" in low or "warranty" in low or "qty" in low or "stock/ns" in low:
-                return f"{tcm_link} · {nit_link}"
-            return tcm_link
+                return f"{tcm_ref} · {nit_link}"
+            return tcm_ref
         if "uvam" in low or "agency verification" in low:
             return f"{uvam_link} · {tech_link}"
         if any(k in low for k in ("estimated contract", "rate vs. vetted", "cartel", "gst %", "min 50%", "conditional discount", "approved vendor share")):
@@ -243,11 +252,18 @@ def _tabulate_section_lines(
             val = re.sub(r"\bSec(?:tion)?\.\s*3\b", "Sec. 1", val)
             grouped.append((lbl, val, []))
         elif raw.startswith("  -") and grouped:
-            sub = raw.lstrip(" -").strip()
+            sub = raw.lstrip(" - ").strip()
             sub = re.sub(r"\bSec(?:tion)?\.\s*3\b", "Sec. 1", sub)
             grouped[-1][2].append(sub)
         elif grouped:
-            grouped[-1][2].append(raw.strip())
+            for ln_part in raw.splitlines():
+                p_s = ln_part.strip()
+                if not p_s:
+                    continue
+                if p_s.startswith("- ") or p_s.startswith("* "):
+                    p_s = p_s[2:].strip()
+                p_s = re.sub(r"\bSec(?:tion)?\.\s*3\b", "Sec. 1", p_s)
+                grouped[-1][2].append(p_s)
 
     if not grouped:
         return lines
@@ -258,10 +274,24 @@ def _tabulate_section_lines(
         "| :--- | :--- | :--- |",
     ]
     for lbl, val, subs in grouped:
-        cell = val.replace("|", "/")
+        clean_lbl = re.sub(r"[\r\n]+", " ", lbl.replace("|", "/")).strip()
+        cell = re.sub(r"[\r\n]+", "<br>", val.replace("|", "/")).strip()
         if subs:
-            cell += "<br>" + "<br>".join(f"• {s.replace('|', '/')}" for s in subs)
-        out.append(f"| **{lbl.replace('|', '/')}** | {cell} | {_guess_src(lbl, val)} |")
+            clean_subs = [
+                re.sub(
+                    r"^(?:[-*+•]\s*)+",
+                    "",
+                    re.sub(r"\r?\n\s*-\s*", "<br>• ", s.replace("|", "/")),
+                )
+                .replace("\r\n", "<br>")
+                .replace("\n", "<br>")
+                .strip()
+                for s in subs
+                if s.strip()
+            ]
+            if clean_subs:
+                cell += "<br>" + "<br>".join(f"• {s}" for s in clean_subs if s)
+        out.append(f"| **{clean_lbl}** | {cell} | {_guess_src(clean_lbl, cell)} |")
     return out
 
 
@@ -274,6 +304,13 @@ def build_verified_facts(root: Path) -> Path:
     notings_path = _find_file(root, ["eoffice_notings.md"])
 
     tc_text = _read(tc_path)
+    if tc_text:
+        from tender_audit.auditor import render_tcm_anchored_html
+
+        (root / "01_TC_Minutes_Page.html").write_text(
+            render_tcm_anchored_html(tc_text, title=f"{root.name} - TC Minutes"),
+            encoding="utf-8",
+        )
     fin_text = _read(fin_path)
     raw_nit_text = _read(nit_path)
     nit_text, corrigendum_lines = _apply_corrigenda_to_nit(root, raw_nit_text)
@@ -282,11 +319,26 @@ def build_verified_facts(root: Path) -> Path:
 
     tech_md = _read(root / "ireps_tech_tabulation.md")
 
-    qty_lines = _check_quantity_review(root, eo_text, nit_text, tc_text)
-    eoffice_lines = _check_eoffice(root, eo_text, notings_text, qty_lines=qty_lines, nit_text=nit_text, fin_text=fin_text)
-    if not (root / "_extracted" / "eoffice_notings.md").is_file():
-        eoffice_lines.extend(_extract_complete_eoffice_highlights(root))
-    eoffice_lines.extend(qty_lines)
+    eoffice_available = bool(
+        eo_text.strip()
+        or notings_text.strip()
+        or (root / "_extracted" / "eoffice_notings.md").is_file()
+        or any(
+            (root / fn).is_file() and (root / fn).stat().st_size > 0
+            for fn in ("eoffice_notings.pdf", "eoffice_correspondence.pdf", "eoffice_complete_file.pdf")
+        )
+    )
+    qty_lines = _check_quantity_review(root, eo_text, nit_text, tc_text) if eoffice_available else []
+    if eoffice_available:
+        eoffice_lines = _check_eoffice(root, eo_text, notings_text, qty_lines=qty_lines, nit_text=nit_text, fin_text=fin_text)
+        if not (root / "_extracted" / "eoffice_notings.md").is_file():
+            eoffice_lines.extend(_extract_complete_eoffice_highlights(root))
+        eoffice_lines.extend(qty_lines)
+    else:
+        eoffice_lines = [
+            "- **eOffice Status**: **UNAVAILABLE — No eOffice file, notings, or correspondence found in tender folder.**",
+            "- **eOffice Checks Skipped**: eOffice file/notings summary, correspondence cross-checks, quantity-review eOffice checks, and eOffice performance-vs-eligibility checks were **not performed** because eOffice was not available.",
+        ]
 
     fin_html_link = "[Financial Tabulation](ireps_fin_tabulation.html)" if (root / "ireps_fin_tabulation.html").is_file() else "Financial Tabulation"
     m_fin_src = re.search(r"^Source:\s*(https?://\S+)", fin_text, re.M)
@@ -325,7 +377,7 @@ def build_verified_facts(root: Path) -> Path:
         for fn in ("eoffice_notings.pdf", "eoffice_correspondence.pdf", "eoffice_complete_file.pdf", "eoffice_file_text.md")
         if (root / fn).is_file()
     ]
-    eo_hdr_str = " · ".join(eo_hdr_parts) if eo_hdr_parts else "`eoffice_complete_file.pdf` / `eoffice_file_text.md`"
+    eo_hdr_str = " · ".join(eo_hdr_parts) if eo_hdr_parts else ("`eoffice_complete_file.pdf` / `eoffice_file_text.md`" if eoffice_available else "eOffice Unavailable — Checks Skipped")
     tcm_hdr_parts = [
         f"[{fn}]({fn})"
         for fn in ("01_TC_Minutes_Page.html", "01_TC_Minutes_Page.md")
@@ -333,6 +385,7 @@ def build_verified_facts(root: Path) -> Path:
     ]
     tcm_hdr_str = " · ".join(tcm_hdr_parts) if tcm_hdr_parts else "`01_TC_Minutes_Page.md`"
 
+    eo_perf_lines = _check_eoffice_performance_vs_eligibility(root, nit_text, eo_text, tc_text) if eoffice_available else []
     sec5_raw = [
         *_check_tcm_header_and_quantities(tc_text, fin_text),
         *_check_nit_vs_tcm(nit_text, tc_text),
@@ -342,14 +395,26 @@ def build_verified_facts(root: Path) -> Path:
         *_verify_tcm_folio_references(root, tc_text, eo_text),
         *_check_tcm_section8_draft_po(root, tc_text, nit_text),
         *_check_mse_scst_women_benefits(root, nit_text, tech_md, fin_text, tc_text),
-        *_check_eoffice_performance_vs_eligibility(root, nit_text, eo_text, tc_text),
+        *eo_perf_lines,
     ]
+    if not eoffice_available:
+        sec5_raw.append("eOffice Cross-Verification: **SKIPPED — eOffice unavailable; eOffice-dependent TCM checks were not performed.**")
+
+    eoffice_banner = (
+        []
+        if eoffice_available
+        else [
+            "> **Notice — eOffice Unavailable:** eOffice documents were not available for this audit. **eOffice-related checks were skipped** and are excluded from verification findings above.",
+            "",
+        ]
+    )
 
     sections = [
         _EMBEDDED_LLM_PROMPT,
         "",
         "# Source-First Pre-Audit Verification Facts (IREPS + eOffice -> TCM Cross-Check)",
         "",
+        *eoffice_banner,
         *_build_tender_overview(root, fin_text, raw_nit_text, eo_text),
         "",
         f"## 1. Source: {fin_html_link}{fin_ireps_link} · {tech_html_link} & Evaluated Bidder Docs ({bdocs_hdr_link})",
@@ -368,7 +433,7 @@ def build_verified_facts(root: Path) -> Path:
         f"## 5. TCM Cross-Verification vs. NIT & Source Documents ({tcm_hdr_str})",
         *_tabulate_section_lines(sec5_raw, root, header_col="TCM Verification Check", tcm_mode=True),
         "",
-        _hidden_eoffice_notings_digest(root),
+        _hidden_eoffice_notings_digest(root) if eoffice_available else "<!-- eoffice_notings_digest: skipped (eOffice unavailable) -->",
         "",
     ]
 

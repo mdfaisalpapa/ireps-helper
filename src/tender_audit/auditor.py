@@ -188,8 +188,35 @@ def generate_case_history(
     return cache_path
 
 
+def _collapse_table_row_subbullets(md_text: str) -> str:
+    """Collapse multi-line sub-bullet sequences inside pipe table rows into <br>• lines."""
+    out_lines: list[str] = []
+    open_row: str | None = None
+    for ln in md_text.splitlines():
+        stripped = ln.strip()
+        if open_row is not None:
+            if re.match(r"^\s+(?:[-*+•]\s+)?", ln) and not stripped.startswith("|"):
+                sub_txt = re.sub(r"^\s*(?:[-*+•]\s*)+", "", ln).strip()
+                if sub_txt:
+                    open_row = f"{open_row}<br>• {sub_txt}"
+                continue
+            out_lines.append(open_row)
+            open_row = None
+        if stripped.startswith("|"):
+            if stripped.endswith("|"):
+                out_lines.append(ln)
+            else:
+                open_row = ln
+            continue
+        out_lines.append(ln)
+    if open_row is not None:
+        out_lines.append(open_row)
+    return "\n".join(out_lines)
+
+
 def render_markdown_html(md_text: str, title: str = "Tender Audit Report") -> str:
     """Render Markdown (with GFM tables) into a standalone print-friendly HTML page."""
+    md_text = _collapse_table_row_subbullets(md_text)
     md = MarkdownIt("commonmark").enable("table")
     _orig_validate = md.validateLink
     md.validateLink = lambda url: url.startswith("file://") or _orig_validate(url)
@@ -199,6 +226,34 @@ def render_markdown_html(md_text: str, title: str = "Tender Audit Report") -> st
     rendered = re.sub(r"<tr>(?=(?:(?!</tr>).)*\[Dev-Qual\])", '<tr class="row-dev-qual">', rendered, flags=re.S)
     rendered = re.sub(r"<tr>(?=(?:(?!</tr>).)*\[MSE-Pref\])", '<tr class="row-mse-pref">', rendered, flags=re.S)
     return _HTML_TEMPLATE.format(title=title, body=rendered)
+
+
+def render_tcm_anchored_html(tc_text: str, title: str = "TC Minutes") -> str:
+    """Render TC Minutes text/markdown into styled HTML with section/clause anchors."""
+    lines_out: list[str] = []
+    seen_anchors: set[str] = set()
+    for raw_ln in tc_text.splitlines():
+        s = raw_ln.strip()
+        if not s:
+            lines_out.append("")
+            continue
+        anchor_id = ""
+        m_sec = re.match(r"^(?:Section\s*)?(\d+\.\d+)\b(.*)$", s, re.I)
+        m_note = re.match(r"^Note\s*#?(\d+)\b(.*)$", s, re.I)
+        if m_sec:
+            cand = "tcm-sec-" + re.sub(r"[^a-z0-9]+", "-", m_sec.group(1).lower()).strip("-")
+            if cand not in seen_anchors:
+                seen_anchors.add(cand)
+                anchor_id = cand
+                s = f"### <span id=\"{anchor_id}\"></span>Section {m_sec.group(1)}{m_sec.group(2)}"
+        elif m_note:
+            cand = f"tcm-note-{m_note.group(1)}"
+            if cand not in seen_anchors:
+                seen_anchors.add(cand)
+                anchor_id = cand
+                s = f"#### <span id=\"{anchor_id}\"></span>Note #{m_note.group(1)}{m_note.group(2)}"
+        lines_out.append(s)
+    return render_markdown_html("\n".join(lines_out), title=title)
 
 
 def _build_eval_prompt(facts_text: str) -> str:

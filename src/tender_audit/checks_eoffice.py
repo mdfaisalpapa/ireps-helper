@@ -19,6 +19,8 @@ import pymupdf
 import pytesseract
 from PIL import Image
 
+from tender_audit.checks_common import _format_multi_items
+
 
 def _compute_sr_security_deposit(contract_value: float) -> dict[str, Any]:
     """Compute statutory Southern Railway Security Deposit per Part A Para 10.0(A)(a), 10.2, 10.2.1."""
@@ -145,6 +147,88 @@ def _fetch_ireps_po_and_mas_text(
     return "\n".join(parts), parsed_po, parsed_mas
 
 
+def _extract_po_and_poview_refs(text: str) -> tuple[list[str], list[str]]:
+    """Extract 12-16 digit PO numbers and POVIEW URLs from surrounding text."""
+    if not text:
+        return [], []
+    po_nos = list(dict.fromkeys(re.findall(r"\b(\d{12,16})\b", text)))
+    poview_urls = list(
+        dict.fromkeys(
+            m.group(0).strip()
+            for m in re.finditer(r"https?://[^\s<>'\"]+poview[^\s<>'\"]*", text, re.I)
+        )
+    )
+    return po_nos, poview_urls
+
+
+def _resolve_entry_via_ireps(
+    root: Path,
+    subj: str,
+    txt: str,
+    *,
+    fallback_probe_zones: bool = True,
+) -> tuple[str, str]:
+    """Resolve PO/MA/POVIEW references via ireps_po and return (combined_text, ireps_url)."""
+    from tender_audit import ireps_po
+
+    combined_src = "\n".join(part for part in (subj, txt) if part)
+    po_nos, poview_urls = _extract_po_and_poview_refs(combined_src)
+    m_rly_hdr = re.match(r"^(WR|NWR|SECR|SER|SWR|ECoR|WCR|NR|NER|CR|ER|SCR|ECR|NFR|NCR|SR|SRLY)\b", subj, re.I)
+    rly_hint = m_rly_hdr.group(1) if m_rly_hdr else None
+    m_dt_hdr = re.search(r"dated\s*(\d{2}[-./](?:[A-Za-z]{3}|\d{2})[-./]\d{2,4})", combined_src, re.I)
+    dt_hint = m_dt_hdr.group(1) if m_dt_hdr else None
+
+    extra_parts: list[str] = []
+    first_url = ""
+    seen_pos: set[str] = set()
+
+    for pv_url in poview_urls:
+        try:
+            pv = ireps_po.fetch_poview(pv_url)
+        except Exception:
+            continue
+        pv_po = (pv.get("po_no") or "").strip()
+        pv_rly = pv.get("rly_code") or rly_hint
+        pv_dt = pv.get("po_date") or dt_hint
+        pv_ma_ids = [m.get("ma_id") for m in (pv.get("mas") or []) if m.get("ma_id")]
+        if pv_po:
+            if pv_po not in po_nos:
+                po_nos.append(pv_po)
+            seen_pos.add(pv_po)
+            ireps_txt, parsed_ireps, _ = _fetch_ireps_po_and_mas_text(
+                root,
+                pv_po,
+                rly_code=pv_rly,
+                po_date=pv_dt,
+                ma_ids=pv_ma_ids,
+                fallback_probe_zones=fallback_probe_zones,
+            )
+            if ireps_txt:
+                extra_parts.append(ireps_txt)
+            if not first_url and parsed_ireps:
+                first_url = parsed_ireps.get("_url") or pv.get("po_url") or ""
+
+    for po_no in po_nos:
+        if po_no in seen_pos:
+            continue
+        seen_pos.add(po_no)
+        ma_hints = _extract_ma_ids_for_po(combined_src, po_no)
+        ireps_txt, parsed_ireps, _ = _fetch_ireps_po_and_mas_text(
+            root,
+            po_no,
+            rly_code=rly_hint,
+            po_date=dt_hint,
+            ma_ids=ma_hints,
+            fallback_probe_zones=fallback_probe_zones,
+        )
+        if ireps_txt:
+            extra_parts.append(ireps_txt)
+        if not first_url and parsed_ireps:
+            first_url = parsed_ireps.get("_url", "")
+
+    return "\n".join(p for p in extra_parts if p).strip(), first_url
+
+
 def _extract_ma_ids_for_po(text: str, po_no: str) -> list[str]:
     """Extract 4-6 digit Modification Advice IDs associated with a PO number from surrounding text."""
     if not text:
@@ -155,6 +239,40 @@ def _extract_ma_ids_for_po(text: str, po_no: str) -> list[str]:
     for m_ma in re.finditer(r"\bM\.?A\.?\s*(?:No\.?|ID)?\s*[:.-]?\s*(?:\d{12,16}_)?(\d{4,6})\b", text, re.I):
         found.append(m_ma.group(1))
     return list(dict.fromkeys(found))
+
+
+def _extract_item_geometry_tokens(text: str) -> tuple[set[str], set[str]]:
+    """Extract normalized pad/item thickness tokens and RDSO drawing numbers from text."""
+    if not text:
+        return set(), set()
+    thicknesses: set[str] = set()
+    for m_th in re.finditer(r"\b(\d+(?:\.\d+)?)\s*[-\s]*mm\b", text, re.I):
+        val = m_th.group(1).lstrip("0") or "0"
+        if val.endswith(".0"):
+            val = val[:-2]
+        thicknesses.add(f"{val}mm")
+    drawings: set[str] = set()
+    for m_drw in re.finditer(r"\b(?:RDSO[/\s-]*)?(?:DRW|DRG|DRAWING)\s*(?:NO\.?\s*)?[:\-]?\s*(T-\d{3,5}(?:[A-Z0-9-]*)?)\b", text, re.I):
+        drw = re.sub(r"\s+", "", m_drw.group(1).upper())
+        drawings.add(drw)
+    return thicknesses, drawings
+
+
+def _is_item_match_consistent(
+    base_same_item: bool,
+    nit_text: str,
+    po_text: str,
+) -> bool:
+    """Verify item match and reject mismatches in thickness or RDSO drawing number."""
+    if not base_same_item:
+        return False
+    nit_th, nit_drw = _extract_item_geometry_tokens(nit_text)
+    po_th, po_drw = _extract_item_geometry_tokens(po_text)
+    if nit_th and po_th and not (nit_th & po_th):
+        return False
+    if nit_drw and po_drw and not (nit_drw & po_drw):
+        return False
+    return True
 
 
 def _analyse_zonal_po_references(
@@ -239,28 +357,22 @@ def _analyse_zonal_po_references(
                 cache[ckey] = txt
                 dirty_cache = True
 
-            m_po_no = re.search(r"\b(\d{14})\b", f"{subj} {txt}")
-            m_rly_hdr = re.match(r"^(WR|NWR|SECR|SER|SWR|ECoR|WCR|NR|NER|CR|ER|SCR|ECR|NFR|NCR|SR|SRLY)\b", subj, re.I)
-            rly_hint = m_rly_hdr.group(1) if m_rly_hdr else None
-            m_dt_hdr = re.search(r"dated\s*(\d{2}[-./](?:[A-Za-z]{3}|\d{2})[-./]\d{2,4})", f"{subj} {txt}", re.I)
-            dt_hint = m_dt_hdr.group(1) if m_dt_hdr else None
+            po_nos_found, poview_found = _extract_po_and_poview_refs(f"{subj}\n{txt}")
+            m_po_no = re.search(r"\b(\d{12,16})\b", f"{subj} {txt}")
             ma_hints = _extract_ma_ids_for_po(f"{subj}\n{txt}", m_po_no.group(1)) if m_po_no else []
 
             ireps_url = ""
-            if m_po_no and (not txt or ma_hints or not re.search(r"Total\s*Order\s*Value|Basic\s*Rate", txt, re.I)):
-                ireps_txt, parsed_ireps, _ = _fetch_ireps_po_and_mas_text(
+            if (po_nos_found or poview_found) and (not txt or ma_hints or poview_found or not re.search(r"Total\s*Order\s*Value|Basic\s*Rate", txt, re.I)):
+                ireps_txt, ireps_url = _resolve_entry_via_ireps(
                     root,
-                    m_po_no.group(1),
-                    rly_code=rly_hint,
-                    po_date=dt_hint,
-                    ma_ids=ma_hints,
+                    subj,
+                    txt,
+                    fallback_probe_zones=True,
                 )
                 if ireps_txt:
                     txt = f"{txt}\n{ireps_txt}".strip() if txt else ireps_txt
                     cache[ckey] = txt
                     dirty_cache = True
-                    if parsed_ireps:
-                        ireps_url = parsed_ireps.get("_url", "")
 
             if not txt:
                 continue
@@ -276,11 +388,15 @@ def _analyse_zonal_po_references(
             m_insp = re.search(r"Inspection\s*agency\s*:\s*([^\n]+)", txt, re.I)
             m_pl_po = re.search(r"PL\s*No\s*[:|]\s*(\d{8,12})", txt, re.I)
 
-            same_item = bool(
-                (nit_pl and m_pl_po and m_pl_po.group(1) == nit_pl)
-                or (nit_pl and nit_pl in txt)
-                or (nit_uvam and nit_uvam in txt)
-                or (nit_spec_tok and nit_spec_tok in txt.lower())
+            same_item = _is_item_match_consistent(
+                bool(
+                    (nit_pl and m_pl_po and m_pl_po.group(1) == nit_pl)
+                    or (nit_pl and nit_pl in txt)
+                    or (nit_uvam and nit_uvam in txt)
+                    or (nit_spec_tok and nit_spec_tok in txt.lower())
+                ),
+                plain_nit,
+                txt,
             )
             tot_val = _parse_num(m_val.group(1)) if m_val else 0.0
             qty = _parse_num(m_qty.group(1)) if m_qty else 0.0
@@ -348,11 +464,14 @@ def _analyse_zonal_po_references(
     )
 
     bullets = [
-        f"- **Zonal PO Rate & Condition Justification (`{len(comp_list)}/{len(parsed_pos)}` comparable — Same Item, PVC=`{'Yes' if nit_pvc else 'Not Applicable'}`, FOR=`Dest.`)**: "
-        + "; ".join(
-            f"{_zonal_src_link(p, short=False)}: "
-            f"`Rs.{p['tur']:,.0f}` (`{int(p['qty'])}` nos., PVC={p['pvc']}, {p['for']}, {p['insp']})"
-            for p in parsed_pos
+        f"- **Zonal PO Rate & Condition Justification (`{len(comp_list)}/{len(parsed_pos)}` comparable — Same Item, PVC=`{'Yes' if nit_pvc else 'Not Applicable'}`, FOR=`Dest.`)**:"
+        + _format_multi_items(
+            [
+                f"{_zonal_src_link(p, short=False)}: "
+                f"`Rs.{p['tur']:,.0f}` (`{int(p['qty'])}` nos., PVC={p['pvc']}, {p['for']}, {p['insp']})"
+                for p in parsed_pos
+            ],
+            indent="  ",
         )
     ]
     return row, bullets
@@ -539,52 +658,59 @@ def _build_rate_justification_section(
         p_end = int(pgs.split("-")[-1])
         ckey = f"{p_start}-{p_end}"
         txt = cache.get(ckey, "")
-        if not txt:
-            m_po_no = re.search(r"\b(\d{14})\b", subj)
-            m_rly_hdr = re.match(r"^(WR|NWR|SECR|SER|SWR|ECoR|WCR|NR|NER|CR|ER|SCR|ECR|NFR|NCR|SR|SRLY)\b", subj, re.I)
-            rly_hint = m_rly_hdr.group(1) if m_rly_hdr else None
-            m_dt_hdr = re.search(r"dated\s*(\d{2}[-./](?:[A-Za-z]{3}|\d{2})[-./]\d{2,4})", subj, re.I)
-            dt_hint = m_dt_hdr.group(1) if m_dt_hdr else None
-            ma_hints = _extract_ma_ids_for_po(subj, m_po_no.group(1)) if m_po_no else []
-            if m_po_no:
-                ireps_txt, _, _ = _fetch_ireps_po_and_mas_text(
-                    root,
-                    m_po_no.group(1),
-                    rly_code=rly_hint,
-                    po_date=dt_hint,
-                    ma_ids=ma_hints,
-                )
-                if ireps_txt:
-                    txt = ireps_txt
-                    cache[ckey] = txt
-                    dirty_rj_cache = True
+        po_nos_found, poview_found = _extract_po_and_poview_refs(f"{subj}\n{txt}")
+        has_rate_or_pvc = bool(
+            re.search(r"Total\s*Order\s*Value|Basic\s*Rate|Rate/", txt, re.I)
+            and re.search(r"PVC\s*[:|]|PVC\s+MODFN|New\s+PVC\s+applicable", txt, re.I)
+        )
+        if not txt or poview_found or (po_nos_found and not has_rate_or_pvc):
+            ireps_txt, _ = _resolve_entry_via_ireps(
+                root,
+                subj,
+                txt,
+                fallback_probe_zones=True,
+            )
+            if ireps_txt:
+                txt = f"{txt}\n{ireps_txt}".strip() if txt else ireps_txt
+                cache[ckey] = txt
+                dirty_rj_cache = True
         if not txt:
             unresolved_toc.append((rec, subj, dt_col, pgs))
             continue
         pdf_pg = p_start + has_cover
-        m_val = re.search(r"Total\s*Order\s*Value\s*:\s*Rs\.?\s*([\d,]+\.\d{2})", txt, re.I)
-        m_qty = re.search(r"(?:Item\s*Qty|Total\s*Qty|Quantity)\s*[:|]?\s*(\d+(?:\.\d+)?)\s*Nos?", txt, re.I)
-        m_basic = re.search(r"Basic\s*Rate\s*:\s*Rs\.?\s*([\d,]+\.\d{2})", txt, re.I)
-        m_gst = re.search(r"GST\s*@?\s*(\d{1,2})\s*%", txt, re.I)
+        m_val = re.search(r"Total\s*Order\s*Value\s*[:.]?\s*Rs\.?\s*([\d,]+\.\d{2})", txt, re.I)
+        m_qty = re.search(r"(?:Item\s*Qty|Total\s*Qty|Quantity)\s*[:|]?\s*([\d,]+(?:\.\d+)?)\s*Nos?", txt, re.I)
+        if not m_qty:
+            m_qty = re.search(r"\b(\d{3,7})\s+(?:-\s*)?(?:2[3-9]\.\d{2}\.\d{2}|\d{2}[-./]\d{2}[-./]\d{2,4})\b", txt)
+        m_basic = re.search(r"(?:Basic\s*Rate|Unit\s*Rate)\s*[:.]?\s*(?:amended\s+to\s+)?Rs\.?\s*([\d,]+(?:\.\d{1,4})?)", txt, re.I)
+        if not m_basic:
+            m_basic = re.search(r"\b(\d{1,5}(?:\.\d{1,4})?)\s*\|\s*0?0[12]\s*\|", txt)
+        m_gst = re.search(r"GST\s*@?\s*(\d{1,2}(?:\.\d+)?)\s*%", txt, re.I)
         m_pvc = re.search(r"PVC\s*[:|]\s*(NOT\s*APPLICABLE|APPLICABLE)", txt, re.I)
+        if not m_pvc and re.search(r"\bPVC\b(?:\s+(?:MODFN|FORMULA|BASE))?|New\s+PVC\s+applicable", txt, re.I):
+            m_pvc = re.match(r"^(APPLICABLE)$", "APPLICABLE")
         m_for = re.search(r"(F\.?O\.?R\.?\s*Destination|free\s+of\s+incidental\s+charges|Ex[\s-]*Works)", txt, re.I)
         m_insp = re.search(r"Inspection\s*agency\s*:\s*([^\n]+)", txt, re.I)
         m_dt = re.search(r"dated\s*(\d{2}[-./](?:[A-Za-z]{3}|\d{2})[-./]\d{2,4})", subj + " " + txt, re.I)
-        m_pl_po = re.search(r"PL\s*No\s*[:|]\s*(\d{8})", txt, re.I)
-        same_item = bool(
-            (nit_pl and m_pl_po and m_pl_po.group(1) == nit_pl)
-            or (nit_pl and nit_pl in txt)
-            or (nit_uvam and nit_uvam in txt)
-            or (nit_spec_tok and nit_spec_tok in txt.lower())
+        m_pl_po = re.search(r"PL\s*No\s*[:|]\s*(\d{8,12})", txt, re.I)
+        same_item = _is_item_match_consistent(
+            bool(
+                (nit_pl and m_pl_po and m_pl_po.group(1) == nit_pl)
+                or (nit_pl and nit_pl in txt)
+                or (nit_uvam and nit_uvam in txt)
+                or (nit_spec_tok and nit_spec_tok in txt.lower())
+            ),
+            plain_nit,
+            txt,
         )
         tot_val = _parse_num(m_val.group(1)) if m_val else 0.0
-        qty = float(m_qty.group(1)) if m_qty else 0.0
+        qty = _parse_num(m_qty.group(1)) if m_qty else 0.0
         tur = (tot_val / qty) if (tot_val and qty) else 0.0
         basic_r = _parse_num(m_basic.group(1)) if m_basic else (tur / 1.18 if tur else 0.0)
-        if tur == 0.0 and m_basic:
+        if tur == 0.0 and basic_r > 0:
             gst_p = float(m_gst.group(1)) if m_gst else 18.0
             tur = basic_r * (1.0 + gst_p / 100.0)
-            if tot_val and tur:
+            if tot_val and tur and qty == 0.0:
                 qty = round(tot_val / tur)
         pvc_str = m_pvc.group(1).upper() if m_pvc else "?"
         pvc_match = (pvc_str == ("APPLICABLE" if nit_pvc else "NOT APPLICABLE"))
@@ -596,6 +722,7 @@ def _build_rate_justification_section(
             if qty > 0:
                 comp_qtys.append(qty)
         po_lbl = subj.split(" dated")[0].strip()
+        item_status = "Same Item" if same_item else "Diff Item/Spec"
         dt_qty = f"{m_dt.group(1) if m_dt else ''} · `{int(qty)}` nos."
         qty_ratio = f"`{tender_qty / qty:.1f}x`" if (tender_qty and qty) else "-"
         src_lnk = f"[F/{pgs}]({corr_pdf.name}#page={pdf_pg})" if corr_pdf else f"F/{pgs}"
@@ -603,7 +730,7 @@ def _build_rate_justification_section(
             f"{cond_badge} {po_lbl}",
             dt_qty,
             qty_ratio,
-            f"Same Item, PVC={pvc_str}, {for_str}, {insp_str}",
+            f"{item_status}, PVC={pvc_str}, {for_str}, {insp_str}",
             f"`Rs.{basic_r:,.0f}`" if basic_r else "-",
             f"`Rs.{tur:,.0f}`" if tur else "-",
         ]
@@ -713,36 +840,6 @@ def _build_rate_justification_section(
                 )
             )
         out.append("")
-
-        # Financial Tabulation Line-Item Arithmetic Check
-        math_rows = 0
-        math_errs: list[str] = []
-        for m_row in re.finditer(
-            r"\|\s*[^|/]+?/\s*\(\s*(L\d+)\s*\)\s*/\s*\[(\d+)\][^|]*\|\s*([\d,.]+)\s*\|\s*Basic\s*Rate-\s*Rs\.?([\d,.]+),\s*Uncond\.\s*Discount-\s*([\d.]+)%,\s*Packing\s*Charges-\s*Rs\.?([\d,.]+),\s*Forwarding-\s*Rs\.?([\d,.]+)\s*Freight-\s*Rs\.?([\d,.]+),\s*GST-\s*Extra\s*([\d.]+)%\s*\|\s*([\d,.]+)\s*\|\s*([\d,.]+)",
-            fin_text,
-            re.I,
-        ):
-            math_rows += 1
-            rk, bid_id = m_row.group(1), m_row.group(2)
-            qty = _parse_num(m_row.group(3))
-            basic = _parse_num(m_row.group(4))
-            disc = float(m_row.group(5))
-            pkg = _parse_num(m_row.group(6))
-            fwd = _parse_num(m_row.group(7))
-            fr = _parse_num(m_row.group(8))
-            gst = float(m_row.group(9))
-            tur = _parse_num(m_row.group(10))
-            all_incl_v = _parse_num(m_row.group(11))
-            calc_tur = (basic * (1.0 - disc / 100.0) + pkg + fwd + fr) * (1.0 + gst / 100.0)
-            if abs(calc_tur - tur) > max(0.02, 0.0005 * tur):
-                math_errs.append(f"{rk} (`{bid_id}`): calc TUR `{_fmt_rate(calc_tur)}` != `{_fmt_rate(tur)}`")
-            if all_incl_v > 0 and abs(tur * qty - all_incl_v) > max(1.0, 0.0005 * all_incl_v):
-                math_errs.append(f"{rk} (`{bid_id}`): TUR*Qty `{tur*qty:,.2f}` != All-Incl `{all_incl_v:,.2f}`")
-        if math_rows:
-            if math_errs:
-                out.append(f"- **Financial Tabulation Math Check**: **⚠️ {len(math_errs)} MISMATCH(ES)** — {'; '.join(math_errs[:4])}")
-            else:
-                out.append(f"- **Financial Tabulation Math Check**: **PASS — All `{math_rows}/{math_rows}` bidder rows verified (TUR & All-Incl Value)**")
         l1_inf = f"current **L1** (`Rs.{l1_tur:,.0f}`) is **`{(l1_tur - latest_hi) / latest_hi * 100.0:+.2f}%`** and " if l1_eligible else ""
         out.append(
             f"- **Rate Reasonableness & Quantity Scale Inference**: Against `{len(comp_turs)}` comparable Zonal POs "

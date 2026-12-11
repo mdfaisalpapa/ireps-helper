@@ -59,8 +59,9 @@ class TestUnitHelpers(unittest.TestCase):
             "Tender 03255635A opened on 05.06.2026\nTender 03255635A opened on 24.06.2026"
         )
         res_bad = checks._check_tcm_pvc_updation_math(bad_tc, "")
-        self.assertTrue(res_bad and "⚠️" in res_bad[0])
-        self.assertIn("03255635A", res_bad[0])
+        joined_bad = "\n".join(res_bad)
+        self.assertTrue(res_bad and "⚠️" in joined_bad)
+        self.assertIn("03255635A", joined_bad)
 
     def test_pvc_po_pdf_crosscheck(self) -> None:
         tc = "SR PO No. 03265469202523 dated 28-JUN-26\nP1 = (78.25/100) X [20 + (46 X 28126/23783) + (14 X 105.9/107.3) + (10 X 153.2/149.9) + (10 X 105.2/111)] P1 = 84.4435"
@@ -75,8 +76,9 @@ class TestUnitHelpers(unittest.TestCase):
             with mock.patch("tender_audit.ireps_po.download_po_pdf", return_value={"status": "cached", "path": "x.pdf"}), \
                  mock.patch("tender_audit.ireps_po.parse_po_pdf_rates", return_value={"basic_rate": 80.00}):
                 r_bad = checks._check_tcm_pvc_updation_math(tc, "", tender_dir=tdir)
-                self.assertIn("⚠️", r_bad[0])
-                self.assertIn("80.0", r_bad[0])
+                joined_r_bad = "\n".join(r_bad)
+                self.assertIn("⚠️", joined_r_bad)
+                self.assertIn("80.0", joined_r_bad)
 
             with mock.patch("tender_audit.ireps_po.download_po_pdf", return_value={"status": "not_found", "path": ""}):
                 r_nf = checks._check_tcm_pvc_updation_math(tc, "", tender_dir=tdir)
@@ -734,6 +736,22 @@ class TestIntegrationTenders(unittest.TestCase):
         self.assertIn("F/282-285", md)
         self.assertNotIn("TCM Section 6.2 PVC Updation Math", md)
         self.assertNotIn("TCM Section 6.3 Split-Ratio & Discharge Math", md)
+
+    def test_verified_facts_eoffice_unavailable_notes_skipped_checks(self) -> None:
+        from tender_audit import auditor
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "01_TC_Minutes_Page.md").write_text("# TC Minutes\n1.0 Item: Test item\n", encoding="utf-8")
+            (root / "ireps_fin_tabulation.md").write_text("# Financial Tabulation\n", encoding="utf-8")
+            (root / "ireps_tech_tabulation.md").write_text("# Tech Tabulation\n", encoding="utf-8")
+            out_md = checks.build_verified_facts(root)
+            md_text = out_md.read_text(encoding="utf-8")
+            html_text = auditor.render_markdown_html(md_text, title="Test")
+            self.assertIn("eOffice Unavailable", md_text)
+            self.assertIn("skipped", md_text.lower())
+            self.assertIn("eOffice Unavailable", html_text)
+            self.assertIn("skipped", html_text.lower())
 
 
 if __name__ == "__main__":

@@ -190,6 +190,16 @@ def _parse_num(s: str) -> float:
     return float(s.replace(",", "").strip())
 
 
+def _format_multi_items(items: list[str], *, indent: str = "  ", limit: int | None = None) -> str:
+    """Render multi-item findings as bullet lines when >1 item exists; keep single-item inline."""
+    if not items:
+        return ""
+    shown = items[:limit] if limit is not None else items
+    if len(shown) == 1:
+        return shown[0]
+    return "\n" + "\n".join(f"{indent}- {it}" for it in shown)
+
+
 def _extract_nit_pl(plain_nit: str) -> str:
     """Extract 8-to-12 digit PL / Unified PL (UPL) code from cleaned NIT text."""
     m_lbl = re.search(

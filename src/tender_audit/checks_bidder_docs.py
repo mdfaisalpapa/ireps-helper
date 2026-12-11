@@ -19,6 +19,8 @@ import pymupdf
 import pytesseract
 from PIL import Image
 
+from tender_audit.checks_common import _format_multi_items
+
 _logger = logging.getLogger(__name__)
 
 
@@ -533,7 +535,11 @@ def _check_financial_tabulation(root: Path, fin_text: str, tech_md: str = "", ni
             else:
                 emd_cell = "Paid / No Decl."
 
-            remarks_cell = ("⚠️ " + "; ".join(review_notes)) if review_notes else "✅ OK"
+            remarks_cell = (
+                ("⚠️ " + _format_multi_items(review_notes, indent="").replace("\n", "<br>"))
+                if len(review_notes) > 1
+                else (("⚠️ " + review_notes[0]) if review_notes else "✅ OK")
+            )
 
             out.append(
                 f"| {'/'.join(ranks_sorted)} | {uvam_cell} | {firm_cell} | `{bid_id}` | {mse_lbl} | {emd_cell} | {band_lbl} | "
@@ -652,8 +658,8 @@ def _check_financial_tabulation(root: Path, fin_text: str, tech_md: str = "", ni
             )
         else:
             out.append(
-                f"- **UVAM Vendor ID & Factory Verification (`{uvam_src_lbl}`)**: **⚠️ {len(uvam_flags)} Deviation(s)** — "
-                + "; ".join(uvam_flags)
+                f"- **UVAM Vendor ID & Factory Verification (`{uvam_src_lbl}`)**: **⚠️ {len(uvam_flags)} Deviation(s)**"
+                + _format_multi_items(uvam_flags, indent="  ")
             )
 
     # Techno-Commercial Tabulation summary (folded into Section 1)
@@ -669,7 +675,9 @@ def _check_financial_tabulation(root: Path, fin_text: str, tech_md: str = "", ni
         tc_parts = [
             f"Non-Compliance 'No' rows=`{no_cnt}`" + (" ⚠️" if no_cnt else ""),
             f"GST Officer=`{gst_cnt}/{total_t}`" + (" ✅" if gst_cnt >= total_t and gst_cnt else " ⚠️"),
-            f"PO via Dealer=`{len(dealers)}`" + (f" (⚠️ {'; '.join(dealers)})" if dealers else " ✅"),
+            f"PO via Dealer=`{len(dealers)}`" + (
+                " ⚠️" + _format_multi_items(dealers, indent="    ") if dealers else " ✅"
+            ),
         ]
         out.append(f"- **Techno-Commercial Tabulation Summary**: {' | '.join(tc_parts)}")
 
@@ -878,7 +886,10 @@ def _check_tech_deviations(root: Path) -> list[str]:
 
     dealers = [f"`{all_firms.get(b, b)}` (`{b}` -> {p})" for b, p in po_placed.items() if "dealer" in p.lower() or "agent" in p.lower()]
     if dealers:
-        out.append(f"- **PO Placement (`Authorized Dealer` Check)**: **⚠️ {len(dealers)} bidder(s) placing PO via Dealer/Agent**: {'; '.join(dealers)}")
+        out.append(
+            f"- **PO Placement (`Authorized Dealer` Check)**: **⚠️ {len(dealers)} bidder(s) placing PO via Dealer/Agent**"
+            + _format_multi_items(dealers, indent="  ")
+        )
     missing_gst_off = [f"`{all_firms.get(b, b)}` (`{b}`)" for b in all_firms if b not in gst_officer]
     if missing_gst_off:
         out.append(f"- **GST Jurisdictional Assessing Officer**: **⚠️ Missing for {len(missing_gst_off)} bidder(s)**: {', '.join(missing_gst_off)}")

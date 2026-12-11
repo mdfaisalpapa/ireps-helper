@@ -209,6 +209,129 @@ class TestIrepsPo(unittest.TestCase):
                 self.assertEqual(res_ma.exit_code, 0, res_ma.output)
                 self.assertIn("CACHED", res_ma.output)
 
+    def test_eoffice_rate_justification_resolves_poview_and_ma(self) -> None:
+        from tender_audit import checks_eoffice
+
+        fake_pdf = b"%PDF-1.4\n" + b"4" * 1500
+        poview_html = (
+            "<a href='/ireps/etender/pdfdocs/MMIS/PO/2026/04/26265053102754.pdf'>P.O. No. 26265053102754 dt. 14-AUG-26</a>"
+            "<a href='/ireps/etender/pdfdocs/MMIS/PO/2026/04/26265053102754_000112.pdf'>M.A. No. 26265053102754_000112 dt. 16-SEP-26</a>"
+        )
+        po_pdf_txt = (
+            "P.O.No.: 26265053102754 dated 14-AUG-26\n"
+            "Total Order Value: Rs. 2,70,86,648.42\nItem Qty: 278916 Nos.\n"
+            "Basic Rate: Rs. 82.30\nGST @ 18%\nPVC: APPLICABLE\nFOR Destination\nInspection agency: RITES\n"
+            "PL No: 60110089"
+        )
+        ma_pdf_txt = "M.A.No: 000112 dated 16/09/26\n001 Basic Rate amended to Rs. 88.81"
+
+        def _fake_urlopen(req, timeout=20.0):
+            url = req.full_url if hasattr(req, "full_url") else str(req)
+            if "poview" in url.lower():
+                return _FakeResp(poview_html.encode("utf-8"))
+            return _FakeResp(fake_pdf)
+
+        def _fake_ocr(pdf_path, max_pages=5):
+            if "_000112" in str(pdf_path):
+                return ma_pdf_txt, "pymupdf"
+            return po_pdf_txt, "pymupdf"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            eo_text = (
+                "E\t7503174/2026/o/ocmm/hq/per\tNER REFERENCE PO MA DETAILS "
+                "https://www.ireps.gov.in/ireps/etender/poview?po=26265053102754\t03/12/26 05:38 PM\t2610-2617\n"
+            )
+            fin_text = (
+                "| 101 / (L1) / [1001] | 1000 | Basic Rate- Rs.75.00, Uncond. Discount- 0.0%, "
+                "Packing Charges- Rs.0.00, Forwarding- Rs.0.00 Freight- Rs.0.00, GST- Extra 18.0% | 88.50 | 88,500.00 |\n"
+            )
+            nit_text = "PL No: 60110089 Price Variation Clause is applicable"
+            with (
+                mock.patch("urllib.request.urlopen", side_effect=_fake_urlopen),
+                mock.patch("tender_audit.ireps_po.extract_pdf_text_with_ocr", side_effect=_fake_ocr),
+            ):
+                out_lines = checks_eoffice._build_rate_justification_section(
+                    root, fin_text, nit_text, eo_text
+                )
+            joined = "\n".join(out_lines)
+            self.assertIn("NER REFERENCE PO MA DETAILS", joined)
+            self.assertNotIn("PVC=?", joined)
+
+    def test_rate_justification_rechecks_cached_entry_and_parses_ma_and_vp(self) -> None:
+        import json
+        from tender_audit import checks_eoffice
+
+        fake_pdf = b"%PDF-1.4\n" + b"5" * 1500
+        po_pdf_txt = (
+            "P.O.No.: 03265394203357 dated 02-AUG-26\n"
+            "Basic Rate: Rs. 35.40\nGST @ 18%\nPVC: APPLICABLE\nFOR Destination\nInspection agency: RITES\n"
+            "Item Qty: 73620 Nos.\nPL No: 6009N032"
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ext_dir = root / "_extracted"
+            ext_dir.mkdir(parents=True)
+            cache_data = {
+                "2610-2617": "M.A.No: 003513 dated 16/09/26\n001 Basic Rate amended to Rs. 88.81\nNew PVC applicable",
+                "2564-2564": "VENDOR PERFORMANCE\n03265394203357 35.40 | 001 | 38209 - 23.09.27",
+            }
+            (ext_dir / "zonal_pos_cache.json").write_text(json.dumps(cache_data), encoding="utf-8")
+            eo_text = (
+                "E\t7503174/2026/o/ocmm/hq/per\tNER REFERENCE PO MA DETAILS\t03/12/26 05:38 PM\t2610-2617\n"
+                "E\t7418120/2026/o/ocmm/hq/per\tSR PO 03357 DETAILS\t11/11/26 05:02 PM\t2564-2564\n"
+            )
+            fin_text = (
+                "| 101 / (L1) / [1001] | 1000 | Basic Rate- Rs.75.00, Uncond. Discount- 0.0%, "
+                "Packing Charges- Rs.0.00, Forwarding- Rs.0.00 Freight- Rs.0.00, GST- Extra 18.0% | 88.50 | 88,500.00 |\n"
+            )
+            nit_text = "PL No: 6009N032 Price Variation Clause is applicable"
+            with (
+                mock.patch("urllib.request.urlopen", return_value=_FakeResp(fake_pdf)),
+                mock.patch("tender_audit.ireps_po.extract_pdf_text_with_ocr", return_value=(po_pdf_txt, "pymupdf")),
+            ):
+                out_lines = checks_eoffice._build_rate_justification_section(
+                    root, fin_text, nit_text, eo_text
+                )
+            joined = "\n".join(out_lines)
+            self.assertIn("NER REFERENCE PO MA DETAILS", joined)
+            self.assertIn("SR PO 03357 DETAILS", joined)
+            self.assertNotIn("PVC=?", joined)
+            self.assertIn("Rs.35", joined)
+
+    def test_mismatched_thickness_and_drawing_marked_non_comparable(self) -> None:
+        import json
+        from tender_audit import checks_eoffice
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ext_dir = root / "_extracted"
+            ext_dir.mkdir(parents=True)
+            cache_data = {
+                "2564-2564": (
+                    "VENDOR PERFORMANCE\n"
+                    "SR 03265394203357 dated 02-AUG-26 6009N032 35.40 | 001 | 38209 - 23.09.27\n"
+                    "6.2mm thick Composite Grooved Rubber Sole Plates to RDSO Drg.No.T-8327 "
+                    "SPEC: T-55-2025 PVC: APPLICABLE FOR Destination Inspection agency: RITES"
+                )
+            }
+            (ext_dir / "zonal_pos_cache.json").write_text(json.dumps(cache_data), encoding="utf-8")
+            eo_text = "E\t7418120/2026/o/ocmm/hq/per\tSR PO 03357 DETAILS\t11/11/26 05:02 PM\t2564-2564\n"
+            fin_text = (
+                "| 101 / (L1) / [1001] | 1000 | Basic Rate- Rs.75.00, Uncond. Discount- 0.0%, "
+                "Packing Charges- Rs.0.00, Forwarding- Rs.0.00 Freight- Rs.0.00, GST- Extra 18.0% | 88.50 | 88,500.00 |\n"
+            )
+            nit_text = (
+                "PL No: 6009N032 10mm thick Composite Grooved Rubber Sole Plate to RDSO Drg.No.T-8747 "
+                "SPEC: T-55-2025 Price Variation Clause is applicable"
+            )
+            out_lines = checks_eoffice._build_rate_justification_section(root, fin_text, nit_text, eo_text)
+            joined = "\n".join(out_lines)
+            self.assertIn("⚠️ SR PO 03357 DETAILS", joined)
+            self.assertIn("Diff Item/Spec", joined)
+            self.assertNotIn("Rate Reasonableness & Quantity Scale Inference", joined)
+
 
 if __name__ == "__main__":
     unittest.main()

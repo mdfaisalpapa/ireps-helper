@@ -19,6 +19,8 @@ import pymupdf
 import pytesseract
 from PIL import Image
 
+from tender_audit.checks_common import _format_multi_items
+
 
 def _parse_warranty_months(text: str) -> int | None:
     """Parse explicit warranty duration in months (returning minimum if multiple appear)."""
@@ -505,7 +507,7 @@ def _check_brand_offered(nit_text: str, tech_md: str) -> list[str]:
 
     brand_str = ", ".join(f"{f}=`{b}`" for f, b in brands)
     if mismatches:
-        out.append(f"- **Make / Brand Offered (vs. NIT `{nit_brand}`)**: **⚠️ {len(mismatches)} MISMATCH(ES)**: " + "; ".join(mismatches))
+        out.append(f"- **Make / Brand Offered (vs. NIT `{nit_brand}`)**: **⚠️ {len(mismatches)} MISMATCH(ES)**" + _format_multi_items(mismatches, indent="  "))
     elif blank_brands:
         out.append(f"- **Make / Brand Offered**: **⚠️ {len(blank_brands)} bidder(s) left Make/Brand blank**: {', '.join(blank_brands)}")
     else:
@@ -579,11 +581,11 @@ def _check_delivery_schedule_compliance(
                     devs.append(f"{opath.name}: `{re.sub(r'\\s+', ' ', line).strip()[:110]}`")
 
     if devs:
-        out.append(f"- **Delivery Schedule Compliance**: **⚠️ {len(devs)} DEVIATION(S) DETECTED**: " + "; ".join(devs[:6]))
+        out.append(f"- **Delivery Schedule Compliance**: **⚠️ {len(devs)} DEVIATION(S) DETECTED**" + _format_multi_items(devs, indent="  ", limit=6))
     else:
         att_devs = _attached_dev_msgs(root, tech_md, "delivery")
         if att_devs:
-            out.append(f"- **Delivery Schedule Compliance**: **⚠️ {len(att_devs)} ATTACHED-DOC DEVIATION(S)**: " + "; ".join(att_devs[:6]))
+            out.append(f"- **Delivery Schedule Compliance**: **⚠️ {len(att_devs)} ATTACHED-DOC DEVIATION(S)**" + _format_multi_items(att_devs, indent="  ", limit=6))
         elif dp_map:
             out.append(f"- **Delivery Schedule Compliance**: **PASS — All `{len(dp_map)}` bidders confirmed `Complied=Yes`; 0 delivery deviations**")
     return out
@@ -959,7 +961,7 @@ def _check_guarantee_warranty(nit_text: str, tech_md: str, root: Path) -> list[s
 
     deviations.extend(_attached_dev_msgs(root, tech_md, "warranty"))
     if deviations:
-        out.append(f"- **Guarantee / Warranty Compliance**: **⚠️ {len(deviations)} DEVIATION(S) DETECTED**: " + "; ".join(deviations[:6]))
+        out.append(f"- **Guarantee / Warranty Compliance**: **⚠️ {len(deviations)} DEVIATION(S) DETECTED**" + _format_multi_items(deviations, indent="  ", limit=6))
     elif gw_clauses:
         out.append(f"- **Guarantee / Warranty Compliance**: **PASS — All `{total_bidders}` bidders confirmed `Complied=Yes` across `{len(gw_clauses)}` warranty clause(s); 0 deviations**")
     else:
@@ -1046,11 +1048,11 @@ def _check_inspection_clauses(nit_text: str, tech_md: str, root: Path) -> list[s
 
     agency_devs.extend(_attached_dev_msgs(root, tech_md, "inspection"))
     if agency_devs:
-        out.append(f"- **Inspection Clause Compliance**: **⚠️ {len(agency_devs)} DEVIATION(S) DETECTED**: " + "; ".join(agency_devs))
+        out.append(f"- **Inspection Clause Compliance**: **⚠️ {len(agency_devs)} DEVIATION(S) DETECTED**" + _format_multi_items(agency_devs, indent="  "))
     else:
         out.append("- **Inspection Clause Compliance**: **PASS — 0 inspection agency or stage-inspection deviations found**")
     if addr_decls:
-        out.append(f"  - Inspection/Works Addresses in Deviations Tab ({len(addr_decls)} bidder(s), cross-checked vs. UVAM in Sec. 3): " + "; ".join(addr_decls))
+        out.append(f"  - Inspection/Works Addresses in Deviations Tab ({len(addr_decls)} bidder(s), cross-checked vs. UVAM in Sec. 3):" + _format_multi_items(addr_decls, indent="    "))
 
     return out
 
@@ -1094,8 +1096,8 @@ def _check_min_quoted_quantity(fin_text: str) -> list[str]:
 
     if short_bidders:
         out.append(
-            f"- **Min 50% Quoted Quantity (`SR Tender Condition Para 4.2`)**: **⚠️ DEVIATION — {len(short_bidders)}/{len(bidder_qty)} bidder(s) quoted < 50% (`{threshold:.0f}` nos.)**: "
-            + "; ".join(short_bidders)
+            f"- **Min 50% Quoted Quantity (`SR Tender Condition Para 4.2`)**: **⚠️ DEVIATION — {len(short_bidders)}/{len(bidder_qty)} bidder(s) quoted < 50% (`{threshold:.0f}` nos.)**"
+            + _format_multi_items(short_bidders, indent="  ")
         )
     else:
         full_cnt = sum(1 for q in bidder_qty.values() if abs(q - total_tender_qty) < 1e-6)
@@ -1545,7 +1547,10 @@ def _check_nit_and_eligibility(root: Path, nit_text: str, fin_text: str) -> list
                 )
 
         if dealer_findings:
-            out.append("- **OEM / Authorized Dealer Authorization (`Para 3.4 Part B`)**: " + "; ".join(dealer_findings))
+            out.append(
+                f"- **OEM / Authorized Dealer Authorization (`Para 3.4 Part B`)**"
+                + _format_multi_items(dealer_findings, indent="  ")
+            )
         else:
             out.append("- **OEM / Authorized Dealer Authorization (`Para 3.4 Part B`)**: **PASS — All bidders are direct OEMs (0 trader/dealer PO requests)**")
 
@@ -1634,7 +1639,8 @@ def _check_payment_terms(nit_text: str, tech_md: str, tc_text: str, root: Path |
             if non_complying:
                 out.append(
                     f"- **Bidder Payment Terms Compliance**: `{len(bidder_pts) - len(non_complying)}/{len(bidder_pts)}` complied; "
-                    f"**⚠️ {len(non_complying)} DEVIATION(S)**: " + "; ".join(non_complying)
+                    f"**⚠️ {len(non_complying)} DEVIATION(S)**"
+                    + _format_multi_items(non_complying, indent="  ")
                 )
             else:
                 out.append(f"- **Bidder Payment Terms Compliance**: **PASS — `{len(bidder_pts)}/{len(bidder_pts)}` bidders selected exact tender payment terms**")
@@ -1672,7 +1678,7 @@ def _check_pvc_vs_earlier_tender(root: Path, nit_text: str, tech_md: str, eo_tex
     # 2. Check earlier tender / previous PO PVC in eOffice correspondence/complete PDF
     complete_pdf = _find_eoffice_correspondence_pdf(root)
     if not complete_pdf:
-        out.append("- **Earlier Tender / PO PVC**: `eoffice_correspondence.pdf` / `eoffice_complete_file.pdf` not present; cannot compare.")
+        out.append("- **Earlier Tender / PO PVC**: **SKIPPED — eOffice unavailable; eOffice comparison not performed.**")
         return out
 
     prev_app_hits: list[str] = []
@@ -1961,18 +1967,19 @@ def _check_supplier_class_and_local_content(
 
         if deviations:
             out.append(
-                f"- **Local Content & MII Class Compliance**: **⚠️ {len(deviations)} DEVIATION(S) — Ineligible / Review Required**: "
-                + "; ".join(deviations)
+                f"- **Local Content & MII Class Compliance**: **⚠️ {len(deviations)} DEVIATION(S) — Ineligible / Review Required**"
+                + _format_multi_items(deviations, indent="  ")
             )
         elif missing_pct:
             out.append(
-                f"- **Local Content & MII Class Compliance**: **⚠️ {len(missing_pct)} bidder(s) missing numeric Local Content %**: "
-                + ", ".join(missing_pct)
+                f"- **Local Content & MII Class Compliance**: **⚠️ {len(missing_pct)} bidder(s) missing numeric Local Content %**"
+                + _format_multi_items(missing_pct, indent="  ")
             )
         elif pdf_mismatches:
             out.append(
                 f"- **Local Content & MII Class Compliance**: **⚠️ REVIEW — All `{len(all_firms)}` bidders declared Class-I (`>= {lct_threshold}%`) in IREPS, "
-                f"but `{len(pdf_mismatches)}` uploaded PDF/OCR mismatch(es) require verification**: " + "; ".join(pdf_mismatches)
+                f"but `{len(pdf_mismatches)}` uploaded PDF/OCR mismatch(es) require verification**"
+                + _format_multi_items(pdf_mismatches, indent="  ")
             )
         else:
             out.append(
@@ -1989,7 +1996,7 @@ def _check_supplier_class_and_local_content(
             if re.search(r"\[\d+\]", l) and any(k in l.lower() for k in ("others (non-mse)", "medium or large industry"))
         ]
         if non_mse:
-            out.append(f"- **MSE-Reserved Tender Check**: **⚠️ {len(non_mse)} Non-MSE bidder(s) participated in MSE-Reserved tender**: {'; '.join(non_mse[:5])}")
+            out.append(f"- **MSE-Reserved Tender Check**: **⚠️ {len(non_mse)} Non-MSE bidder(s) participated in MSE-Reserved tender**" + _format_multi_items(non_mse, indent="  ", limit=5))
         else:
             out.append("- **MSE-Reserved Tender Check**: **PASS** — No Non-MSE bidders detected")
 
@@ -2014,7 +2021,7 @@ def _check_supplier_class_and_local_content(
             if c.lower() not in ("yes", "y") or ("shares a land border" in r.lower() and "not from" not in r.lower())
         ]
         if lb_bad:
-            out.append(f"- **Land Border Declaration (`OM 23.07.2020`)**: **⚠️ {len(lb_bad)} NON-COMPLIANCE / REVIEW**: " + "; ".join(lb_bad))
+            out.append(f"- **Land Border Declaration (`OM 23.07.2020`)**: **⚠️ {len(lb_bad)} NON-COMPLIANCE / REVIEW**" + _format_multi_items(lb_bad, indent="  "))
         else:
             out.append(f"- **Land Border Declaration (`OM 23.07.2020`)**: **PASS — All `{len(lb_results)}` bidders confirmed `Complied=Yes`**")
 

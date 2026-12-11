@@ -101,15 +101,30 @@ def capture_eoffice_cmd(
     console.print(f"Captured {len(saved)} file(s).")
 
 
+def _has_eoffice_sources(folder: Path) -> bool:
+    """Return True if any eOffice document or extracted text exists in folder."""
+    if not folder.is_dir():
+        return False
+    for fname in (
+        "eoffice_file_text.md",
+        "eoffice_notings.md",
+        "eoffice_notings.pdf",
+        "eoffice_correspondence.pdf",
+        "eoffice_complete_file.pdf",
+    ):
+        p = folder / fname
+        if p.is_file() and p.stat().st_size > 0:
+            return True
+    return (folder / "_extracted" / "eoffice_notings.md").is_file()
+
+
 def _missing_required_files(folder: Path) -> list[str]:
-    """Return human-readable list of required tender/eOffice documents missing or empty in folder."""
+    """Return human-readable list of required tender documents missing or empty in folder."""
     missing: list[str] = []
     for fname in (
         "ireps_fin_tabulation.md",
         "ireps_tech_tabulation.md",
         "01_TC_Minutes_Page.md",
-        "eoffice_file_text.md",
-        "eoffice_notings.pdf",
     ):
         p = folder / fname
         if not p.is_file() or p.stat().st_size == 0:
@@ -117,13 +132,6 @@ def _missing_required_files(folder: Path) -> list[str]:
 
     if not list(folder.glob("viewNitPdf*.pdf")):
         missing.append("viewNitPdf_*.pdf (NIT PDF)")
-
-    corr_ok = any(
-        (folder / fn).is_file() and (folder / fn).stat().st_size > 0
-        for fn in ("eoffice_correspondence.pdf", "eoffice_complete_file.pdf")
-    )
-    if not corr_ok:
-        missing.append("eoffice_correspondence.pdf (eOffice Correspondence)")
 
     uvam_id = cdp.extract_uvam_item_id(folder) if folder.is_dir() else ""
     if uvam_id:
@@ -446,35 +454,36 @@ def menu_cmd() -> None:
                     )
                     continue
 
+                eoffice_tab_ok = eo_idx is not None and bool(eo_match)
+                console.print(f"  IREPS Tab [{ireps_idx}]   : Tender [bold green]{detected_tno}[/bold green]")
                 if eo_idx is None:
                     console.print(
-                        f"[{_ts()}] [bold red]eOffice file tab not detected.[/bold red] "
-                        f"Please open the matching eOffice file for Tender [bold]{detected_tno}[/bold] in Chrome (Tender CDP) and try again."
+                        f"[{_ts()}] [yellow]eOffice file tab not detected — proceeding without eOffice (eOffice checks will be skipped).[/yellow]"
                     )
-                    continue
-
-                console.print(f"  IREPS Tab [{ireps_idx}]   : Tender [bold green]{detected_tno}[/bold green]")
-                console.print(
-                    f"  eOffice Tab [{eo_idx}] : Computer No `{det.get('eoffice_comp_no') or '?'}` | "
-                    f"Subject: `{det.get('eoffice_subject') or '?'}`"
-                )
-
-                if not eo_match:
+                else:
                     console.print(
-                        f"[{_ts()}] [bold red]Mismatch:[/bold red] Open eOffice file does not match IREPS Tender [bold]{detected_tno}[/bold]. "
-                        "Please open the correct eOffice file in Chrome (Tender CDP) to proceed."
+                        f"  eOffice Tab [{eo_idx}] : Computer No `{det.get('eoffice_comp_no') or '?'}` | "
+                        f"Subject: `{det.get('eoffice_subject') or '?'}`"
                     )
-                    continue
+                    if not eo_match:
+                        console.print(
+                            f"[{_ts()}] [yellow]eOffice tab does not match Tender {detected_tno} — skipping eOffice capture/checks.[/yellow]"
+                        )
+                        eoffice_tab_ok = False
 
-                console.print(f"  Verification     : [bold green]MATCH (IREPS ↔ eOffice)[/bold green]")
+                if eoffice_tab_ok:
+                    console.print("  Verification     : [bold green]MATCH (IREPS ↔ eOffice)[/bold green]")
+                else:
+                    console.print("  Verification     : [bold yellow]IREPS ONLY (eOffice unavailable — checks skipped)[/bold yellow]")
                 if not Confirm.ask(f"Evaluate Tender {detected_tno}?", default=True):
                     continue
 
                 current_tender = detected_tno
                 folder = Path.home() / "tenders" / current_tender
-                console.print(f"[{_ts()}] Capturing IREPS Tab [{ireps_idx}] & eOffice Tab [{eo_idx}] (Est. ~1-2 min | Total est. ~7-9 min)...")
                 capture_ireps_cmd(ireps_idx, folder)
-                capture_eoffice_cmd(eo_idx, folder)
+                if eoffice_tab_ok and eo_idx is not None:
+                    console.print(f"[{_ts()}] Capturing eOffice Tab [{eo_idx}]...")
+                    capture_eoffice_cmd(eo_idx, folder)
                 missing = _missing_required_files(folder)
                 if missing:
                     console.print(f"[{_ts()}] [bold red]Aborted — required document(s) missing after capture:[/bold red]")
