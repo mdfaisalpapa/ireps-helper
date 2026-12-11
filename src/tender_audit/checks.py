@@ -158,10 +158,16 @@ def _build_tender_overview(root: Path, fin_text: str, nit_text: str, eo_text: st
         uvam_id = sub_uvam[:7]
     uvam_lbl = f"`{uvam_id}` (Sub `{sub_uvam}`)" if (sub_uvam and sub_uvam != uvam_id) else f"`{uvam_id}`"
     qty = _pick(r"\|\s*\d{6,12}\s*/\s*[YN]\s*\|\s*([\d.,]+)", fin_text, "?")
+    grp_codes = sorted(set(re.findall(r"Group\s*:\s*([A-Z0-9]+)", fin_text)))
+    if pl_code == "?" and grp_codes:
+        pl_code = "Groups: " + ", ".join(grp_codes)
+    if qty == "?" and grp_codes:
+        qty = f"{len(grp_codes)} Group(s)"
     m_desc = re.search(r"Goods:\s*([^\n\[]+)", fin_text)
     item_desc = re.sub(r"\s+", " ", m_desc.group(1)).strip() if m_desc else _pick(
         r"Tender\s*Title\s*\|\s*([^\n]+)", plain_nit, "?"
     )
+    item_desc = re.sub(r"\s+", " ", item_desc.replace("|", "")).strip()
     approving = _pick(r"Approving\s*Agency\s*\|\s*([^|\n]+)", plain_nit, "?")
     insp_ag = _pick(r"Inspection\s*Agency\s*\|\s*([^|\n]+)", plain_nit, "?")
     validity = _pick(r"Validity\s*of\s*Offer\s*\(\s*Days\s*\)\s*\|\s*(\d+)", plain_nit, "?")

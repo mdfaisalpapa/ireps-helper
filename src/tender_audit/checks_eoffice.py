@@ -855,7 +855,10 @@ def _check_bid_rigging(root: Path, fin_text: str, tech_md: str = "") -> list[str
     """Cross-check bidder IP, /24 subnet, DSC, Mobile, Phone, Email, Street Address & sister-concern links."""
     bid_names: dict[str, str] = {}
     for bname, bid_id in re.findall(r"\|\s*([^|/]+?)\s*/\s*\(\s*L\d+\s*\)\s*/\s*\[(\d+)\]", fin_text):
-        bid_names[bid_id] = bname.strip().split("-")[0]
+        bid_names[bid_id] = re.sub(r"\s+", " ", bname.strip().split("-")[0]).strip()
+    if tech_md:
+        for bname, bid_id in re.findall(r"\|\s*([A-Z0-9][^|\[\n]+?)\s*\[\s*(\d{5,12})\s*\]", tech_md):
+            bid_names.setdefault(bid_id, re.sub(r"\s+", " ", bname.strip().split("-")[0]).strip())
 
     shared: dict[str, dict[str, list[str]]] = {
         "IP Address": defaultdict(list),
@@ -898,11 +901,23 @@ def _check_bid_rigging(root: Path, fin_text: str, tech_md: str = "") -> list[str
             if st_norm:
                 shared["Sister-Concern Street/Address"][st_norm[:60]].append(label)
 
+        rail_phones = {
+            m.group(1)[-10:]
+            for m in re.finditer(
+                r"(?:Dy\.?CMM|Dy\.?CME|PCME|SMM|DMS|Sr\.?DSC|Sr\.?DOM|Sr\.?DMM|railnet\.gov\.in)[^\n]{0,120}?(\d{10,12})",
+                txt,
+                re.I,
+            )
+        }
         for m_mob in re.finditer(r"(?:Mobile|Cell)\s*No\.?\s*[:\s]*(\d{10,12})", subj_txt, re.I):
-            shared["Mobile No"][m_mob.group(1)[-10:]].append(label)
+            ph = m_mob.group(1)[-10:]
+            if ph not in rail_phones:
+                shared["Mobile No"][ph].append(label)
         for m_land in re.finditer(r"(?:Landline|Phone)\s*No\.?\s*[:\s]*([\d,\s-]{8,25})", subj_txt, re.I):
             for num in re.findall(r"\d{8,12}", m_land.group(1)):
-                shared["Landline No"][num[-10:]].append(label)
+                ph = num[-10:]
+                if ph not in rail_phones:
+                    shared["Landline No"][ph].append(label)
         for m_mail in re.finditer(r"(?:E-?Mail(?:\s*ID)?|EMAILADDRESS)\s*[:=]\s*([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})", subj_txt, re.I):
             em = m_mail.group(1).lower()
             shared["Email"][em].append(label)

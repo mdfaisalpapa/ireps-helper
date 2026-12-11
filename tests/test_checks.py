@@ -753,6 +753,56 @@ class TestIntegrationTenders(unittest.TestCase):
             self.assertIn("eOffice Unavailable", html_text)
             self.assertIn("skipped", html_text.lower())
 
+    def test_group_wise_tabulation_pipe_sanitization_and_bid_rigging(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            fin_md = (
+                "# ireps_fin_tabulation\n"
+                "| Admin Unit/ Department | STORES/SOUTHERN RLY | Tender No. | 16265019 | Closing Date/Time | 01/12/2026 14:30\n"
+                "| Evaluation Criteria | Group Wise | Total value | 205854714.54\n"
+                "| Group : G1 | SSE/C&W/ED\n"
+                "| HYT ENGINEERING COMPANY PVT LTD-PUNE | Bid ID/ Date/Time- [21066090]/ 01/12/2026 12:27 Hrs | Rank\n"
+                "| All Inclusive Value (Group) ( Rs.) 102927357.27 | (L1)\n"
+                "| VIVENTE PRESTIGE GLOBAL LLP-CHENNAI | Bid ID/ Date/Time- [21065612]/ 01/12/2026 12:30 Hrs | Rank\n"
+                "| All Inclusive Value (Group) ( Rs.) 2793110834.57 | (L2)\n"
+                "| Group : G2 | SSE/CW/BG/TPJ\n"
+            )
+            tech_md = (
+                "# ireps_tech_tabulation\n"
+                "| HYT ENGINEERING COMPANY PVT LTD-PUNE [21066090] | ... |\n"
+                "| VIVENTE PRESTIGE GLOBAL LLP-CHENNAI [21065612] | ... |\n"
+                "| HYT ENGINEERING COMPANY PVT LTD-PUNE (12345)\n"
+                "| SERIAL NUMBER=1D0DFBEF0DC673F239B7B30842AD087480EBBD37, CN=KIRAN GUPTA | IP 182.74.70.34 | Mobile No: 9999210151 | Email: tender.mngr3@hytengineering.com | Dy.CMM Contact 9003060403\n"
+                "| VIVENTE PRESTIGE GLOBAL LLP-CHENNAI (67890)\n"
+                "| SERIAL NUMBER=6F8297D1160D63493982E8390622CB431B9BA525, CN=VIVIAN JOSE | IP 115.97.6.32 | Mobile No: 8939203070 | Email: vivian.vivente@gmail.com | Dy.CMM Contact 9003060403\n"
+            )
+            nit_md = "| Tender Title | CNC Under Floor Pit Wheel L|athe\n| Evaluation Criteria | Group Wise\n"
+            offers_dir = root / "bidder_offers"
+            offers_dir.mkdir()
+            (offers_dir / "21066090_offer.md").write_text(
+                "SERIAL NUMBER=1D0DFBEF0DC673F239B7B30842AD087480EBBD37, CN=KIRAN GUPTA IP 182.74.70.34 Mobile No: 9999210151 Email: tender.mngr3@hytengineering.com",
+                encoding="utf-8",
+            )
+            (offers_dir / "21065612_offer.md").write_text(
+                "SERIAL NUMBER=6F8297D1160D63493982E8390622CB431B9BA525, CN=VIVIAN JOSE IP 115.97.6.32 Mobile No: 8939203070 Email: vivian.vivente@gmail.com",
+                encoding="utf-8",
+            )
+            overview = "\n".join(checks._build_tender_overview(root, fin_md, nit_md, ""))
+            self.assertIn("CNC Under Floor Pit Wheel Lathe", overview)
+            self.assertNotIn("L|athe", overview)
+            self.assertIn("Groups: G1, G2", overview)
+            self.assertIn("2 Group(s)", overview)
+
+            fin_out = "\n".join(checks._check_financial_tabulation(root, fin_md, tech_md, nit_md))
+            self.assertIn("| L1 |", fin_out)
+            self.assertIn("102,927,357.27", fin_out)
+            self.assertIn("| L2 |", fin_out)
+            self.assertIn("Group Total", fin_out)
+
+            rig_out = "\n".join(checks._check_bid_rigging(root, fin_md, tech_md))
+            self.assertIn("PASS — 0 shared", rig_out)
+            self.assertNotIn("OVERLAP(S) DETECTED", rig_out)
+
 
 if __name__ == "__main__":
     unittest.main()

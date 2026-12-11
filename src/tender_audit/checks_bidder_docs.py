@@ -254,6 +254,20 @@ def _check_financial_tabulation(root: Path, fin_text: str, tech_md: str = "", ni
         b["basic"] = basic
         b["gst"] = gst
 
+    if not bidder_summary:
+        grp_re = re.compile(
+            r"\|\s*([^|\n]+?)\s*\|\s*Bid\s*ID/\s*Date/Time-\s*\[(\d+)\][^|\n]*\|\s*Rank\s*\n"
+            r"\s*\|\s*All\s*Inclusive\s*Value\s*\(Group\)\s*\(\s*Rs\.?\s*\)\s*([\d,.]+)\s*\|\s*\((L\d+)\)",
+            re.I,
+        )
+        for m in grp_re.finditer(fin_text):
+            name, bid_id = m.group(1).strip(), m.group(2)
+            grp_val, rank = float(m.group(3).replace(",", "")), m.group(4)
+            b = bidder_summary[bid_id]
+            b["name"] = name
+            b["ranks"].add(rank)
+            b["turs"].add(grp_val)
+
     # Map approval status & Vendor IDs from UVAM, MSE status & TechTab details, and bidder_docs details
     uvam_details = _resolve_uvam_details_by_bid_id(root, fin_text, nit_text)
     uvam_status = {bid_id: d["status"] for bid_id, d in uvam_details.items() if d.get("status") not in ("", "?")}
@@ -541,10 +555,13 @@ def _check_financial_tabulation(root: Path, fin_text: str, tech_md: str = "", ni
                 else (("⚠️ " + review_notes[0]) if review_notes else "✅ OK")
             )
 
+            basic_cell = _fmt_rate(info["basic"]) if info["basic"] is not None else "Group Total"
+            frs_cell = frs if frs else "—"
+            gst_cell = f"{info['gst']:.0f}%" if info["gst"] is not None else "—"
             out.append(
                 f"| {'/'.join(ranks_sorted)} | {uvam_cell} | {firm_cell} | `{bid_id}` | {mse_lbl} | {emd_cell} | {band_lbl} | "
                 f"{lc_cell} | {udin_cell} | {udyam_cell} | "
-                f"{_fmt_rate(info['basic'])} | {frs} | {info['gst']:.0f}% | {turs} | {remarks_cell} |"
+                f"{basic_cell} | {frs_cell} | {gst_cell} | {turs} | {remarks_cell} |"
             )
         out.append("")
 
