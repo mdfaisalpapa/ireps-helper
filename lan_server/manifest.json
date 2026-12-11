@@ -1,0 +1,17 @@
+{
+  "version": "1.0.0",
+  "platforms": {
+    "win32-AMD64": {
+      "module": "tender_audit_core.cp312-win_amd64.pyd",
+      "sha256": ""
+    },
+    "linux-x86_64": {
+      "module": "tender_audit_core.cpython-312-x86_64-linux-gnu.so",
+      "sha256": "91b1417b19c7c44cd3afab5104fd38180da3cb7c1e60ff01c4d529dfe9b78378"
+    },
+    "darwin-arm64": {
+      "module": "tender_audit_core.cpython-312-darwin.so",
+      "sha256": ""
+    }
+  }
+}
