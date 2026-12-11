@@ -4,9 +4,30 @@ Read-only tender document inspection, PDF/OCR extraction, and local audit workbe
 
 ## Setup
 
-- Python >=3.12
-- Install dependencies from requirements.txt or pyproject.toml (for example via .venv/bin/python -m pip install -r requirements.txt or uv sync)
-- Install OS binaries separately: Tesseract OCR (tesseract-ocr), Chrome/Edge or Playwright browsers, and optional local Ollama on http://127.0.0.1:11434
+Requires **Python >=3.12** plus OS-level binaries (Tesseract OCR, Chrome/Chromium/Edge or Playwright Chromium, and optional local Ollama on `http://127.0.0.1:11434`).
+
+### Python Package (uv or pip)
+- Local clone with `uv`: `uv sync` (creates `.venv` and installs dependencies from `pyproject.toml` / `uv.lock`)
+- Direct from GitHub with `uv`: `uv tool install git+https://github.com/mdfaisalpapa/ireps-helper.git`
+- Local clone with `pip`: `python3 -m venv .venv && .venv/bin/pip install -e .` (or install `requirements.txt` first via `.venv/bin/pip install -r requirements.txt && .venv/bin/pip install --no-build-isolation --no-deps -e .`)
+- Direct from GitHub with `pip`: `pip install git+https://github.com/mdfaisalpapa/ireps-helper.git`
+
+### OS Binaries by Platform
+- **Linux (Debian/Ubuntu/Mint):**
+  - Python & venv: `sudo apt update && sudo apt install -y python3-venv python3-pip`
+  - Tesseract OCR: `sudo apt install -y tesseract-ocr`
+  - Chrome/Playwright: install Chrome/Chromium or run `.venv/bin/playwright install chromium`
+  - Optional Ollama: install Ollama for Linux and pull models (`ollama pull qwen3.5:9b`, `ollama pull qwen2.5:7b`)
+- **Windows (PowerShell/CMD):**
+  - Python 3.12+: `winget install Python.Python.3.12` (then `py -3.12 -m venv .venv` and `.venv\Scripts\pip install -e .`)
+  - Tesseract OCR: `winget install UB-Mannheim.TesseractOCR` (ensure `tesseract.exe` is on `PATH`)
+  - Chrome/Playwright: install Chrome/Edge or run `.venv\Scripts\playwright.exe install chromium`
+  - Optional Ollama: `winget install Ollama.Ollama` and run `ollama serve`
+- **macOS:**
+  - Python 3.12+: `brew install python@3.12`
+  - Tesseract OCR: `brew install tesseract`
+  - Chrome/Playwright: `brew install --cask google-chrome` or `.venv/bin/playwright install chromium`
+  - Optional Ollama: `brew install ollama` and run `ollama serve`
 
 ## CLI Commands
 
