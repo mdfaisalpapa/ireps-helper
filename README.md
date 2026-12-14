@@ -11,6 +11,7 @@ Requires **Python >=3.12** plus OS-level binaries (Tesseract OCR, Chrome/Chromiu
 - Direct from GitHub with `uv`: `uv tool install git+https://github.com/mdfaisalpapa/ireps-helper.git`
 - Local clone with `pip`: `python3 -m venv .venv && .venv/bin/pip install -e .` (or install `requirements.txt` first via `.venv/bin/pip install -r requirements.txt && .venv/bin/pip install --no-build-isolation --no-deps -e .`)
 - Direct from GitHub with `pip`: `pip install git+https://github.com/mdfaisalpapa/ireps-helper.git`
+- Optional barcode/CV support (`checks_bidder_docs.py`): `pip install -e ".[cv]"` (or `uv sync --extra cv`)
 
 ### OS Binaries by Platform
 - **Linux (Debian/Ubuntu/Mint):**
@@ -50,9 +51,15 @@ Requires **Python >=3.12** plus OS-level binaries (Tesseract OCR, Chrome/Chromiu
 - tender-audit learn-tcm FOLDER: Learn precedents, rates, and recurring audit flags into _common_docs/.
 - tender-audit menu: Interactive step-by-step guided menu for capture, extraction, and auditing.
 
-## Running Tests
+## Post-Install Check & Running Tests
 
-Run the unit test suites directly with the virtual environment Python interpreter:
+Verify CLI entry point, OCR availability, and the unit test suite:
+
+.venv/bin/tender-audit --help
+.venv/bin/python -c "import shutil; print('tesseract:', shutil.which('tesseract'))"
+.venv/bin/python -m unittest discover -s tests -v
+
+You can also run individual test files directly:
 
 .venv/bin/python tests/test_checks.py
 .venv/bin/python tests/test_ireps_po.py

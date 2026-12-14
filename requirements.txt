@@ -7,7 +7,7 @@
 #   Note: `rapidocr-onnxruntime` provides ONNX-based OCR without a separate Tesseract binary.
 #
 # Optional / platform-specific packages (uncomment if needed):
-# - Barcode / CV helpers used conditionally in checks_bidder_docs.py: opencv-python-headless, numpy, zxing-cpp
+# - Barcode / CV helpers used conditionally in checks_bidder_docs.py (or install via `pip install -e .[cv]`): opencv-python-headless, numpy, zxing-cpp
 # - Windows-specific helpers (if ever needed): pywin32; sys_platform == "win32"
 
 httpx>=0.29.0,<1.0.0

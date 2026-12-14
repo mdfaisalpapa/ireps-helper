@@ -23,3 +23,9 @@ tender-audit = "tender_audit.cli:app"
 [build-system]
 requires = ["uv_build>=0.13.12,<0.14.0"]
 build-backend = "uv_build"
+[project.optional-dependencies]
+cv = [
+    "numpy>=1.26.0",
+    "opencv-python-headless>=4.9.0",
+    "zxing-cpp>=2.2.0",
+]
