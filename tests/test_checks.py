@@ -803,6 +803,94 @@ class TestIntegrationTenders(unittest.TestCase):
             self.assertIn("PASS — 0 shared", rig_out)
             self.assertNotIn("OVERLAP(S) DETECTED", rig_out)
 
+    def test_bid_rigging_corroboration_partner_relative_and_pdf_metadata(self):
+        import pymupdf
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ext = root / "_extracted_bidder"
+            ext.mkdir()
+            b1 = root / "bidder_docs" / "1001"
+            b2 = root / "bidder_docs" / "1002"
+            b1.mkdir(parents=True)
+            b2.mkdir(parents=True)
+
+            fin_md = (
+                "| ALPHA WORKS - DELHI / (L1) / [1001] |\n"
+                "| BETA CORP - DELHI / (L2) / [1002] |\n"
+            )
+            tech_md = (
+                "| ALPHA WORKS (1001)\n"
+                "IP Address: 122.160.197.160 SERIAL NUMBER: 1111 Email: alpha@alpha.in\n"
+                "| BETA CORP (1002)\n"
+                "IP Address: 122.160.197.160 SERIAL NUMBER: 2222 Email: beta@beta.in\n"
+            )
+            (ext / "1001_9001-GSTCERTIFICATEPN.md").write_text(
+                "Annexure B\nDetails of Managing / Authorized Partners\n"
+                "1\nName   ANAND KUMAR JAIN\nDesignation/Status  Partner\n"
+                "2\nName   SARITA JAIN\nDesignation/Status  Partner\n",
+                encoding="utf-8",
+            )
+            (ext / "1001_9002-PDEED.md").write_text(
+                "SMT. SARITA JAIN W/o Shri Deepak Kumar Jain R/o 31 Rajindra Park",
+                encoding="utf-8",
+            )
+            (ext / "1002_9003-GSTCERTIFICATE.md").write_text(
+                "Annexure B\nDetails of Managing / Authorized Partners\n"
+                "1\nName   Deepak Kumar Jain\nDesignation/Status  Partner\n",
+                encoding="utf-8",
+            )
+            (ext / "1001_9004-LOCALCONTENTSR16HVNT-3706PN.md").write_text(
+                "M. NO. 533455 Email: ca.shared@example.com",
+                encoding="utf-8",
+            )
+            (ext / "1002_9005-LOCALCONTENTSR16HVNT-3706AD.md").write_text(
+                "M. NO. 533455 Email: ca.shared@example.com",
+                encoding="utf-8",
+            )
+
+            for pth, cdate in (
+                (b1 / "9006-MAKEININDIASR16HVNT-3706PN.pdf", "D:20261030105210+05'30'"),
+                (b2 / "9007-MAKEININDIASR16HVNT-3706AD.pdf", "D:20261030105314+05'30'"),
+            ):
+                doc = pymupdf.open()
+                doc.new_page()
+                doc.set_metadata({"creator": "HP Scan", "creationDate": cdate})
+                doc.save(pth)
+                doc.close()
+
+            out = "\n".join(checks._check_bid_rigging(root, fin_md, tech_md))
+            self.assertIn("SHARED IP ADDRESS", out)
+            self.assertIn("CORROBORATING SHARED DOC EMAIL", out)
+            self.assertIn("CORROBORATING SHARED CA M. NO.", out)
+            self.assertIn("CORROBORATING RELATED-PARTY PARTNER LINK", out)
+            self.assertIn("SARITA JAIN", out)
+            self.assertIn("DEEPAK KUMAR JAIN", out)
+            self.assertIn("CORROBORATING FILENAME PATTERN", out)
+            self.assertIn("CORROBORATING PDF METADATA PROXIMITY", out)
+            self.assertIn("creator=HP Scan", out)
+            self.assertIn("(bidder_docs/1001/9006-MAKEININDIASR16HVNT-3706PN.pdf)", out)
+            self.assertIn("(_extracted_bidder/1001_9002-PDEED.md)", out)
+            self.assertIn("Bid-Rigging / Sister-Concern Inference (ALPHA WORKS ↔ BETA CORP)", out)
+
+    def test_bid_rigging_uncorroborated_subnet_downgraded_to_info(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            fin_md = (
+                "| GAMMA IND - KOLKATA / (L1) / [2001] |\n"
+                "| DELTA TRADERS - KOLKATA / (L2) / [2002] |\n"
+            )
+            tech_md = (
+                "| GAMMA IND (2001)\n"
+                "IP Address: 106.219.133.130 SERIAL NUMBER: 3333 Email: gamma@gamma.in\n"
+                "| DELTA TRADERS (2002)\n"
+                "IP Address: 106.219.133.136 SERIAL NUMBER: 4444 Email: delta@delta.in\n"
+            )
+            out = "\n".join(checks._check_bid_rigging(root, fin_md, tech_md))
+            self.assertIn("PASS — 0 corroborated bid-rigging overlaps detected", out)
+            self.assertIn("INFO — SHARED IP /24 SUBNET (UNCORROBORATED)", out)
+            self.assertNotIn("OVERLAP(S) DETECTED", out)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -957,20 +957,347 @@ def _check_bid_rigging(root: Path, fin_text: str, tech_md: str = "") -> list[str
         return ["- Neither `ireps_tech_tabulation.md` DSC/IP block nor `bidder_offers/` present."]
 
     out: list[str] = [f"- **Bid-Rigging & Sister-Concern Sources Checked**: {', '.join(sources_checked)}"]
-    alerts: list[str] = []
+    exact_ip_pairs: set[tuple[str, str]] = set()
+    for _ip_val, _ip_firms in shared.get("IP Address", {}).items():
+        _uf = sorted(set(_ip_firms))
+        for _i in range(len(_uf)):
+            for _j in range(_i + 1, len(_uf)):
+                exact_ip_pairs.add((_uf[_i], _uf[_j]))
+
+    candidates: list[tuple[str, str, list[str]]] = []
+    flagged_pairs: set[tuple[str, str]] = set()
+    non_subnet_pairs: set[tuple[str, str]] = set()
     for field, mapping in shared.items():
         for val, firms in sorted(mapping.items()):
             uniq_firms = sorted(set(firms))
             if len(uniq_firms) > 1:
-                tag = "POTENTIAL SISTER CONCERN / COLLUSION" if field in ("IP /24 Subnet", "DSC Organization", "Sister-Concern Street/Address", "Corporate Email Domain") else f"SHARED {field.upper()}"
-                alerts.append(f"  - ⚠️ **{tag}** (`{field}={val}`): {', '.join(uniq_firms)}")
+                if field == "IP /24 Subnet":
+                    has_new_pair = any(
+                        (uniq_firms[i], uniq_firms[j]) not in exact_ip_pairs
+                        for i in range(len(uniq_firms))
+                        for j in range(i + 1, len(uniq_firms))
+                    )
+                    if not has_new_pair:
+                        continue
+                candidates.append((field, val, uniq_firms))
+                for i in range(len(uniq_firms)):
+                    for j in range(i + 1, len(uniq_firms)):
+                        pair = (uniq_firms[i], uniq_firms[j])
+                        flagged_pairs.add(pair)
+                        if field != "IP /24 Subnet":
+                            non_subnet_pairs.add(pair)
+
+    corrob, corrob_pairs = _corroborate_flagged_bidder_docs(root, flagged_pairs, bid_names) if flagged_pairs else ([], set())
+    alerts: list[str] = []
+    info_notes: list[str] = []
+    for field, val, uniq_firms in candidates:
+        if field == "IP /24 Subnet":
+            has_corrob = any(
+                (uniq_firms[i], uniq_firms[j]) in non_subnet_pairs or (uniq_firms[i], uniq_firms[j]) in corrob_pairs
+                for i in range(len(uniq_firms))
+                for j in range(i + 1, len(uniq_firms))
+            )
+            if not has_corrob:
+                info_notes.append(
+                    f"  - ℹ️ **INFO — SHARED IP /24 SUBNET (UNCORROBORATED)** (`{field}={val}`): {', '.join(uniq_firms)} "
+                    f"— no corroborating CA/partner/email/PDF overlap found; likely shared ISP pool."
+                )
+                continue
+        tag = "POTENTIAL SISTER CONCERN / COLLUSION" if field in ("IP /24 Subnet", "DSC Organization", "Sister-Concern Street/Address", "Corporate Email Domain") else f"SHARED {field.upper()}"
+        alerts.append(f"  - ⚠️ **{tag}** (`{field}={val}`): {', '.join(uniq_firms)}")
 
     if alerts:
         out.append(f"- **Bid-Rigging & Sister-Concern Check**: **⚠️ {len(alerts)} OVERLAP(S) DETECTED**")
         out.extend(alerts)
+        if corrob:
+            out.extend(corrob)
+        if info_notes:
+            out.extend(info_notes)
+    elif info_notes:
+        out.append("- **Bid-Rigging & Sister-Concern Check**: **PASS — 0 corroborated bid-rigging overlaps detected (info-only /24 subnet note below).**")
+        out.extend(info_notes)
     else:
         out.append("- **Bid-Rigging & Sister-Concern Check**: **PASS — 0 shared IP Address, /24 Subnet, DSC Serial/Signer/Org, Street Address, Mobile, Landline, Email, or Corporate Domain across all checked bidders.**")
     return out
+
+
+def _corroborate_flagged_bidder_docs(
+    root: Path,
+    flagged_pairs: set[tuple[str, str]],
+    bid_names: dict[str, str],
+) -> tuple[list[str], set[tuple[str, str]]]:
+    """For bidder pairs already flagged in bid-rigging alerts, scan _extracted_bidder/*.md
+    and bidder_docs/*.pdf for shared CA/auditor emails, CA Membership Nos., GST Annexure-B
+    partners, W/o-S/o relative links, filename patterns, and PDF metadata proximity."""
+    ext_dir = root / "_extracted_bidder"
+    if not flagged_pairs or not ext_dir.is_dir():
+        return [], set()
+
+    import difflib
+
+    flagged_firms = {f for pair in flagged_pairs for f in pair}
+    # Map bid_id -> firm label for flagged firms only
+    flagged_ids: dict[str, str] = {}
+    for bid_id, name in bid_names.items():
+        if name in flagged_firms:
+            flagged_ids[bid_id] = name
+    if not flagged_ids:
+        return [], set()
+
+    govt_doms = ("gov.in", "nic.in", "railnet.gov.in", "cris.org.in", "indianrailways.gov.in")
+    generic_stems = {
+        "UDYAM", "UDYAMCERTIFICATE", "UDYAMREGISTRATION", "GST", "GSTCERTIFICATE",
+        "GSTREGISTRATION", "PAN", "PANCARD", "LOCALCONTENT", "ANNEXURE", "CERTIFICATE",
+        "INVOICE", "PO", "ORDER", "DECLARATION", "AUTHORIZATION", "UNDERTAKING",
+        "BALANCE", "BALANCESHEET", "TURNOVER", "MSME", "ISO", "TENDER",
+    }
+
+    def _norm_person(raw: str) -> str:
+        s = re.sub(r"\b(?:LATE|SH\.?|SHRI|SMT\.?|MR\.?|MRS\.?|MS\.?|DR\.?)\b", " ", raw.upper())
+        s = re.sub(r"[^A-Z\s]+", " ", s)
+        tokens = [t for t in s.split() if len(t) >= 2]
+        return " ".join(tokens) if len(tokens) >= 2 else ""
+
+    bdir = root / "bidder_docs"
+    # Resolve display stem -> markdown link (prefer raw PDF in bidder_docs/, else _extracted_bidder/)
+    doc_links: dict[tuple[str, str], str] = {}
+
+    def _reg_doc_link(firm: str, bid_id: str, clean_stem: str, md_name: str = "", pdf_rel: str = "") -> None:
+        key = (firm, clean_stem)
+        if pdf_rel:
+            doc_links[key] = f"[`{clean_stem}`]({pdf_rel})"
+            return
+        if key not in doc_links:
+            cand_pdf = bdir / bid_id / f"{md_name[len(bid_id)+1:-3]}.pdf" if md_name.endswith(".md") else None
+            if cand_pdf is not None and cand_pdf.is_file():
+                doc_links[key] = f"[`{clean_stem}`](bidder_docs/{bid_id}/{cand_pdf.name})"
+            elif md_name:
+                doc_links[key] = f"[`{clean_stem}`](_extracted_bidder/{md_name})"
+
+    def _fmt_doc(firm: str, stem: str) -> str:
+        return doc_links.get((firm, stem), f"`{stem}`")
+
+    def _fmt_docs(firm: str, stems: set[str]) -> str:
+        return ", ".join(_fmt_doc(firm, s) for s in sorted(stems)[:2])
+
+    email_hits: dict[str, dict[str, set[str]]] = defaultdict(lambda: defaultdict(set))
+    ca_mno_hits: dict[str, dict[str, set[str]]] = defaultdict(lambda: defaultdict(set))
+    firm_doc_stems: dict[str, list[tuple[str, str]]] = defaultdict(list)
+    # firm -> norm_person -> set(doc_stem) from GST Annexure-B
+    gst_partners: dict[str, dict[str, set[str]]] = defaultdict(lambda: defaultdict(set))
+    # firm -> list of (person_norm, rel_tag, related_norm, doc_stem) from W/o, S/o, D/o, H/o
+    rel_links: dict[str, list[tuple[str, str, str, str]]] = defaultdict(list)
+
+    for md_file in sorted(ext_dir.glob("*.md")):
+        m_fn = re.match(r"^(\d+)_(.+)\.md$", md_file.name)
+        if not m_fn:
+            continue
+        bid_id, doc_slug = m_fn.group(1), m_fn.group(2)
+        firm = flagged_ids.get(bid_id)
+        if not firm:
+            continue
+        # Strip leading IREPS numeric doc-id prefix (e.g. 83348392-LOCALCONTENT...)
+        clean_stem = re.sub(r"^\d+[-_]", "", doc_slug).strip()
+        _reg_doc_link(firm, bid_id, clean_stem, md_name=md_file.name)
+        norm_stem = re.sub(r"[^A-Z0-9]+", "", clean_stem.upper())
+        if len(norm_stem) >= 12 and norm_stem not in generic_stems:
+            firm_doc_stems[firm].append((clean_stem, norm_stem))
+        try:
+            txt = md_file.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        for em in re.findall(r"\b([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})\b", txt):
+            em_l = em.lower()
+            dom = em_l.split("@")[-1]
+            if any(dom == gd or dom.endswith("." + gd) for gd in govt_doms):
+                continue
+            email_hits[em_l][firm].add(clean_stem)
+        for mno in re.findall(r"\b(?:M\.?\s*No\.?|Membership\s*No\.?)\s*[:.\-#]?\s*(\d{5,7})\b", txt, re.I):
+            ca_mno_hits[mno][firm].add(clean_stem)
+
+        # GST Annexure-B Partner/Director/Proprietor extraction
+        m_ann = re.search(r"Annexure\s*-?\s*B\b|Details\s+of\s+(?:Managing|Authorized|Proprietor|Partner|Director)", txt, re.I)
+        if m_ann:
+            ann_txt = txt[m_ann.start():]
+            for m_nm in re.finditer(r"(?:^|\n)[ \t]*Name[ \t]*(?:[:|]|[ \t]{2,})[ \t]*([A-Za-z][A-Za-z. \t]{3,55})", ann_txt):
+                raw_nm = m_nm.group(1).strip()
+                if re.search(r"\b(?:LEGAL|TRADE|ADDITIONAL|ENTERPRISES|INDUSTRIES|PRIVATE|LIMITED|PVT|LTD|STATE)\b", raw_nm, re.I):
+                    continue
+                pnorm = _norm_person(raw_nm)
+                if pnorm:
+                    gst_partners[firm][pnorm].add(clean_stem)
+
+        # W/o, S/o, D/o, H/o relative-link extraction (Partnership Deeds / Affidavits)
+        for m_rel in re.finditer(
+            r"([A-Za-z][A-Za-z. \t]{2,45}?)[ \t]+(W/o|S/o|D/o|H/o)[ \t]+([A-Za-z][A-Za-z. \t]{2,45}?)(?=[ \t]*(?:R/o\b|residing\b|aged\b|hereinafter\b|,|\n|$))",
+            txt,
+            re.I,
+        ):
+            p1 = _norm_person(m_rel.group(1))
+            rel_tag = m_rel.group(2).strip()
+            p2 = _norm_person(m_rel.group(3))
+            if p1 and p2 and p1 != p2:
+                rel_links[firm].append((p1, rel_tag, p2, clean_stem))
+
+    findings: list[str] = []
+    corrob_pairs: set[tuple[str, str]] = set()
+    pair_signals: dict[tuple[str, str], list[str]] = defaultdict(list)
+
+    def _add_sig(pair: tuple[str, str], label: str) -> None:
+        if label not in pair_signals[pair]:
+            pair_signals[pair].append(label)
+
+    for em, fmap in sorted(email_hits.items()):
+        for f1, f2 in sorted(flagged_pairs):
+            if f1 in fmap and f2 in fmap:
+                corrob_pairs.add((f1, f2))
+                _add_sig((f1, f2), "shared certifying CA/document email")
+                detail = f"{f1} ({_fmt_docs(f1, fmap[f1])}), {f2} ({_fmt_docs(f2, fmap[f2])})"
+                findings.append(f"  - 🔎 **CORROBORATING SHARED DOC EMAIL** (`{em}`): {detail}")
+    for mno, fmap in sorted(ca_mno_hits.items()):
+        for f1, f2 in sorted(flagged_pairs):
+            if f1 in fmap and f2 in fmap:
+                corrob_pairs.add((f1, f2))
+                _add_sig((f1, f2), f"same certifying CA (`M. No. {mno}`)")
+                detail = f"{f1} ({_fmt_docs(f1, fmap[f1])}), {f2} ({_fmt_docs(f2, fmap[f2])})"
+                findings.append(f"  - 🔎 **CORROBORATING SHARED CA M. NO.** (`M. No. {mno}`): {detail}")
+
+    # Common GST Annexure-B Partner/Director & W/o-S/o Relative-Link cross-checks (IRS Clause 20)
+    seen_rel: set[tuple[str, str, str, str]] = set()
+    for f1, f2 in sorted(flagged_pairs):
+        common_p = sorted(set(gst_partners.get(f1, {})) & set(gst_partners.get(f2, {})))
+        for pname in common_p:
+            corrob_pairs.add((f1, f2))
+            _add_sig((f1, f2), f"common GST Annexure-B partner/director (`{pname}`)")
+            findings.append(
+                f"  - 🔎 **CORROBORATING COMMON PARTNER/DIRECTOR** (IRS Clause 20, `{pname}`): "
+                f"{f1} ({_fmt_docs(f1, gst_partners[f1][pname])}), {f2} ({_fmt_docs(f2, gst_partners[f2][pname])})"
+            )
+        for src_f, dst_f in ((f1, f2), (f2, f1)):
+            dst_partners = gst_partners.get(dst_f, {})
+            if not dst_partners:
+                continue
+            for p_src, rel_tag, p_rel, doc_src in rel_links.get(src_f, []):
+                if p_rel in dst_partners:
+                    rkey = (src_f, p_src, dst_f, p_rel)
+                    if rkey not in seen_rel:
+                        seen_rel.add(rkey)
+                        corrob_pairs.add((f1, f2))
+                        _add_sig((f1, f2), f"statutory related-party partner link (`{p_src}` {rel_tag} `{p_rel}`)")
+                        findings.append(
+                            f"  - 🔎 **CORROBORATING RELATED-PARTY PARTNER LINK** (IRS Clause 20): "
+                            f"{src_f} `{p_src}` ({rel_tag} `{p_rel}`, {_fmt_doc(src_f, doc_src)}) ↔ "
+                            f"{dst_f} GST Annexure-B partner `{p_rel}` ({_fmt_docs(dst_f, dst_partners[p_rel])})"
+                        )
+
+    # Pairwise filename-pattern similarity restricted to actual flagged pairs
+    seen_pairs: set[tuple[str, str, str, str]] = set()
+    for f1, f2 in sorted(flagged_pairs):
+        for s1, n1 in firm_doc_stems.get(f1, []):
+            for s2, n2 in firm_doc_stems.get(f2, []):
+                if n1 == n2:
+                    continue
+                # Require common prefix >= 10 chars and high similarity
+                cprefix = 0
+                for c1, c2 in zip(n1, n2):
+                    if c1 == c2:
+                        cprefix += 1
+                    else:
+                        break
+                if cprefix >= 10 and difflib.SequenceMatcher(None, n1, n2).ratio() >= 0.85:
+                    key = (f1, s1, f2, s2)
+                    if key not in seen_pairs:
+                        seen_pairs.add(key)
+                        corrob_pairs.add((f1, f2))
+                        _add_sig((f1, f2), "parallel uploaded filename conventions")
+                        findings.append(
+                            f"  - 🔎 **CORROBORATING FILENAME PATTERN**: {f1} ({_fmt_doc(f1, s1)}) ↔ {f2} ({_fmt_doc(f2, s2)})"
+                        )
+
+    # Raw PDF creation-time & creator/author proximity in bidder_docs/
+    if bdir.is_dir():
+        try:
+            import pymupdf  # type: ignore
+        except ImportError:
+            pymupdf = None
+        if pymupdf is not None:
+            firm_pdfs: dict[str, list[tuple[str, datetime, str, str]]] = defaultdict(list)
+            for bid_id, firm in flagged_ids.items():
+                cand_dir = bdir / bid_id
+                pdf_list = sorted(cand_dir.glob("*.pdf")) if cand_dir.is_dir() else []
+                for pdf_path in pdf_list:
+                    try:
+                        with pymupdf.open(pdf_path) as doc:
+                            meta = doc.metadata or {}
+                    except Exception:
+                        continue
+                    cdate = str(meta.get("creationDate") or "")
+                    m_dt = re.search(r"D:(\d{14})", cdate)
+                    if not m_dt:
+                        continue
+                    try:
+                        dt = datetime.strptime(m_dt.group(1), "%Y%m%d%H%M%S")
+                    except ValueError:
+                        continue
+                    author = str(meta.get("author") or "").strip()
+                    creator = str(meta.get("creator") or "").strip()
+                    if not author and not creator:
+                        continue
+                    stem = re.sub(r"^\d+[-_]", "", pdf_path.stem).strip()
+                    _reg_doc_link(firm, bid_id, stem, pdf_rel=f"bidder_docs/{bid_id}/{pdf_path.name}")
+                    firm_pdfs[firm].append((stem, dt, author, creator))
+
+            grouped_pdf: dict[tuple[str, str, str], dict[tuple[str, str], int]] = defaultdict(dict)
+            for f1, f2 in sorted(flagged_pairs):
+                for s1, dt1, a1, c1 in firm_pdfs.get(f1, []):
+                    for s2, dt2, a2, c2 in firm_pdfs.get(f2, []):
+                        gap_sec = int(abs((dt1 - dt2).total_seconds()))
+                        if gap_sec > 900:
+                            continue
+                        matched_tool = ""
+                        if c1 and c1 == c2:
+                            short_c = c1
+                            m_ch = re.search(r"(Chrome/[\d.]+|Edge/[\d.]+|Firefox/[\d.]+)", c1)
+                            if m_ch and len(c1) > 45:
+                                short_c = m_ch.group(1)
+                            elif len(c1) > 45:
+                                short_c = c1[:42] + "..."
+                            matched_tool = f"creator={short_c}"
+                        elif a1 and a1 == a2:
+                            matched_tool = f"author={a1[:42]}"
+                        if not matched_tool:
+                            continue
+                        gkey = (f1, f2, matched_tool)
+                        skey = (s1, s2)
+                        prev_gap = grouped_pdf[gkey].get(skey)
+                        if prev_gap is None or gap_sec < prev_gap:
+                            grouped_pdf[gkey][skey] = gap_sec
+
+            for (f1, f2, matched_tool), pair_gaps in sorted(grouped_pdf.items()):
+                ranked = sorted(pair_gaps.items(), key=lambda kv: (kv[1], kv[0][0], kv[0][1]))
+                min_gap = ranked[0][1]
+                mins, secs = divmod(min_gap, 60)
+                gap_str = f"{mins}m {secs}s" if mins else f"{secs}s"
+                sample_str = ", ".join(f"{_fmt_doc(f1, s1)} ↔ {_fmt_doc(f2, s2)}" for (s1, s2), _ in ranked[:2])
+                extra = f" (+{len(ranked) - 2} more pairs)" if len(ranked) > 2 else ""
+                corrob_pairs.add((f1, f2))
+                _add_sig((f1, f2), "near-simultaneous PDF creation using identical tools/scanners")
+                findings.append(
+                    f"  - 🔎 **CORROBORATING PDF METADATA PROXIMITY** (`{matched_tool}`, min `{gap_str}` apart): "
+                    f"{f1} ↔ {f2}: {sample_str}{extra}"
+                )
+
+    # Descriptive inference summary per corroborated pair
+    for (f1, f2), sigs in sorted(pair_signals.items()):
+        sig_text = ", ".join(sigs[:-1]) + (f", and {sigs[-1]}" if len(sigs) > 1 else sigs[0])
+        findings.append(
+            f"  - 📋 **Bid-Rigging / Sister-Concern Inference ({f1} ↔ {f2})**: "
+            f"Multiple independent corroborating indicators — {sig_text} — point to probable common control, "
+            f"related-party association, or coordinated bid preparation/submission from a shared back-office. "
+            f"Tender Committee should verify allied/sister-concern disclosures and evaluate potential conflict of interest "
+            f"under **IRS Conditions of Contract Clause 20 (Code of Integrity)** before finalizing award."
+        )
+    return findings, corrob_pairs
 
 
 def _check_eoffice(
