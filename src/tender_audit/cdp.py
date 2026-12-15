@@ -968,57 +968,110 @@ def capture_eoffice_tab(
                     saved.append(md_dest)
 
         # Download eOffice Notings and Correspondence (File) separately so folio numbers tally 1:1
-        def _download_eoffice_modal_pdf(dest: Path, match_words: tuple[str, ...], fallback_val: str, label: str) -> None:
+        def _dismiss_eoffice_modal() -> None:
+            modal = test_frame.locator(".wicket-modal").first
+            close_btn = test_frame.locator(".wicket-modal a.w_close")
+            if close_btn.count() > 0:
+                try:
+                    close_btn.first.click(timeout=3000)
+                except Exception:
+                    pass
+            try:
+                modal.wait_for(state="hidden", timeout=10000)
+            except Exception:
+                page.wait_for_timeout(800)
+            mask = test_frame.locator(".wicket-mask-dark, .wicket-mask-transparent").first
+            if mask.count() > 0:
+                try:
+                    mask.wait_for(state="hidden", timeout=5000)
+                except Exception:
+                    page.wait_for_timeout(500)
+
+        def _log_eoffice_warn(msg: str) -> None:
+            print(msg, flush=True)
+            try:
+                with text_path.open("a", encoding="utf-8") as fh:
+                    fh.write(f"\n> {msg}\n")
+            except Exception:
+                pass
+
+        def _download_eoffice_modal_pdf(
+            dest: Path,
+            match_words: tuple[str, ...],
+            fallback_val: str,
+            label: str,
+            download_timeout_ms: int = 900_000,
+            max_attempts: int = 2,
+        ) -> None:
             if dest.exists() and dest.stat().st_size > 0:
                 return
-            try:
-                close_btn = test_frame.locator(".wicket-modal a.w_close")
-                if close_btn.count() > 0:
-                    close_btn.first.click()
-                    page.wait_for_timeout(300)
+            pdf_btn = test_frame.locator('a[title="Generate/View PDF"]')
+            if pdf_btn.count() == 0:
+                _log_eoffice_warn(
+                    f"[{datetime.now().strftime('%H:%M:%S')}] [warn] eOffice '{label}' PDF button ('Generate/View PDF') not found."
+                )
+                return
 
-                pdf_btn = test_frame.locator('a[title="Generate/View PDF"]')
-                if pdf_btn.count() == 0:
+            last_exc: Exception | None = None
+            for attempt in range(1, max_attempts + 1):
+                try:
+                    _dismiss_eoffice_modal()
+                    ts = datetime.now().strftime("%H:%M:%S")
+                    print(
+                        f"[{ts}] Downloading eOffice '{label}' PDF -> {dest.name} (attempt {attempt}/{max_attempts})...",
+                        flush=True,
+                    )
+                    pdf_btn.first.click(timeout=15000)
+                    modal = test_frame.locator(".wicket-modal").first
+                    modal.wait_for(state="visible", timeout=15000)
+
+                    chosen_radio = None
+                    radios = test_frame.locator('.wicket-modal input[type="radio"]')
+                    for r_i in range(radios.count()):
+                        r_el = radios.nth(r_i)
+                        r_id = r_el.get_attribute("id") or ""
+                        lbl_txt = ""
+                        if r_id:
+                            lbl = test_frame.locator(f'.wicket-modal label[for="{r_id}"]')
+                            if lbl.count() > 0:
+                                lbl_txt = (lbl.first.inner_text() or "").lower()
+                        if not lbl_txt:
+                            lbl_txt = (r_el.locator("xpath=..").inner_text() or "").lower()
+                        if not lbl_txt:
+                            lbl_txt = (r_el.locator("xpath=../..").inner_text() or "").lower()
+                        if any(w in lbl_txt for w in match_words):
+                            chosen_radio = r_el
+                            break
+                    if chosen_radio is None:
+                        chosen_radio = test_frame.locator(f'.wicket-modal input[type="radio"][value="{fallback_val}"]')
+
+                    chosen_radio.wait_for(state="visible", timeout=5000)
+                    chosen_radio.check()
+                    ta = test_frame.locator(".wicket-modal textarea").first
+                    ta.click()
+                    ta.fill("")
+                    ta.press_sequentially("Tender Committee Finance Member Review")
+                    with page.expect_download(timeout=download_timeout_ms) as dl_info:
+                        test_frame.locator('.wicket-modal input[type="button"][value="OK"]').first.click()
+                    dl_info.value.save_as(dest)
+                    saved.append(dest)
+                    _dismiss_eoffice_modal()
                     return
-                ts = datetime.now().strftime("%H:%M:%S")
-                print(f"[{ts}] Downloading eOffice '{label}' PDF -> {dest.name}...", flush=True)
-                pdf_btn.first.click()
-                modal = test_frame.locator(".wicket-modal").first
-                modal.wait_for(state="visible", timeout=10000)
+                except Exception as exc:
+                    last_exc = exc
+                    _dismiss_eoffice_modal()
+                    if attempt < max_attempts:
+                        print(
+                            f"[{datetime.now().strftime('%H:%M:%S')}] [warn] Retrying eOffice {label} PDF after error: {exc}",
+                            flush=True,
+                        )
+                        page.wait_for_timeout(1500)
 
-                chosen_radio = None
-                radios = test_frame.locator('.wicket-modal input[type="radio"]')
-                for r_i in range(radios.count()):
-                    r_el = radios.nth(r_i)
-                    r_id = r_el.get_attribute("id") or ""
-                    lbl_txt = ""
-                    if r_id:
-                        lbl = test_frame.locator(f'.wicket-modal label[for="{r_id}"]')
-                        if lbl.count() > 0:
-                            lbl_txt = (lbl.first.inner_text() or "").lower()
-                    if not lbl_txt:
-                        lbl_txt = (r_el.locator("xpath=..").inner_text() or "").lower()
-                    if any(w in lbl_txt for w in match_words):
-                        chosen_radio = r_el
-                        break
-                if chosen_radio is None:
-                    chosen_radio = test_frame.locator(f'.wicket-modal input[type="radio"][value="{fallback_val}"]')
+            _log_eoffice_warn(
+                f"[{datetime.now().strftime('%H:%M:%S')}] [warn] Could not auto-download eOffice {label} PDF after {max_attempts} attempt(s): {last_exc}"
+            )
 
-                chosen_radio.wait_for(state="visible", timeout=5000)
-                chosen_radio.check()
-                ta = test_frame.locator(".wicket-modal textarea").first
-                ta.click()
-                ta.press_sequentially("Tender Committee Finance Member Review")
-                with page.expect_download(timeout=300000) as dl_info:
-                    test_frame.locator('.wicket-modal input[type="button"][value="OK"]').first.click()
-                dl_info.value.save_as(dest)
-                saved.append(dest)
-                if close_btn.count() > 0:
-                    close_btn.first.click()
-            except Exception as exc:
-                print(f"[{datetime.now().strftime('%H:%M:%S')}] [warn] Could not auto-download eOffice {label} PDF: {exc}", flush=True)
-
-        _download_eoffice_modal_pdf(target_dir / "eoffice_notings.pdf", ("noting", "note"), "1", "Notings")
-        _download_eoffice_modal_pdf(target_dir / "eoffice_correspondence.pdf", ("correspondence", "file"), "2", "Correspondence")
+        _download_eoffice_modal_pdf(target_dir / "eoffice_notings.pdf", ("noting", "note"), "1", "Notings", download_timeout_ms=300_000)
+        _download_eoffice_modal_pdf(target_dir / "eoffice_correspondence.pdf", ("correspondence", "file"), "2", "Correspondence", download_timeout_ms=900_000)
 
     return saved
