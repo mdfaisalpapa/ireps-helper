@@ -1307,7 +1307,7 @@ class TestIntegrationTenders(unittest.TestCase):
             md_text = out_md.read_text(encoding="utf-8")
             html_text = auditor.render_markdown_html(md_text, title="Test")
             self.assertIn("## 3A. Eligibility Criteria & Sub-Criteria Breakdown (Para 0500 & Bid Documents)", md_text)
-            self.assertIn("- **Para 0500 — Clause `0501`**:", md_text)
+            self.assertIn("| **Para 0500 — Clause `0501`** |", md_text)
             self.assertIn("Eligibility Criteria &amp; Sub-Criteria Breakdown", html_text)
 
     def test_perf_cert_age_thresholds_and_missing_unreadable_dates(self) -> None:
@@ -1334,6 +1334,20 @@ class TestIntegrationTenders(unittest.TestCase):
 
         self.assertIsNone(_parse_ddmmyyyy_date("not-a-date"))
         self.assertIsNone(_parse_ddmmyyyy_date(""))
+
+    def test_perf_item_relevance_flags_unrelated_equipment(self) -> None:
+        from tender_audit.checks_common import _check_perf_item_relevance
+
+        tech_md = "| Item Description | CNC Underfloor Wheel Lathe for Coaching Depot |"
+        nit_text = "Supply, installation and commissioning of CNC Underfloor Wheel Lathe."
+        unrelated = "Performance certificate for supply of 100 KVA Distribution Transformer and Switchgear."
+        warns = _check_perf_item_relevance(unrelated, nit_text, tech_md)
+        self.assertEqual(len(warns), 1)
+        self.assertIn("⚠️", warns[0])
+        self.assertIn("transformer", warns[0].lower())
+
+        related = "Performance certificate for supply and commissioning of Underfloor Wheel Lathe."
+        self.assertEqual(_check_perf_item_relevance(related, nit_text, tech_md), [])
 
     def test_build_verified_facts_emits_on_progress_messages(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

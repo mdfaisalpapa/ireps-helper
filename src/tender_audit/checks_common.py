@@ -473,6 +473,53 @@ def _parse_date_flexible(raw: str) -> datetime | None:
     return None
 
 
+def _check_perf_item_relevance(corpus: str, nit_text: str, tech_md: str) -> list[str]:
+    """Flag performance statements/certificates that appear to pertain to a different item."""
+    if not corpus or not re.search(r"performance|supply\s*list|completed\s*order|proof\s*of\s*suppl|ptc", corpus, re.I):
+        return []
+    src = f"{tech_md or ''}\n{nit_text or ''}"
+    m_item = re.search(
+        r"(?:Item\s*Description|Brief\s*Description|Description\s*of\s*(?:Store|Item|Work)|Name\s*of\s*Work)\s*[:|]\s*([^\n|]{6,220})",
+        src,
+        re.I,
+    )
+    if not m_item:
+        return []
+    stop = {
+        "supply", "item", "items", "tender", "railway", "railways", "indian", "system", "machine",
+        "equipment", "work", "works", "number", "numbers", "quantity", "year", "years", "certificate",
+        "performance", "statement", "satisfactory", "order", "purchase", "date", "india", "limited",
+        "private", "with", "from", "that", "this", "unit", "units", "complete", "accessories",
+        "standard", "clause", "para", "part", "section", "specification", "model", "make", "type",
+        "including", "along", "installation", "commissioning", "testing", "training", "warranty",
+    }
+    item_kws = [
+        w.lower()
+        for w in re.findall(r"[a-zA-Z][a-zA-Z0-9-]{3,}", m_item.group(1))
+        if w.lower() not in stop
+    ]
+    item_kws = list(dict.fromkeys(item_kws))[:12]
+    if len(item_kws) < 2:
+        return []
+    corp_low = corpus.lower()
+    overlap = sum(1 for kw in item_kws if kw in corp_low)
+    if overlap > 0:
+        return []
+    equip_terms = (
+        "lathe", "crane", "compressor", "welding", "transformer", "switchgear", "coach", "wagon",
+        "locomotive", "signal", "cable", "pump", "generator", "furnace", "grinding", "milling",
+        "drilling", "boring", "press", "forklift", "tractor", "battery", "inverter", "chiller",
+        "conveyor", "valve", "bearing", "wheel", "axle", "bogie", "brake", "coupler", "pantograph",
+        "rectifier",
+    )
+    other_items = [t for t in equip_terms if re.search(rf"\b{t}s?\b", corp_low) and t not in item_kws]
+    if not other_items:
+        return []
+    return [
+        f"⚠️ Performance document may pertain to a different item (0/{len(item_kws)} tender item keyword match; mentions {', '.join(other_items[:3])})"
+    ]
+
+
 def _evaluate_special_eligibility(
     root: Path,
     nit_text: str,
@@ -998,6 +1045,11 @@ def _evaluate_profile_bid_doc_criteria(
                 for dw in date_warns:
                     findings.append(f"⚠️ `{firm}` — {dw}")
                     per_bidder_notes[bid_id].append(dw)
+
+                rel_warns = _check_perf_item_relevance(corpus, "", tech_md)
+                for rw in rel_warns:
+                    findings.append(f"⚠️ `{firm}` — {rw}")
+                    per_bidder_notes[bid_id].append(rw)
 
                 if missing_buckets:
                     findings.append(

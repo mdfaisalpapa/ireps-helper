@@ -358,21 +358,100 @@ def _build_eligibility_subcriteria_section(root: Path, nit_text: str, tech_md: s
         "## 3A. Eligibility Criteria & Sub-Criteria Breakdown (Para 0500 & Bid Documents)",
     ]
     clauses = ext.get("clauses") or {}
-    for cid in sorted(clauses.keys()):
-        clean_rule = re.sub(r"\s+", " ", str(clauses[cid] or "")).strip()
-        lines.append(f"- **Para 0500 — Clause `{cid}`**: {clean_rule}")
-    for r in rows:
-        clean_parent = re.sub(r"\s+", " ", str(r.get("parent") or "")).strip()
-        clean_sub = re.sub(r"\s+", " ", str(r.get("sub_criterion") or "")).strip()
-        clean_rule = re.sub(r"\s+", " ", str(r.get("rule") or "")).strip()
-        lines.append(f"- **{clean_parent}** ({clean_sub}): {clean_rule}")
 
-    bidder_meta: dict[str, str] = {}
+    def _clean_bidder_name(raw: str) -> str:
+        s = re.sub(r"^(?:Bid\s*ID\s*(?:/\s*Date/Time)?\s*[-:/]?\s*|Date/Time\s*[-:/]?\s*|\d{2}/\d{2}/\d{4}(?:\s+\d{2}:\d{2}(?::\d{2})?)?\s*[-:/]?\s*)+", "", raw, flags=re.I)
+        s = re.sub(r"\s+", " ", s).strip(" -:/\t")
+        if not s or re.fullmatch(r"[\d/:.\-\s]+", s) or s.lower() in {"bid id", "bid", "rank"}:
+            return ""
+        return s
+
+    bidder_ranks: dict[str, str] = {}
+    bidder_names: dict[str, str] = {}
     for m in re.finditer(r"\|\s*(L\d+(?:/L\d+)*)\s*\|[^|\n]*\|\s*([^|\n]+?)\s*\[\s*(\d{5,})\s*\]", fin_text or ""):
-        bidder_meta[m.group(3)] = f"{m.group(2).strip()} (`{m.group(3)}`, {m.group(1)})"
+        bidder_ranks[m.group(3)] = m.group(1)
+        cleaned = _clean_bidder_name(m.group(2))
+        if cleaned:
+            bidder_names[m.group(3)] = cleaned
+    for m in re.finditer(r"\|\s*([^|\n]+?)\s*\|\s*Bid\s*ID[^|\n]*\[\s*(\d{5,})\s*\]", fin_text or "", flags=re.I):
+        cleaned = _clean_bidder_name(m.group(1))
+        if cleaned:
+            bidder_names.setdefault(m.group(2), cleaned)
+    for src_txt in (tech_md or "", fin_text or ""):
+        for m in re.finditer(r"([^|\n\[]+?)\s*\[\s*(\d{5,})\s*\]", src_txt):
+            cleaned = _clean_bidder_name(m.group(1))
+            if cleaned:
+                bidder_names.setdefault(m.group(2), cleaned)
 
-    if all_bids:
+    def _bidder_header(b: str) -> str:
+        name = bidder_names.get(b, "")
+        rank = bidder_ranks.get(b, "")
+        if name and rank:
+            return f"{name} ({b}, {rank})"
+        if name:
+            return f"{name} ({b})"
+        if rank:
+            return f"Bidder {b} ({rank})"
+        return f"Bidder {b}"
+
+    nit_pdfs = sorted(root.glob("viewNitPdf*.pdf"))
+    nit_ref = f"[{nit_pdfs[0].name}]({nit_pdfs[0].name})" if nit_pdfs else "`viewNitPdf*.pdf`"
+    tech_ref = "[ireps_tech_tabulation.html](ireps_tech_tabulation.html)" if (root / "ireps_tech_tabulation.html").is_file() else "`ireps_tech_tabulation.md`"
+
+    def _bidder_ev_link(b: str, kws: tuple[str, ...] = (), rule_tokens: list[str] | None = None) -> str:
+        bdir = root / "bidder_docs" / b
+        if bdir.is_dir():
+            tokens = [t.lower() for t in (*kws, *(rule_tokens or [])) if len(t) >= 3]
+            if tokens:
+                scored: list[tuple[int, Path]] = []
+                for f in sorted(bdir.iterdir()):
+                    if f.is_file():
+                        fn_low = f.name.lower()
+                        score = sum(1 for t in tokens if t in fn_low)
+                        if score > 0:
+                            scored.append((score, f))
+                if scored:
+                    scored.sort(key=lambda x: (-x[0], x[1].name))
+                    return " · ".join(f"[{f.name}](bidder_docs/{b}/{f.name})" for _, f in scored[:2])
+            return f"[bidder_docs/{b}/](bidder_docs/{b}/)"
+        return tech_ref
+
+    def _cell_status(b: str, kws: tuple[str, ...], rule_tokens: list[str]) -> str:
+        b_notes = [re.sub(r"\s+", " ", str(n)).strip().replace("|", "\\|") for n in (per_bidder.get(b) or []) if str(n).strip()]
+        matched = [n for n in b_notes if any(k in n.lower() for k in kws) or any(tok in n.lower() for tok in rule_tokens)]
+        has_warn = any(any(tok in n.lower() for tok in ("⚠️", "missing", "mismatch", "fail", "not ", "deviation", "older", "stale")) for n in matched)
+        ev = _bidder_ev_link(b, kws, rule_tokens)
+        if has_warn:
+            short_note = matched[0][:60] + ("…" if len(matched[0]) > 60 else "")
+            return f"⚠️ {short_note}<br>{ev}"
+        return f"✅ OK<br>{ev}"
+
+    if all_bids and len(all_bids) <= 8:
+        hdr_cols = [_bidder_header(b) for b in all_bids]
         lines.extend([
+            "",
+            "| Clause / Particular | Requirement Summary | Source / Reference Docs | " + " | ".join(hdr_cols) + " |",
+            "|---|---|---|" + "|".join("---" for _ in hdr_cols) + "|",
+        ])
+        for cid in sorted(clauses.keys()):
+            clean_rule = re.sub(r"\s+", " ", str(clauses[cid] or "")).strip().replace("|", "\\|")
+            short_rule = clean_rule[:120] + ("…" if len(clean_rule) > 120 else "")
+            kws = clause_keywords.get(cid, (cid.lower(),))
+            rule_tokens = [w.lower() for w in re.findall(r"[a-z0-9]{4,}", clean_rule) if w.lower() not in {"para", "clause", "with", "from", "that", "this"}]
+            cells = [_cell_status(b, kws, rule_tokens) for b in all_bids]
+            lines.append(f"| **Para 0500 — Clause `{cid}`** | {short_rule} | {nit_ref} · {tech_ref} | " + " | ".join(cells) + " |")
+        for r in rows:
+            clean_parent = re.sub(r"\s+", " ", str(r.get("parent") or "")).strip().replace("|", "\\|")
+            clean_sub = re.sub(r"\s+", " ", str(r.get("sub_criterion") or "")).strip().replace("|", "\\|")
+            clean_rule = re.sub(r"\s+", " ", str(r.get("rule") or "")).strip().replace("|", "\\|")
+            short_rule = clean_rule[:120] + ("…" if len(clean_rule) > 120 else "")
+            rule_tokens = [w.lower() for w in re.findall(r"[a-z0-9]{4,}", f"{clean_parent} {clean_sub} {clean_rule}") if w.lower() not in {"para", "clause", "with", "from", "that", "this"}]
+            cells = [_cell_status(b, (), rule_tokens) for b in all_bids]
+            lines.append(f"| **{clean_parent}** ({clean_sub}) | {short_rule} | {nit_ref} · {tech_ref} | " + " | ".join(cells) + " |")
+    elif all_bids:
+        lines.extend([
+            "",
+            f"*Compact summary ({len(all_bids)} bidders — matrix omitted for readability):*",
             "",
             "| Bidder (ID & Rank) | Status | Findings | Evidence |",
             "|---|---|---|---|",
@@ -382,12 +461,8 @@ def _build_eligibility_subcriteria_section(root: Path, nit_text: str, tech_md: s
             has_warn = any(any(tok in n.lower() for tok in ("⚠️", "missing", "mismatch", "fail", "not ", "deviation", "older", "stale")) for n in b_notes)
             status = "⚠️ Review" if has_warn else "✅ OK"
             findings = "; ".join(b_notes) if b_notes else "All checked eligibility criteria satisfied"
-            ev_parts: list[str] = []
-            if (root / "bidder_docs" / b).is_dir():
-                ev_parts.append(f"[bidder_docs/{b}/](bidder_docs/{b}/)")
-            evidence = " · ".join(ev_parts) if ev_parts else "—"
-            label = bidder_meta.get(b, f"Bidder `{b}`")
-            lines.append(f"| {label} | {status} | {findings} | {evidence} |")
+            label = f"Bidder {b} ({bidder_ranks[b]})" if b in bidder_ranks else f"Bidder `{b}`"
+            lines.append(f"| {label} | {status} | {findings} | {_bidder_ev_link(b)} |")
     return lines
 
 
