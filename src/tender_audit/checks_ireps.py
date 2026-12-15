@@ -19,7 +19,7 @@ import pymupdf
 import pytesseract
 from PIL import Image
 
-from tender_audit.checks_common import _format_multi_items
+from tender_audit.checks_common import _format_multi_items, detect_tender_profile
 
 
 def _parse_warranty_months(text: str) -> int | None:
@@ -687,7 +687,13 @@ def _check_eligibility_mode_and_performance(root: Path, nit_text: str, tech_md: 
     return out
 
 
-def _check_emd_and_bid_securing_declaration(root: Path, nit_text: str, tech_md: str, fin_text: str) -> list[str]:
+def _check_emd_and_bid_securing_declaration(
+    root: Path,
+    nit_text: str,
+    tech_md: str,
+    fin_text: str,
+    docs_map: dict[str, dict[str, str]] | None = None,
+) -> list[str]:
     """Verify NIT EMD requirement and Bid Securing Declaration / exemption eligibility on tabulation page."""
     out: list[str] = []
     plain_nit = _clean_nit_text(nit_text).replace("**", "") if nit_text else ""
@@ -705,14 +711,25 @@ def _check_emd_and_bid_securing_declaration(root: Path, nit_text: str, tech_md: 
         after = re.split(r"Bid Security Exemption Declaration", tech_md, maxsplit=1, flags=re.I)[-1]
         block = re.split(r"\n\s*\|\s*(?:Statutory Variation|Option Clause|Standard Governing|Special Eligibility)\b", after, maxsplit=1, flags=re.I)[0]
         for line in block.splitlines():
-            m_b = re.match(r"^\|\s*([^|\n]+?)\s*\[(\d+)\]\s*$", line.strip())
+            m_b = re.match(r"^\|\s*([^|\n]+?)\s*\[(\d+)\]\s*\|?\s*$", line.strip())
             if m_b:
                 decl_bids[m_b.group(2)] = re.sub(r"\s+", " ", m_b.group(1)).strip()
 
-    # Collect all quoting bidders from fin_text, plus MSE status from tech_md & Approved/Dev from UVAM
+    # Collect all quoting bidders from fin_text (item-wise or group-wise), plus MSE status from tech_md & Approved/Dev from UVAM
     all_bidders: dict[str, str] = {}
     for bname, bid_id in re.findall(r"\|\s*([^|/]+?)\s*/\s*\(\s*L\d+\s*\)\s*/\s*\[(\d+)\]", fin_text):
         all_bidders[bid_id] = bname.strip()
+    if not all_bidders:
+        for bname, bid_id in re.findall(r"\|\s*([^|\n]+?)\s*\|\s*Bid\s*ID/\s*Date/Time-\s*\[(\d+)\]", fin_text, re.I):
+            all_bidders[bid_id] = bname.strip()
+    if not all_bidders and "Bidder's Name / ID" in tech_md:
+        ind_blk0 = re.split(
+            r"\n\s*\|\s*(?:---End Of Report|Vendor|Bidder's Name\s*\|\s*Complied)\b",
+            tech_md.split("Bidder's Name / ID", 1)[1],
+            maxsplit=1,
+        )[0]
+        for m_ind in re.finditer(r"\|\s*([^|\n]+?)\s*\[(\d+)\]", ind_blk0):
+            all_bidders[m_ind.group(2)] = re.sub(r"\s+", " ", m_ind.group(1)).strip()
 
     mse_bids: set[str] = set()
     if "Bidder's Name / ID" in tech_md:
@@ -726,25 +743,73 @@ def _check_emd_and_bid_securing_declaration(root: Path, nit_text: str, tech_md: 
                 mse_bids.add(cur_bid_id)
 
     uvam_status = _resolve_uvam_status_by_bid_id(root, fin_text)
-    missing_decl = [f"`{nm} [{bid_id}]`" for bid_id, nm in sorted(all_bidders.items()) if bid_id not in decl_bids]
-    unverified_exempt = [
-        f"`{nm} [{bid_id}]` (not MSE and UVAM=`{uvam_status.get(bid_id, '?')}`)"
-        for bid_id, nm in sorted(decl_bids.items())
-        if bid_id not in mse_bids and uvam_status.get(bid_id) not in ("Approved",)
-    ]
+    bdocs_info = docs_map or {}
+    paid_emd_bidders: list[str] = []
+    paid_bid_ids: set[str] = set()
+    emd_amt_mismatches: list[str] = []
+    for bid_id, nm in sorted(all_bidders.items()):
+        if bid_id in decl_bids:
+            continue
+        bi = bdocs_info.get(bid_id, {})
+        e_url = bi.get("emd_url", "")
+        e_amt = float(bi["emd_amt"]) if bi.get("emd_amt") else 0.0
+        e_ref = bi.get("emd_ref", "")
+        e_sts = bi.get("emd_status", "")
+        if e_url:
+            paid_bid_ids.add(bid_id)
+            amt_txt = f"Rs. {e_amt:,.0f}" if e_amt > 0 else "Receipt"
+            ref_txt = f", Ref `{e_ref}`" if e_ref else ""
+            sts_txt = f", Status `{e_sts}`" if e_sts and e_sts != "SUCCESS" else ""
+            paid_emd_bidders.append(f"`{nm} [{bid_id}]` ([Paid {amt_txt}{ref_txt}{sts_txt}]({e_url}))")
+            if e_amt > 0 and abs(e_amt - emd_val) >= 1.0:
+                emd_amt_mismatches.append(f"`{nm} [{bid_id}]` paid `Rs. {e_amt:,.0f}` != NIT `Rs. {emd_val:,.0f}`")
+            elif e_sts and e_sts != "SUCCESS":
+                emd_amt_mismatches.append(f"`{nm} [{bid_id}]` EMD receipt status=`{e_sts}`")
 
-    if not decl_bids:
+    missing_decl = [
+        f"`{nm} [{bid_id}]`"
+        for bid_id, nm in sorted(all_bidders.items())
+        if bid_id not in decl_bids and bid_id not in paid_bid_ids
+    ]
+    tender_prof = detect_tender_profile(root, nit_text=nit_text, fin_text=fin_text, tech_md=tech_md).get(
+        "profile", "stores_non_stock"
+    )
+    unverified_exempt: list[str] = []
+    for bid_id, nm in sorted(decl_bids.items()):
+        if uvam_status.get(bid_id) in ("Approved",):
+            continue
+        if bid_id not in mse_bids:
+            unverified_exempt.append(f"`{nm} [{bid_id}]` (not MSE and UVAM=`{uvam_status.get(bid_id, '?')}`)")
+            continue
+        bi = bdocs_info.get(bid_id, {})
+        u_str = bi.get("udyam", "")
+        u_act = bi.get("udyam_major_activity", "")
+        u_mfg = bi.get("udyam_has_mfg", "")
+        if "[Trading-only!]" in u_str or (u_act == "Trading" and not u_mfg):
+            unverified_exempt.append(f"`{nm} [{bid_id}]` (MSE claimed, but Udyam is Trading-only)")
+        elif tender_prof != "service_works" and (
+            "[Services-only!]" in u_str or (u_act == "Services" and not u_mfg)
+        ):
+            unverified_exempt.append(
+                f"`{nm} [{bid_id}]` (MSE claimed, but Udyam is Services-only — no Manufacturing NIC)"
+            )
+
+    if not decl_bids and not paid_emd_bidders:
         out.append(f"- **EMD / Bid Securing Declaration (NIT EMD `Rs. {emd_val:,.0f}`)**: **⚠️ Not found in `ireps_tech_tabulation.md`** — verify EMD payment / Bid Securing Declaration manually")
     else:
         status_flag = ""
+        if paid_emd_bidders:
+            status_flag += f"; **EMD Paid (`{len(paid_emd_bidders)}`)**: {', '.join(paid_emd_bidders)}"
+        if emd_amt_mismatches:
+            status_flag += f"; **⚠️ EMD Receipt Mismatch**: {', '.join(emd_amt_mismatches)}"
         if missing_decl:
-            status_flag += f"; **⚠️ {len(missing_decl)} missing Bid Securing Decl (verify EMD paid)**: {', '.join(missing_decl)}"
+            status_flag += f"; **⚠️ {len(missing_decl)} missing Bid Securing Decl / EMD Receipt**: {', '.join(missing_decl)}"
         if unverified_exempt:
             status_flag += f"; **⚠️ {len(unverified_exempt)} exemption eligibility check needed**: {', '.join(unverified_exempt)}"
-        if not status_flag:
-            status_flag = " — **PASS (all bidders covered & eligible via MSE/Approved status)**"
+        if not emd_amt_mismatches and not missing_decl and not unverified_exempt:
+            status_flag += " — **PASS (all bidders covered via verified EMD payment or eligible MSE/Approved exemption)**"
         out.append(
-            f"- **EMD / Bid Securing Declaration (NIT EMD `Rs. {emd_val:,.0f}`)**: `{len(decl_bids)}/{len(all_bidders) or len(decl_bids)}` bidder(s) submitted Bid Securing Declaration{status_flag}"
+            f"- **EMD / Bid Securing Declaration (NIT EMD `Rs. {emd_val:,.0f}`)**: `{len(decl_bids)}/{len(all_bidders) or len(decl_bids)}` exemption decl., `{len(paid_emd_bidders)}/{len(all_bidders) or len(paid_emd_bidders)}` paid EMD{status_flag}"
         )
     return out
 
@@ -902,7 +967,11 @@ def _check_guarantee_warranty(nit_text: str, tech_md: str, root: Path) -> list[s
             if cur_label and cur_map:
                 gw_clauses.append((cur_label, cur_map))
             cur_map = {}
-            if "guarantee" in low or "warranty" in low:
+            is_emd_or_sd_bg = (
+                any(k in low for k in ("earnest money", "bid security", "security deposit", "bank guarantee"))
+                and "warranty" not in low
+            )
+            if ("guarantee" in low or "warranty" in low) and not is_emd_or_sd_bg:
                 cur_label = f"Clause #{m_cl.group(1)}"
             else:
                 cur_label = ""

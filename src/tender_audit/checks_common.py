@@ -29,7 +29,7 @@ def clear_run_cache() -> None:
 
 
 _BIDDER_DOC_KEYWORDS = re.compile(
-    r"(local|ca|makeinindia|mii|udyam|uddam|msme|uvam|approval|prototype|commercialterms|[-_]lc|self_decla|udin|cert|document|delcer|inspect)",
+    r"(local|ca|makeinindia|mii|udyam|uddam|msme|uvam|approval|prototype|commercialterms|[-_]lc|self_decla|udin|cert|document|delcer|inspect|emd|receipt)",
     re.IGNORECASE,
 )
 
@@ -362,4 +362,103 @@ def _ocr_pdf_rapidocr(pdf_path: Path, cache_dir: Path, bid_id: str, max_pages: i
     except (OSError, RuntimeError, ValueError) as exc:
         _logger.debug("RapidOCR failed for %s: %s", pdf_path, exc)
         return ""
+
+
+def detect_tender_profile(
+    root: Path,
+    nit_text: str = "",
+    fin_text: str = "",
+    tech_md: str = "",
+    tc_text: str = "",
+) -> dict[str, Any]:
+    """Deterministically classify tender profile from NIT, tabulations, TCM, and uploaded filenames."""
+    if not nit_text:
+        nit_path = _find_file(root, [], prefix="viewNitPdf")
+        nit_text = _read(nit_path)
+    if not fin_text:
+        fin_text = _read(_find_file(root, ["ireps_fin_tabulation.md"]))
+    if not tech_md:
+        tech_md = _read(root / "ireps_tech_tabulation.md")
+    if not tc_text:
+        tc_text = _read(_find_file(root, ["01_TC_Minutes_Page.md"]))
+
+    doc_names: list[str] = []
+    for p in root.glob("*.pdf"):
+        doc_names.append(p.name)
+    bdocs_dir = root / "bidder_docs"
+    if bdocs_dir.is_dir():
+        for p in bdocs_dir.rglob("*.pdf"):
+            doc_names.append(p.name)
+
+    corpus = "\n".join([nit_text, fin_text, tech_md, tc_text, " ".join(doc_names)])
+    scores: dict[str, int] = {
+        "mp_turnkey": 0,
+        "stores_stock": 0,
+        "stores_non_stock": 0,
+        "service_works": 0,
+    }
+    matched: dict[str, list[str]] = {k: [] for k in scores}
+
+    def _add(prof: str, weight: int, label: str, pat: str) -> None:
+        if re.search(pat, corpus, re.I):
+            scores[prof] += weight
+            if label not in matched[prof]:
+                matched[prof].append(label)
+
+    # M&P / Turnkey signals
+    _add("mp_turnkey", 4, "Bid Document Part-I/II", r"Bid\s+Document\s+Part[-\s]*(?:I|II|1|2)\b")
+    _add("mp_turnkey", 4, "Proving Test Certificate (Annexure L)", r"Proving\s+Test\s+Certificate|Annexure[-\s]*L\b")
+    _add("mp_turnkey", 3, "Joint Commissioning Note", r"Joint\s+Commissioning\s+Note")
+    _add("mp_turnkey", 3, "CAMC", r"\bCAMC\b|Comprehensive\s+Annual\s+Maintenance")
+    _add("mp_turnkey", 3, "COFMOW / M&P Machine", r"\bCOFMOW\b|Wheel\s+Lathe|Under\s+Floor\s+Pit|CNC\s+Machine")
+    _add("mp_turnkey", 3, "Turnkey Foundation/Track/Power", r"Foundation.{0,60}(?:Linkage\s+of\s+track|power\s+supply)|turnkey")
+    _add("mp_turnkey", 2, "60/20/20 Milestone Payment", r"60%\s*Payment.{0,120}20%\s*(?:Intermediate|Payment)")
+    _add("mp_turnkey", 2, "Warranty Bank Guarantee", r"Warranty\s+Bank\s+Guarantee")
+    _add("mp_turnkey", 2, "Structured Annex_8..40 Files", r"Annex_(?:8|9|10|11|40)[_-]")
+    _add("mp_turnkey", 1, "Site Plan / Machine Catalogue", r"Site\s*Plan|Machine\s*Catalogue")
+
+    # Stores — Stock signals
+    _add("stores_stock", 3, "UVAM / RDSO Approved Vendor", r"\b(?:UVAM|RDSO|CLW|ICF|BLW|RCF)\b.{0,40}(?:Approved|Vendor|Item\s*Id|Directory)")
+    _add("stores_stock", 3, "8-Digit PL Code", r"(?:Item\s*Code/PL\s*No|PL\s*No\.?)\s*[-:|]?\s*\d{8}\b")
+    _add("stores_stock", 2, "Bulk / Developmental Order Split", r"Developmental\s+Order|Bulk\s+Order|Pre-?decided\s+splitting")
+    _add("stores_stock", 2, "Price Variation Clause (PVC)", r"Price\s+Variation\s+Clause|\bPVC\b.{0,30}(?:applicable|formula|base\s+date)")
+    _add("stores_stock", 1, "95%/5% R-Note Payment", r"95%\s*(?:against|on).{0,40}(?:Inspection|R-?Note)")
+
+    # Service / AMC / Works signals
+    _add("service_works", 4, "General Conditions of Contract (GCC)", r"General\s+Conditions\s+of\s+Contract|\bGCC\b")
+    _add("service_works", 3, "Manpower / Housekeeping / Security", r"Manpower|Housekeeping|Security\s+Services|Conservancy")
+    _add("service_works", 2, "SLA / Minimum Wages / EPF-ESIC", r"Service\s+Level\s+Agreement|Minimum\s+Wages|\bEPF\b.{0,20}\bESIC\b")
+
+    # Stores — Non-Stock signals
+    _add("stores_non_stock", 3, "Non-Stock / PAC Indent", r"\bNon[-\s]?Stock\b|Proprietary\s+Article\s+Certificate|\bPAC\b")
+    _add("stores_non_stock", 1, "100% Receipt & Acceptance", r"100%\s*(?:payment\s*)?(?:after|on)\s*receipt\s*and\s*acceptance")
+
+    best_prof = max(scores, key=lambda k: scores[k])
+    best_score = scores[best_prof]
+    sorted_scores = sorted(scores.values(), reverse=True)
+    runner_up = sorted_scores[1] if len(sorted_scores) > 1 else 0
+
+    if best_score == 0:
+        best_prof = "stores_non_stock"
+        confidence = "low"
+    elif best_score >= 8 and (best_score - runner_up) >= 4:
+        confidence = "high"
+    elif best_score >= 3:
+        confidence = "medium"
+    else:
+        confidence = "low"
+
+    labels = {
+        "mp_turnkey": "M&P / Turnkey",
+        "stores_stock": "Stores — Stock",
+        "stores_non_stock": "Stores — Non-Stock",
+        "service_works": "Service / AMC / Works",
+    }
+    return {
+        "profile": best_prof,
+        "label": labels[best_prof],
+        "confidence": confidence,
+        "scores": scores,
+        "signals": matched[best_prof][:6],
+    }
 

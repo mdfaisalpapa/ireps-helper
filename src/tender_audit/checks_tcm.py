@@ -1240,3 +1240,129 @@ def _check_tcm_split_ratio_math(tc_text: str, fin_text: str) -> list[str]:
     if mismatches:
         return [f"- **TCM Section 6.3 Split-Ratio & Discharge Math**: **⚠️ {len(mismatches)} MISMATCH(ES)**" + _format_multi_items(mismatches, indent="  ", limit=4)]
     return [f"- **TCM Section 6.3 Split-Ratio & Discharge Math**: **PASS — All split ratios, 50% restriction, redistribution & discharge scenarios verified** (`{len(ratio_hits)}` ratio shares checked)"]
+
+
+def _normalize_annex_code(raw: str) -> str:
+    """Normalize annexure identifiers like 'Annex_10-A_MotorDetails.pdf' or 'Annexure 10A' -> 'ANNEX-10-A'."""
+    s = raw.strip()
+    m = re.search(r"Annex(?:ure)?[_\s-]*(\d+(?:[_-]?[A-Za-z](?=[_\s.-]|$))?|[A-Za-z](?=[_\s.-]|$))", s, re.I)
+    if not m:
+        return ""
+    token = re.sub(r"(\d)([A-Z])$", r"\1-\2", m.group(1).replace("_", "-").upper())
+    return f"ANNEX-{token}"
+
+
+def _check_tcm_annexure_completeness(
+    root: Path,
+    tc_text: str,
+    tech_md: str = "",
+    nit_text: str = "",
+) -> list[str]:
+    """Check bidder-by-bidder Annex_* file presence, clause-wise compliance markers, and manual-review routing."""
+    bdocs_dir = root / "bidder_docs"
+    if not bdocs_dir.is_dir():
+        return []
+
+    bidder_dirs = sorted([d for d in bdocs_dir.iterdir() if d.is_dir()], key=lambda p: p.name)
+    if not bidder_dirs:
+        return []
+
+    # Collect required/cited Annex_* codes from TC Minutes, Tech Tabulation, and NIT
+    required_codes: dict[str, str] = {}
+    for src_name, src_text in (("TCM", tc_text), ("TechTab", tech_md), ("NIT", nit_text)):
+        if not src_text:
+            continue
+        for m in re.finditer(r"Annex(?:ure)?[_\s-]+(\d+(?:[_-]?[A-Za-z](?=[_\s.-]|$))?)", src_text, re.I):
+            code = _normalize_annex_code(m.group(0))
+            if code and code not in required_codes:
+                required_codes[code] = src_name
+
+    if not required_codes:
+        return []
+
+    # Parse bidder display names from tech_md if available
+    bidder_names: dict[str, str] = {}
+    if tech_md:
+        for m in re.finditer(r"([A-Z0-9][A-Z0-9 .&()/'-]+?)\s*\[(\d{5,12})\]", tech_md):
+            bidder_names[m.group(2)] = re.sub(r"\s+", " ", m.group(1)).strip()
+
+    # Core commercial/compliance annexures expected for M&P / structured bids
+    core_codes = [c for c in ("ANNEX-1", "ANNEX-2", "ANNEX-8", "ANNEX-9", "ANNEX-10", "ANNEX-13", "ANNEX-40") if c in required_codes]
+    if not core_codes:
+        core_codes = sorted(required_codes.keys())[:8]
+
+    manual_review_patterns = (
+        ("Motor / Force / Heat Calc", re.compile(r"Annex_10-A|Annex_11-[FI]", re.I)),
+        ("Machine Catalogue / Shunter / CNC Safety", re.compile(r"Annex_11(?:-[AB])?_", re.I)),
+        ("Drawings / Site Plans", re.compile(r"Annex_11-N|SitePlan|Drawing", re.I)),
+        ("Machinery & Manufacturing Process", re.compile(r"Annex_23|Annex_33", re.I)),
+        ("Performance / Completed Orders / PTC", re.compile(r"PERFORMANCE|COMPLETEDORDERS|Annex_5-[CDE]", re.I)),
+        ("PoA / Self-Declaration / CA Certificate", re.compile(r"Annex_3-A|Annex_6-[AB]", re.I)),
+    )
+
+    out: list[str] = []
+    bidder_summaries: list[str] = []
+    manual_hits: list[str] = []
+
+    for bdir in bidder_dirs:
+        bid_id = bdir.name
+        bname = bidder_names.get(bid_id, f"BidId {bid_id}")
+        pdfs = sorted(bdir.glob("*.pdf"))
+        present_codes: set[str] = set()
+        for pdf in pdfs:
+            code = _normalize_annex_code(pdf.name)
+            if code:
+                present_codes.add(code)
+            for grp_label, pat in manual_review_patterns:
+                if pat.search(pdf.name):
+                    entry = f"{grp_label} (`{bid_id}`: `{pdf.name}`)"
+                    if entry not in manual_hits and len(manual_hits) < 12:
+                        manual_hits.append(entry)
+
+        # Also check attachment names listed in ireps_tech_tabulation.md for this bid_id
+        if tech_md and bid_id in tech_md:
+            for m in re.finditer(rf"\[{re.escape(bid_id)}\][^\n]*", tech_md):
+                for am in re.finditer(r"Annex(?:ure)?[_\s-]+(\d+(?:[_-]?[A-Za-z](?=[_\s.-]|$))?)", m.group(0), re.I):
+                    c = _normalize_annex_code(am.group(0))
+                    if c:
+                        present_codes.add(c)
+
+        matched_all = sorted(present_codes & set(required_codes.keys()))
+        missing_core = [c for c in core_codes if c not in present_codes]
+        if missing_core:
+            bidder_summaries.append(
+                f"**{bname}** (`{bid_id}`): `{len(pdfs)}` PDFs, matched `{len(matched_all)}/{len(required_codes)}` cited annexures — "
+                f"**⚠️ Missing core**: `{', '.join(missing_core[:8])}`"
+            )
+        else:
+            bidder_summaries.append(
+                f"**{bname}** (`{bid_id}`): `{len(pdfs)}` PDFs, matched `{len(matched_all)}/{len(required_codes)}` cited annexures — **Core Annexures Present**"
+            )
+
+    out.append(
+        f"- **Bidder Annexure Completeness Matrix** (`{len(required_codes)}` cited annexures checked):"
+        + _format_multi_items(bidder_summaries, indent="  ", limit=10)
+    )
+
+    # Clause & Payment Milestone marker verification in TC Minutes
+    if tc_text:
+        milestone_checks = [
+            ("Proving Test Certificate (Annexure L)", bool(re.search(r"Proving\s+Test\s+Certificate.{0,30}Annexure\s*L|Annexure\s*L.{0,30}Proving\s+Test", tc_text, re.I))),
+            ("5% Warranty Bank Guarantee", bool(re.search(r"5%\s*Warranty\s+Bank\s+Guarantee", tc_text, re.I))),
+            ("IRS Conditions of Contract 2025", bool(re.search(r"IRS\s+Conditions\s+of\s+Contract[,\s]*2025", tc_text, re.I))),
+            ("Optional Spares Upper-Limit Cap", bool(re.search(r"Optional\s+Access|upper\s+limit\s+of\s+rates", tc_text, re.I))),
+        ]
+        present_ms = [lbl for lbl, ok in milestone_checks if ok]
+        missing_ms = [lbl for lbl, ok in milestone_checks if not ok]
+        if present_ms:
+            ms_status = f"Present: `{', '.join(present_ms)}`" + (f" | Not cited: `{', '.join(missing_ms)}`" if missing_ms else "")
+            out.append(f"- **TCM Clause & Milestone Markers**: {ms_status}")
+
+    if manual_hits:
+        fmt_manual = _format_multi_items(manual_hits, indent="  ", limit=8)
+        sep = "" if fmt_manual.startswith("\n") else " "
+        out.append(
+            f"- **Manual Technical Review Routing (INFO — Drawings, Calculations & Certificates)**:{sep}{fmt_manual}"
+        )
+
+    return out

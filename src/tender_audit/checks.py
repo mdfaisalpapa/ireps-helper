@@ -40,6 +40,7 @@ from tender_audit.checks_common import (
     _parse_num,
     _read,
     clear_run_cache,
+    detect_tender_profile,
 )
 
 from tender_audit.checks_bidder_docs import (
@@ -102,6 +103,7 @@ from tender_audit.checks_tcm import (
     _check_nit_vs_tcm,
     _check_sr_tender_condition_rules,
     _check_tcm_accuracy_vs_sources,
+    _check_tcm_annexure_completeness,
     _check_tcm_header_and_quantities,
     _check_tcm_pvc_updation_math,
     _check_tcm_section8_draft_po,
@@ -124,7 +126,7 @@ Respond strictly in English and quote exact figures and BidIds verbatim.
 -->"""
 
 
-def _build_tender_overview(root: Path, fin_text: str, nit_text: str, eo_text: str) -> list[str]:
+def _build_tender_overview(root: Path, fin_text: str, nit_text: str, eo_text: str, profile_info: dict[str, Any] | None = None) -> list[str]:
     """Build a compact basic-information summary block for the tender being evaluated."""
     plain_nit = _clean_nit_text(nit_text).replace("**", "") if nit_text else ""
 
@@ -194,6 +196,13 @@ def _build_tender_overview(root: Path, fin_text: str, nit_text: str, eo_text: st
         f"| **Approving / Insp.** | {approving} / {insp_ag} | **Validity / EMD** | `{validity} Days` / `{emd_lbl}` |",
         f"| **MII** | {mii_lbl} | **eOffice Ref.** | {eo_lbl} |",
         f"| **Item Description** | {item_desc} | **Folder** | `{root.name}` |",
+        *(
+            [
+                f"| **Tender Profile** | **{profile_info['label']}** (`{profile_info['profile']}`, `{profile_info['confidence']}` confidence) | **Profile Signals** | {', '.join(profile_info.get('signals') or ['Default fallback'])} |"
+            ]
+            if profile_info
+            else []
+        ),
     ]
 
 
@@ -324,6 +333,7 @@ def build_verified_facts(root: Path) -> Path:
     notings_text = _read(notings_path)
 
     tech_md = _read(root / "ireps_tech_tabulation.md")
+    profile_info = detect_tender_profile(root, nit_text=nit_text, fin_text=fin_text, tech_md=tech_md, tc_text=tc_text)
 
     eoffice_available = bool(
         eo_text.strip()
@@ -362,7 +372,7 @@ def build_verified_facts(root: Path) -> Path:
         *_check_nit_and_eligibility(root, nit_text, fin_text),
         *_check_eligibility_mode_and_performance(root, nit_text, tech_md, fin_text),
         *_check_supplier_class_and_local_content(nit_text, tech_md, root=root, fin_text=fin_text),
-        *_check_emd_and_bid_securing_declaration(root, nit_text, tech_md, fin_text),
+        *_check_emd_and_bid_securing_declaration(root, nit_text, tech_md, fin_text, docs_map=_extract_bidder_docs_map(root, fin_text, nit_text)),
         *_check_10_point_certificate(tech_md),
         *_check_for_delivery(nit_text, tech_md, root),
         *_check_delivery_schedule_compliance(nit_text, tech_md, root, fin_text=fin_text, qty_lines=qty_lines),
@@ -400,6 +410,7 @@ def build_verified_facts(root: Path) -> Path:
         *_check_tcm_split_ratio_math(tc_text, fin_text),
         *_verify_tcm_folio_references(root, tc_text, eo_text),
         *_check_tcm_section8_draft_po(root, tc_text, nit_text),
+        *_check_tcm_annexure_completeness(root, tc_text, tech_md, nit_text),
         *_check_mse_scst_women_benefits(root, nit_text, tech_md, fin_text, tc_text),
         *eo_perf_lines,
     ]
@@ -421,7 +432,7 @@ def build_verified_facts(root: Path) -> Path:
         "# Source-First Pre-Audit Verification Facts (IREPS + eOffice -> TCM Cross-Check)",
         "",
         *eoffice_banner,
-        *_build_tender_overview(root, fin_text, raw_nit_text, eo_text),
+        *_build_tender_overview(root, fin_text, raw_nit_text, eo_text, profile_info=profile_info),
         "",
         f"## 1. Source: {fin_html_link}{fin_ireps_link} · {tech_html_link} & Evaluated Bidder Docs ({bdocs_hdr_link})",
         *_check_financial_tabulation(root, fin_text, tech_md, nit_text),
@@ -482,7 +493,7 @@ def build_verified_facts(root: Path) -> Path:
                     warnings_list.append(f"{parts[0]} ({parts[3].strip('` ')}): {parts[14]}")
 
     tender_meta: dict[str, str] = {}
-    for k in ("Tender No.", "Item / PL Code", "Approving / Insp.", "MII", "eOffice Ref."):
+    for k in ("Tender No.", "Item / PL Code", "Approving / Insp.", "MII", "eOffice Ref.", "Tender Profile"):
         if k in checks_dict:
             tender_meta[k] = checks_dict[k]
 

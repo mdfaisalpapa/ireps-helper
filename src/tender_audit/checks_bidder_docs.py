@@ -19,7 +19,7 @@ import pymupdf
 import pytesseract
 from PIL import Image
 
-from tender_audit.checks_common import _format_multi_items
+from tender_audit.checks_common import _format_multi_items, detect_tender_profile
 
 _logger = logging.getLogger(__name__)
 
@@ -276,6 +276,7 @@ def _check_financial_tabulation(root: Path, fin_text: str, tech_md: str = "", ni
     mse_map = _parse_mse_ownership_map(tech_md)
     docs_map = _extract_bidder_docs_map(root, fin_text, nit_text)
     attached_for_devs = _scan_attached_commercial_deviations(root)
+    tender_prof = detect_tender_profile(root, nit_text=nit_text, fin_text=fin_text, tech_md=tech_md).get("profile", "stores_non_stock")
 
     approved_sorted = sorted(
         [(bid_id, info["name"], min(info["turs"])) for bid_id, info in bidder_summary.items() if uvam_status.get(bid_id) == "Approved"],
@@ -325,7 +326,7 @@ def _check_financial_tabulation(root: Path, fin_text: str, tech_md: str = "", ni
             _after_emd = re.split(r"Bid Security Exemption Declaration", tech_md, maxsplit=1, flags=re.I)[-1]
             _blk_emd = re.split(r"\n\s*\|\s*(?:Statutory Variation|Option Clause|Standard Governing|Special Eligibility)\b", _after_emd, maxsplit=1, flags=re.I)[0]
             for _el in _blk_emd.splitlines():
-                _me = re.match(r"^\|\s*[^|\n]+?\s*\[(\d+)\]\s*$", _el.strip())
+                _me = re.match(r"^\|\s*[^|\n]+?\s*\[(\d+)\]\s*\|?\s*$", _el.strip())
                 if _me:
                     emd_decl_bids.add(_me.group(1))
         m_nit_emd = re.search(r"Earnest\s*Money\s*\(INR\)\s*\|\s*([\d,.]+)", _clean_nit_text(nit_text).replace("**", "") if nit_text else "", re.I)
@@ -396,16 +397,33 @@ def _check_financial_tabulation(root: Path, fin_text: str, tech_md: str = "", ni
                 elif min_t < l_app_tur:
                     band_lbl = f"Below ({diff_pct:+.1f}%)"
                 elif min_t <= mse_ceiling:
-                    band_lbl = f"Yes ({diff_pct:+.1f}%)" if mse_lbl.startswith("MSE") else f"No (Non-MSE, {diff_pct:+.1f}%)"
+                    _di_band = docs_map.get(bid_id, {})
+                    _u_band = _di_band.get("udyam", "")
+                    _is_trd_band = "[Trading-only!]" in _u_band
+                    _is_srv_band = tender_prof != "service_works" and (
+                        "[Services-only!]" in _u_band or (_di_band.get("udyam_major_activity") == "Services" and not _di_band.get("udyam_has_mfg"))
+                    )
+                    if mse_lbl.startswith("MSE") and not _is_trd_band and not _is_srv_band:
+                        band_lbl = f"Yes ({diff_pct:+.1f}%)"
+                    elif mse_lbl.startswith("MSE") and (_is_trd_band or _is_srv_band):
+                        band_lbl = f"No ({'Trading' if _is_trd_band else 'Services'} Udyam, {diff_pct:+.1f}%)"
+                    else:
+                        band_lbl = f"No (Non-MSE, {diff_pct:+.1f}%)"
                 else:
                     band_lbl = f"No ({diff_pct:+.1f}%)"
             else:
                 band_lbl = "-"
+            _di_pref = docs_map.get(bid_id, {})
+            _u_pref = _di_pref.get("udyam", "")
+            _mse_udyam_ok = not (
+                "[Trading-only!]" in _u_pref
+                or (tender_prof != "service_works" and ("[Services-only!]" in _u_pref or (_di_pref.get("udyam_major_activity") == "Services" and not _di_pref.get("udyam_has_mfg"))))
+            )
             if bid_id in top_qual_bids:
                 band_lbl += " [Top-3]"
             elif bid_id in dev_qual_bids:
                 band_lbl += " [Dev-Qual]"
-            elif (not mse_satisfied) and mse_ceiling and l_app_tur < min_t <= mse_ceiling and mse_lbl.startswith("MSE"):
+            elif (not mse_satisfied) and mse_ceiling and l_app_tur < min_t <= mse_ceiling and mse_lbl.startswith("MSE") and _mse_udyam_ok:
                 band_lbl += " [MSE-Pref]"
             turs = ", ".join(_fmt_rate(t) for t in sorted(info["turs"]))
             frs = ", ".join(_fmt_rate(f) for f in sorted(info["freights"]))
@@ -501,10 +519,26 @@ def _check_financial_tabulation(root: Path, fin_text: str, tech_md: str = "", ni
                 review_notes.append("Verify Udyam QR online")
             elif qr_st == "no_qr" and udyam_url:
                 review_notes.append("Udyam PDF has no QR")
+            is_trading_udyam = "[Trading-only!]" in udyam_val or "[Trading-only!]" in qr_badge or (
+                dinfo.get("udyam_major_activity") == "Trading" and not dinfo.get("udyam_has_mfg")
+            )
+            is_services_only_udyam = (
+                "[Services-only!]" in udyam_val
+                or (dinfo.get("udyam_major_activity") == "Services" and not dinfo.get("udyam_has_mfg"))
+            )
+            mse_udyam_ineligible_reason = (
+                "Udyam Trading-only (ineligible for MSE benefits)"
+                if is_trading_udyam
+                else (
+                    "Udyam Services-only (no Manufacturing NIC — ineligible for MSE benefits in Goods/M&P tender)"
+                    if (is_services_only_udyam and tender_prof != "service_works")
+                    else ""
+                )
+            )
             if "Name Mismatch" in qr_badge or "PDF Name?" in qr_badge:
                 review_notes.append("Udyam name mismatch")
-            if "[Trading-only!]" in udyam_val or "[Trading-only!]" in qr_badge:
-                review_notes.append("Udyam Trading-only")
+            if mse_udyam_ineligible_reason:
+                review_notes.append(mse_udyam_ineligible_reason)
             if pdf_ent in ("Micro", "Small", "Medium") and qr_ent in ("Micro", "Small", "Medium") and pdf_ent != qr_ent:
                 review_notes.append(f"Udyam {pdf_ent}->{qr_ent} on QR")
             elif pdf_ent == "?" and udyam_url:
@@ -532,22 +566,47 @@ def _check_financial_tabulation(root: Path, fin_text: str, tech_md: str = "", ni
                     if note not in review_notes:
                         review_notes.append(note)
 
+            emd_url = dinfo.get("emd_url", "")
+            emd_amt_str = dinfo.get("emd_amt", "")
+            emd_amt_val = float(emd_amt_str) if emd_amt_str else 0.0
+            emd_ref = dinfo.get("emd_ref", "")
+            emd_status = dinfo.get("emd_status", "")
+            emd_online_decl = bool(dinfo.get("emd_online_declared"))
+
             if bid_id in emd_decl_bids:
                 basis_parts: list[str] = []
-                if mse_lbl.startswith("MSE") and qr_ent != "Medium":
+                if mse_lbl.startswith("MSE") and qr_ent != "Medium" and not mse_udyam_ineligible_reason:
                     ent_tag = qr_ent if qr_ent in ("Micro", "Small") else (pdf_ent if pdf_ent in ("Micro", "Small") else "")
                     basis_parts.append(f"MSE ({ent_tag})" if ent_tag else "MSE")
                 if st == "Approved":
                     basis_parts.append("UVAM Approved")
                 if basis_parts:
                     emd_cell = f"✅ Exempt ({' + '.join(basis_parts)})"
+                elif mse_lbl.startswith("MSE") and mse_udyam_ineligible_reason:
+                    bad_tag = "Trading Udyam" if is_trading_udyam else "Services Udyam"
+                    emd_cell = f"⚠️ Decl. (Ineligible: {bad_tag})"
+                    review_notes.append(f"EMD exemption invalid: {bad_tag} (not Manufacturing)")
                 else:
                     emd_cell = "⚠️ Decl. (Basis Unverified)"
                     review_notes.append("EMD exemption basis unverified (Non-MSE / Not Approved)")
             elif nit_emd_val <= 0:
                 emd_cell = "N/A (NIT EMD=0)"
+            elif emd_url:
+                amt_lbl = f"Rs. {emd_amt_val:,.0f}" if emd_amt_val > 0 else "Receipt"
+                ref_lbl = f" · Ref `{emd_ref}`" if emd_ref else ""
+                if emd_status and emd_status != "SUCCESS":
+                    emd_cell = f"⚠️ [Paid: {amt_lbl} ({emd_status})]({emd_url}){ref_lbl}"
+                    review_notes.append(f"EMD receipt status={emd_status}")
+                else:
+                    emd_cell = f"✅ [Paid: {amt_lbl}]({emd_url}){ref_lbl}"
+                if emd_amt_val > 0 and abs(emd_amt_val - nit_emd_val) >= 1.0:
+                    review_notes.append(f"EMD paid Rs. {emd_amt_val:,.0f} ≠ NIT Rs. {nit_emd_val:,.0f}")
+            elif emd_online_decl:
+                emd_cell = "⚠️ Paid (Receipt PDF Missing)"
+                review_notes.append("Online EMD declared; receipt PDF missing")
             else:
-                emd_cell = "Paid / No Decl."
+                emd_cell = "⚠️ Paid / No Decl. (Receipt Missing)"
+                review_notes.append("No EMD exemption decl. & EMD receipt PDF missing")
 
             remarks_cell = (
                 ("⚠️ " + _format_multi_items(review_notes, indent="").replace("\n", "<br>"))
@@ -1047,6 +1106,17 @@ def _extract_bidder_docs_map(root: Path, fin_text: str, nit_text: str) -> dict[s
             bid_names[bid_id] = bname
         if bid_id not in eval_ids and (bidder_dir / bid_id).is_dir():
             eval_ids.append(bid_id)
+    if not eval_ids:
+        for m in re.finditer(r"\|\s*([^|\n]+?)\s*\|\s*Bid\s*ID/\s*Date/Time-\s*\[(\d+)\]", fin_text, re.I):
+            bname, bid_id = m.group(1).strip(), m.group(2)
+            if bid_id not in bid_names:
+                bid_names[bid_id] = bname
+            if bid_id not in eval_ids and (bidder_dir / bid_id).is_dir():
+                eval_ids.append(bid_id)
+    if not eval_ids:
+        for sub in sorted(bidder_dir.iterdir()):
+            if sub.is_dir() and sub.name.isdigit() and sub.name not in eval_ids:
+                eval_ids.append(sub.name)
 
     m_close = re.search(r"Closing\s*Date/Time\s*\|?\s*(\d{2}/\d{2}/\d{4})", fin_text, re.I) or re.search(
         r"Closing\s*Date/Time[^\d]*(\d{2}/\d{2}/\d{4})", nit_text, re.I
@@ -1083,12 +1153,55 @@ def _extract_bidder_docs_map(root: Path, fin_text: str, nit_text: str) -> dict[s
         udyam_src_pdf: Path | None = None
         udyam_src_txt = ""
         udyam_pdfs: list[tuple[Path, str]] = []
+        udyam_major_activity = ""
+        udyam_has_mfg = False
+        emd_src_pdf: Path | None = None
+        emd_amt = 0.0
+        emd_ref = ""
+        emd_bank_id = ""
+        emd_status = ""
+        emd_online_declared = False
+        offer_md = _read(root / "bidder_offers" / f"{bid_id}_offer.md")
+        if offer_md and re.search(r"submitted\s+online\s+EMD\s+payment|\(\s*EMD\s+Receipt\s*\)", offer_md, re.I):
+            emd_online_declared = True
         b_hints = tech_udyam_hints.get(bid_id, set())
         for pdf in sorted(bdir.glob("*.pdf")):
             is_ind_hint = any(h and h in pdf.name.lower() for h in b_hints)
             if (not is_ind_hint and not _BIDDER_DOC_KEYWORDS.search(pdf.name)) or pdf.stat().st_size > 10_000_000:
                 continue
             txt = _extract_pdf_cached(pdf, cache_dir, bid_id)
+            fn_emd_low = pdf.name.lower()
+            if ("emd" in fn_emd_low or "receipt" in fn_emd_low) and not any(
+                k in fn_emd_low for k in ("declaration", "exemption")
+            ):
+                is_emd_rcpt = bool(
+                    re.search(
+                        r"E-Receipt\s+Of\s+IREPS\s+Payment|Purpose\s+of\s+Payment\s*[:|\s]+Earnest\s+Money|Earnest\s+Money\s+Deposit",
+                        txt,
+                        re.I,
+                    )
+                    and (re.search(r"Transaction\s+Amount|IREPS\s+Ref", txt, re.I) or "receipt" in fn_emd_low)
+                )
+                if is_emd_rcpt:
+                    m_amt = re.search(r"Transaction\s+Amount\s*[:|\s]+([\d,]+(?:\.\d+)?)", txt, re.I)
+                    cand_amt = _parse_num(m_amt.group(1)) if m_amt else 0.0
+                    m_ref = re.search(r"IREPS\s+Ref\.?\s*No\.?\s*[:|\s]+([A-Z0-9]+)", txt, re.I)
+                    cand_ref = m_ref.group(1).strip() if m_ref else ""
+                    m_bnk = re.search(r"Bank\s+Transaction\s+Id\s*[:|\s]+([A-Z0-9]+)", txt, re.I)
+                    cand_bnk = m_bnk.group(1).strip() if m_bnk else ""
+                    m_sts = re.search(r"Transaction\s+Status\s*[:|\s]+([A-Z]+)", txt, re.I)
+                    cand_sts = m_sts.group(1).strip().upper() if m_sts else ""
+                    has_url = (bid_id, pdf.name) in ireps_urls
+                    if emd_src_pdf is None or (cand_amt > 0 and emd_amt <= 0) or (has_url and (bid_id, emd_src_pdf.name) not in ireps_urls):
+                        emd_src_pdf = pdf
+                        if cand_amt > 0:
+                            emd_amt = cand_amt
+                        if cand_ref:
+                            emd_ref = cand_ref
+                        if cand_bnk:
+                            emd_bank_id = cand_bnk
+                        if cand_sts:
+                            emd_status = cand_sts
             if any(k in pdf.name.lower() for k in _LC_DOC_SUBSTRS):
                 is_ded_lc = any(
                     k in pdf.name.lower()
@@ -1168,8 +1281,17 @@ def _extract_bidder_docs_map(root: Path, fin_text: str, nit_text: str) -> dict[s
                     pdf_udyam_no = m_udyam.group(1).upper()
                     ent_type = f"{ent_type} ({pdf_udyam_no})"
                     udyam_src_pdf, udyam_src_txt = pdf, txt
-                if re.search(r"Major\s*Activity\s*\|\s*Trading|\bTrading\b", txt, re.I) and not re.search(r"Manufacturing", txt, re.I):
-                    ent_type += " [Trading-only!]"
+                m_act = re.search(r"Major\s*Activity\s*[:|\s]+(Manufacturing|Services|Trading)\b", txt, re.I)
+                if m_act:
+                    udyam_major_activity = m_act.group(1).title()
+                if re.search(r"\bManufacturing\b", txt, re.I):
+                    udyam_has_mfg = True
+                if (udyam_major_activity == "Trading" or re.search(r"Major\s*Activity\s*\|\s*Trading|\bTrading\b", txt, re.I)) and not udyam_has_mfg:
+                    if "[Trading-only!]" not in ent_type:
+                        ent_type += " [Trading-only!]"
+                elif (udyam_major_activity == "Services" or re.search(r"Activity\s*[:|\s]+Services\b", txt, re.I)) and not udyam_has_mfg:
+                    if "[Services-only!]" not in ent_type:
+                        ent_type += " [Services-only!]"
 
         if lc_src_pdf is None:
             for pdf in sorted(bdir.glob("*.pdf")):
@@ -1260,7 +1382,17 @@ def _extract_bidder_docs_map(root: Path, fin_text: str, nit_text: str) -> dict[s
         udyam_url = ireps_urls.get((bid_id, udyam_src_pdf.name), "") if udyam_src_pdf else ""
         if not udyam_url and udyam_src_pdf is not None:
             udyam_url = udyam_src_pdf.resolve().as_uri()
+        emd_url = ireps_urls.get((bid_id, emd_src_pdf.name), "") if emd_src_pdf else ""
+        if not emd_url and emd_src_pdf is not None:
+            emd_url = emd_src_pdf.resolve().as_uri()
         docs_map[bid_id] = {
+            "emd_url": emd_url,
+            "emd_pdf_name": emd_src_pdf.name if emd_src_pdf else "",
+            "emd_amt": f"{emd_amt:.2f}" if emd_amt > 0 else "",
+            "emd_ref": emd_ref,
+            "emd_bank_id": emd_bank_id,
+            "emd_status": emd_status,
+            "emd_online_declared": "1" if emd_online_declared else "",
             "lc_pct": f"{lc_pct}{lc_date_note}",
             "lc_src_pdf": str(lc_src_pdf) if lc_src_pdf else "",
             "udin": udin,
@@ -1268,6 +1400,8 @@ def _extract_bidder_docs_map(root: Path, fin_text: str, nit_text: str) -> dict[s
             "lc_name_badge": lc_name_badge,
             "udyam": f"{ent_type} / {gender}" if gender != "?" else ent_type,
             "udyam_url": udyam_url,
+            "udyam_major_activity": udyam_major_activity,
+            "udyam_has_mfg": "1" if udyam_has_mfg else "",
             "qr_badge": qr_badge,
             "qr_status": qr_status,
             "qr_ent_type": qr_res.get("enterprise_type", ""),

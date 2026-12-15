@@ -930,5 +930,170 @@ class TestIntegrationTenders(unittest.TestCase):
             self.assertIn('Shared PO Address', kinds)
 
 
+    def test_detect_tender_profile_mp_vs_stores(self) -> None:
+        from tender_audit import checks_common
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            mp_res = checks_common.detect_tender_profile(
+                root,
+                nit_text="Bid Document Part-I and Bid Document Part-II for CNC Under Floor Pit Wheel Lathe with CAMC and Proving Test Certificate (Annexure L).",
+                tc_text="60% Payment on receipt, 20% Intermediate, 20% after 30 days and 5% Warranty Bank Guarantee.",
+            )
+            self.assertEqual(mp_res["profile"], "mp_turnkey")
+            self.assertEqual(mp_res["confidence"], "high")
+
+            st_res = checks_common.detect_tender_profile(
+                root,
+                nit_text="Item Code/PL No- 30350123 UVAM Approved Vendor Item Id 3100584 Developmental Order Pre-decided splitting PVC applicable.",
+            )
+            self.assertEqual(st_res["profile"], "stores_stock")
+            self.assertEqual(st_res["confidence"], "high")
+
+    def test_tcm_annexure_completeness_matrix(self) -> None:
+        from tender_audit import checks_tcm
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            b1 = root / "bidder_docs" / "21066090"
+            b2 = root / "bidder_docs" / "21065612"
+            b1.mkdir(parents=True)
+            b2.mkdir(parents=True)
+            for fn in (
+                "1001-Annex_1-Coveringletter.pdf",
+                "1002-Annex_2_EMD.pdf",
+                "1003-Annex_8_SecIV.pdf",
+                "1004-Annex_9_SecV.pdf",
+                "1005-Annex_10_SecVI.pdf",
+                "1006-Annex_11-N_ListofDrgs.pdf",
+                "1007-Annex_13_CommentsonCls0500.pdf",
+                "1008-Annex_40_PriceBidAnnexure.pdf",
+            ):
+                (b1 / fn).write_bytes(b"%PDF-1.4\n")
+            (b2 / "2001-COMPANYPAN.pdf").write_bytes(b"%PDF-1.4\n")
+
+            tc_md = (
+                "Proving Test Certificate (Annexure L) and 5% Warranty Bank Guarantee under IRS Conditions of Contract, 2025.\n"
+                "Annex_1, Annex_2, Annex_8, Annex_9, Annex_10, Annex_11-N, Annex_13, Annex_40_PriceBidAnnexure.pdf"
+            )
+            tech_md = "HYT ENGINEERING [21066090]\nVIVENTE PRESTIGE [21065612]\n"
+            lines = checks_tcm._check_tcm_annexure_completeness(root, tc_md, tech_md, "")
+            joined = "\n".join(lines)
+            self.assertIn("Core Annexures Present", joined)
+            self.assertIn("Missing core", joined)
+            self.assertIn("21065612", joined)
+            self.assertIn("Manual Technical Review Routing", joined)
+
+
+    def test_paid_emd_receipt_linking_and_verification(self) -> None:
+        from tender_audit import checks_bidder_docs, checks_ireps
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            import pymupdf
+
+            b1 = root / "bidder_docs" / "21066090"
+            b1.mkdir(parents=True)
+            pdf_path = b1 / "84503382-Annex_2_EMDUFWLSRE-Receipt.pdf"
+            doc = pymupdf.open()
+            page = doc.new_page()
+            page.insert_text(
+                (72, 72),
+                "E-Receipt Of IREPS Payment Transaction\n"
+                "Purpose of Payment: Earnest Money Deposit\n"
+                "Transaction Amount: 2000000\n"
+                "IREPS Ref. No.: NE972533410935\n"
+                "Bank Transaction Id: CK00TMPCK4\n"
+                "Transaction Status: SUCCESS\n",
+            )
+            doc.save(str(pdf_path))
+            doc.close()
+            fin_md = (
+                "| HYT ENGINEERING COMPANY PVT LTD-PUNE | Bid ID/ Date/Time- [21066090] 01/12/2026 | Rank \n"
+                "| All Inclusive Value (Group) (Rs.) 102927357.27 | (L1) \n"
+            )
+            nit_md = "| Earnest Money (INR) | 2000000 |\n"
+            tech_md = (
+                "| Bidder's Name / ID |\n"
+                "| HYT ENGINEERING COMPANY PVT LTD-PUNE [21066090] | Non-MSE |\n"
+                "| 8 | Earnest Money Deposit may be submitted as Bank Guarantee or online |\n"
+                "| Bidder's Name | Complied | Bidder's Remarks | Docs. Attached |\n"
+                "| HYT ENGINEERING COMPANY PVT LTD-PUNE [21066090] | No | we have submitted online EMD payment | N/A |\n"
+            )
+
+            dmap = checks_bidder_docs._extract_bidder_docs_map(root, fin_md, nit_md)
+            self.assertEqual(dmap["21066090"]["emd_amt"], "2000000.00")
+            self.assertEqual(dmap["21066090"]["emd_ref"], "NE972533410935")
+            self.assertTrue(dmap["21066090"]["emd_url"].endswith("84503382-Annex_2_EMDUFWLSRE-Receipt.pdf"))
+
+            sec3 = "\n".join(
+                checks_ireps._check_emd_and_bid_securing_declaration(root, nit_md, tech_md, fin_md, docs_map=dmap)
+            )
+            self.assertIn("Paid Rs. 2,000,000, Ref `NE972533410935`", sec3)
+            self.assertIn("PASS (all bidders covered", sec3)
+
+            gw_lines = "\n".join(checks_ireps._check_guarantee_warranty(nit_md, tech_md, root))
+            self.assertNotIn("online EMD payment", gw_lines)
+
+    def test_mse_emd_exemption_rejects_services_only_udyam_in_goods_tender(self) -> None:
+        from tender_audit import checks_bidder_docs, checks_ireps
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            import pymupdf
+
+            b2 = root / "bidder_docs" / "21065612"
+            b2.mkdir(parents=True)
+            udyam_pdf = b2 / "84522690-UdyamCertificate.pdf"
+            doc = pymupdf.open()
+            page = doc.new_page()
+            page.insert_text(
+                (72, 72),
+                "UDYAM REGISTRATION CERTIFICATE\n"
+                "UDYAM-TN-02-0478174\n"
+                "NAME OF ENTERPRISE: VIVENTE PRESTIGE GLOBAL LLP\n"
+                "TYPE OF ENTERPRISE: Micro\n"
+                "MAJOR ACTIVITY\nSERVICES\n"
+                "NIC 5 Digit: 74109 - Other specialized design activities n.e.c. | Activity: Services\n",
+            )
+            doc.save(str(udyam_pdf))
+            doc.close()
+
+            fin_md = (
+                "| VIVENTE PRESTIGE GLOBAL LLP-CHENNAI | Bid ID/ Date/Time- [21065612] 01/12/2026 | Rank \n"
+                "| All Inclusive Value (Group) (Rs.) 2793110834.57 | (L2) \n"
+            )
+            nit_md = "| Earnest Money (INR) | 2000000 |\nSupply of CNC Under Floor Pit Wheel Lathe\n"
+            tech_md = (
+                "| S.No | Bidder's Name / ID | Industry Type | SC/ST | Women |\n"
+                "| 1 | VIVENTE PRESTIGE GLOBAL LLP-CHENNAI [21065612] | MSE | No | No |\n"
+                "| Bid Security Exemption Declaration |\n"
+                "| VIVENTE PRESTIGE GLOBAL LLP-CHENNAI [21065612] |\n"
+                "| Statutory Variation |\n"
+            )
+
+            dmap = checks_bidder_docs._extract_bidder_docs_map(root, fin_md, nit_md)
+            self.assertEqual(dmap["21065612"]["udyam_major_activity"], "Services")
+            self.assertEqual(dmap["21065612"]["udyam_has_mfg"], "")
+            self.assertIn("[Services-only!]", dmap["21065612"]["udyam"])
+
+            fin_sec = "\n".join(checks_bidder_docs._check_financial_tabulation(root, fin_md, tech_md, nit_md))
+            self.assertIn("⚠️ Decl. (Ineligible: Services Udyam)", fin_sec)
+            self.assertIn("EMD exemption invalid: Services Udyam (not Manufacturing)", fin_sec)
+
+            sec3 = "\n".join(
+                checks_ireps._check_emd_and_bid_securing_declaration(root, nit_md, tech_md, fin_md, docs_map=dmap)
+            )
+            self.assertIn("Udyam is Services-only — no Manufacturing NIC", sec3)
+            self.assertNotIn("PASS (all bidders covered", sec3)
+
+            # In a Service/Works tender, Services Udyam IS eligible for MSE EMD exemption
+            nit_srv = "| Earnest Money (INR) | 2000000 |\nGeneral Conditions of Contract Housekeeping Manpower Services\n"
+            sec3_srv = "\n".join(
+                checks_ireps._check_emd_and_bid_securing_declaration(root, nit_srv, tech_md, fin_md, docs_map=dmap)
+            )
+            self.assertIn("PASS (all bidders covered", sec3_srv)
+
+
 if __name__ == '__main__':
     unittest.main()
