@@ -905,6 +905,30 @@ class TestIntegrationTenders(unittest.TestCase):
             self.assertIn("CORROBORATING SHARED DOC EMAIL", out)
             self.assertNotIn("INFO — SHARED IP /24 SUBNET (UNCORROBORATED)", out)
 
+    def test_allied_sister_concerns_shared_phone_and_po_address(self) -> None:
+        from tender_audit import checks_ireps
 
-if __name__ == "__main__":
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            tech_md = chr(10).join([
+                '| PO to be placed |',
+                "| S.No | Bidder's Name | In the name of | At Address |",
+                '| 1 | OMEGA SYSTEMS [4001] | Bidder | Plot 18, Ambattur Industrial Estate, Chennai, 600058 |',
+                '| 2 | SIGMA CONTROLS [4002] | Bidder | Plot 18, Ambattur Industrial Estate, Chennai, 600058 |',
+                '| Digital Certificates Used |',
+                '| OMEGA SYSTEMS (4001)',
+                '103.10.20.1',
+                '15/12/2026 10:00:00 | Cell No: +91-98401-12233 | Email: omega@omega.in',
+                '| SIGMA CONTROLS (4002)',
+                '103.10.20.2',
+                '15/12/2026 10:05:00 | Phone No: 9840112233 | Email: sigma@sigma.in',
+                '| ---End Of Report---',
+            ])
+            res = checks_ireps._check_allied_sister_concerns(root, tech_md)
+            kinds = {f['kind'] for f in res['flags']}
+            self.assertIn('Shared Phone', kinds)
+            self.assertIn('Shared PO Address', kinds)
+
+
+if __name__ == '__main__':
     unittest.main()
