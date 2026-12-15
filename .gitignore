@@ -21,3 +21,5 @@ lan_server/runtime/
 lan_server/modules/
 
 progress.md
+.aider.chat.history.md
+.aider.input.history
