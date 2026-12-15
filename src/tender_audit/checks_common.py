@@ -744,12 +744,30 @@ def _evaluate_special_eligibility(
             if _n not in per_bidder_notes[_bid]:
                 per_bidder_notes[_bid].append(_n)
 
+    sub_criteria_rows: list[dict[str, str]] = []
+    ext_reqs = prof_res.get("extracted_requirements") or {}
+    if ext_reqs.get("part1_found") or ext_reqs.get("part2_found") or has_para0500_criterion:
+        sub_criteria_rows.append({
+            "parent": "Para 0500 — Qualifying Requirement of Tenderers",
+            "sub_criterion": "Clauses 0501–0504 & Ref 0501(e) / Part-II",
+            "rule": "; ".join(filter(None, [
+                f"Clauses: {', '.join(sorted((ext_reqs.get('clauses') or {}).keys()))}" if ext_reqs.get('clauses') else "",
+                f"Spec: {ext_reqs.get('spec_no')}" if ext_reqs.get('spec_no') else "",
+                "No major deviation" if ext_reqs.get('no_deviation_major') else "",
+            ])) or "Para 0500 / Bid Doc criteria",
+            "bidders": " | ".join(
+                f"`{b}`: " + ("; ".join(per_bidder_notes.get(b) or ["OK"]))
+                for b in sorted(all_bidders.keys())
+            ) or "-",
+        })
+
     return {
         "findings": findings,
         "per_bidder_notes": dict(per_bidder_notes),
         "items_checked": len(criteria_items),
         "has_para0500": has_para0500_criterion,
         "extracted_requirements": prof_res["extracted_requirements"],
+        "sub_criteria_rows": sub_criteria_rows,
     }
 
 
@@ -850,6 +868,42 @@ def _extract_para0500_and_part2_specs(attached_docs: dict[str, dict[str, str]]) 
     return reqs
 
 
+def _parse_ddmmyyyy_date(raw: str) -> datetime | None:
+    m = re.search(r"\b(\d{1,2})[./-](\d{1,2})[./-](20\d{2}|\d{2})\b", raw or "")
+    if not m:
+        return None
+    d, mo, yr = int(m.group(1)), int(m.group(2)), int(m.group(3))
+    if yr < 100:
+        yr += 2000
+    try:
+        return datetime(yr, mo, d)
+    except ValueError:
+        return None
+
+
+def _check_iso9001_and_perf_dates(corpus: str, tech_md: str) -> list[str]:
+    """Check ISO 9001 validity against tender closing date and performance certificate recency."""
+    notes: list[str] = []
+    closing_dt = None
+    m_close = re.search(r"Closing\s*Date(?:/Time)?\s*\|\s*(\d{1,2}[./-]\d{1,2}[./-]\d{2,4})", tech_md or "", re.I)
+    if m_close:
+        closing_dt = _parse_ddmmyyyy_date(m_close.group(1))
+
+    m_iso = re.search(r"iso\s*9001[^\n]{0,160}?(?:valid\s*(?:till|up\s*to|until)|expiry|exp\.?\s*date)\s*[:\-]?\s*(\d{1,2}[./-]\d{1,2}[./-]\d{2,4})", corpus, re.I)
+    if m_iso and closing_dt:
+        iso_exp = _parse_ddmmyyyy_date(m_iso.group(1))
+        if iso_exp and iso_exp < closing_dt:
+            notes.append(f"ISO 9001 expired (`{iso_exp.strftime('%d/%m/%Y')}` < closing `{closing_dt.strftime('%d/%m/%Y')}`)")
+
+    m_perf = re.search(r"(?:performance\s*certificate|ptc|completed\s*order)[^\n]{0,120}?(\d{1,2}[./-]\d{1,2}[./-]\d{2,4})", corpus, re.I)
+    if m_perf and closing_dt:
+        perf_dt = _parse_ddmmyyyy_date(m_perf.group(1))
+        if perf_dt and (closing_dt - perf_dt).days > 365 * 5:
+            notes.append(f"Performance certificate dated `{perf_dt.strftime('%d/%m/%Y')}` (>5 yrs before closing)")
+
+    return notes
+
+
 def _bidder_doc_corpus(root: Path, bid_id: str) -> tuple[list[str], str]:
     """Collect filenames and cached/extracted text for a bidder's uploaded PDFs."""
     bdir = root / "bidder_docs" / bid_id
@@ -940,6 +994,11 @@ def _evaluate_profile_bid_doc_criteria(
                 if reqs["part2_found"]:
                     (present_buckets if has_tech_comp else missing_buckets).append("Sec IV/V/VI Technical Clause-wise Compliance")
 
+                date_warns = _check_iso9001_and_perf_dates(corpus, tech_md)
+                for dw in date_warns:
+                    findings.append(f"⚠️ `{firm}` — {dw}")
+                    per_bidder_notes[bid_id].append(dw)
+
                 if missing_buckets:
                     findings.append(
                         f"⚠️ `{firm}` (`{len(names)}` PDFs) — Missing `Para 0500 / Bid Doc` evidence: " + ", ".join(missing_buckets)
@@ -950,7 +1009,7 @@ def _evaluate_profile_bid_doc_criteria(
                         f"✅ `{firm}` (`{len(names)}` PDFs) — Verified all `{len(present_buckets)}` `Para 0500 / Bid Doc` evidence categories"
                     )
 
-    elif tender_prof == "stores_stock":
+    elif tender_prof in ("stores_stock", "stores_non_stock"):
         for bid_id, firm in sorted(all_bidders.items()):
             dinfo = (docs_map or {}).get(bid_id, {})
             names, corpus = _bidder_doc_corpus(root, bid_id)

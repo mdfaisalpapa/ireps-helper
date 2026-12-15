@@ -1215,6 +1215,100 @@ class TestIntegrationTenders(unittest.TestCase):
             self.assertIn("Missing `Para 0500 / Bid Doc` evidence", joined)
             self.assertIn("Notarized Affidavit", " ".join(res["per_bidder_notes"]["21065612"]))
 
+    def test_profile_bid_doc_criteria_stores_service_and_iso_expiry(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "_extracted").mkdir()
+            (root / "bidder_docs" / "3001").mkdir(parents=True)
+            (root / "bidder_docs" / "3002").mkdir(parents=True)
+            (root / "ireps_03_viewDocsDetails.md").write_text(
+                "| S.No | File Name | Document Description |\n"
+                "| 1 | spec.pdf | Technical Specification |\n",
+                encoding="utf-8",
+            )
+            (root / "_extracted" / "spec.md").write_text("STR / Technical Specification", encoding="utf-8")
+
+            for prof in ("stores_stock", "stores_non_stock"):
+                res_st = checks_common._evaluate_profile_bid_doc_criteria(
+                    root,
+                    prof,
+                    "Technical Specification",
+                    "",
+                    {"3001": "ALPHA STORES", "3002": "BETA STORES"},
+                    False,
+                    docs_map={"3001": {"uvam_status": "Approved"}, "3002": {}},
+                )
+                self.assertIn("3002", res_st["per_bidder_notes"])
+                self.assertNotIn("3001", res_st["per_bidder_notes"])
+
+            (root / "bidder_docs" / "3001" / "turnover_exp.pdf").write_bytes(b"%PDF-1.4\n")
+            (root / "_extracted" / "turnover_exp.md").write_text(
+                "Audited balance sheet and turnover certificate; work completion experience certificate",
+                encoding="utf-8",
+            )
+            (root / "bidder_docs" / "3002" / "only_quote.pdf").write_bytes(b"%PDF-1.4\n")
+            res_srv = checks_common._evaluate_profile_bid_doc_criteria(
+                root,
+                "service_works",
+                "Service contract with mandatory EPF and ESIC registration",
+                "",
+                {"3001": "ALPHA SERVICES", "3002": "BETA SERVICES"},
+                False,
+            )
+            self.assertIn("EPF/ESIC Registration", " ".join(res_srv["per_bidder_notes"]["3001"]))
+            self.assertIn("Financial Turnover/CA Cert", " ".join(res_srv["per_bidder_notes"]["3002"]))
+
+            (root / "_extracted" / "5904881.md").write_text("|0501| (b) audited financial statements |", encoding="utf-8")
+            (root / "_extracted" / "iso_exp.md").write_text(
+                "ISO 9001 certificate valid till 15/10/2026", encoding="utf-8"
+            )
+            (root / "bidder_docs" / "3002" / "iso_exp.pdf").write_bytes(b"%PDF-1.4\n")
+            res_iso = checks_common._evaluate_profile_bid_doc_criteria(
+                root,
+                "mp_turnkey",
+                "Bid Document Part-I",
+                "| Closing Date/Time | 01/12/2026 14:30 |",
+                {"3002": "BETA TURNTKEY"},
+                True,
+            )
+            self.assertTrue(any("ISO 9001 expired" in f for f in res_iso["findings"]))
+
+    def test_eligibility_subcriteria_section_markdown_and_html(self) -> None:
+        from tender_audit import auditor
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "_extracted").mkdir()
+            (root / "bidder_docs" / "21065612").mkdir(parents=True)
+            (root / "ireps_03_viewDocsDetails.md").write_text(
+                "| 1 | 5904881.pdf | Bid Document Part-I |\n",
+                encoding="utf-8",
+            )
+            (root / "viewNitPdf_test.md").write_text(
+                "Bid Document Part-I and Bid Document Part-II enclosed. Para 0500 qualifying requirement applies.",
+                encoding="utf-8",
+            )
+            (root / "_extracted" / "5904881.md").write_text(
+                "# SPECIAL CONDITIONS FOR M&P PROCUREMENT BID DOCUMENT - PART I\n"
+                "|0501| (b) audited Annual financial statements for the last 3 years |\n"
+                "|0504| notarized affidavit on a non-judicial stamp paper enclosed as Annexure-A |\n",
+                encoding="utf-8",
+            )
+            (root / "bidder_docs" / "21065612" / "84522690-UdyamCertificate.pdf").write_bytes(
+                b"%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj 2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj 3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 200 200]>>endobj\nxref\n0 4\n0000000000 65535 f \n0000000009 00000 n \n0000000058 00000 n \n0000000115 00000 n \ntrailer<</Size 4/Root 1 0 R>>\nstartxref\n178\n%%EOF"
+            )
+            tech_md = (
+                "| Special Eligibility Criteria |\n"
+                "| 3 | As per para 0500-Qualifying requirement of tenderers vide clause 0501 to 0504 of Section-I of Bid Document Part-I attached with this tender. |\n"
+                "| VIVENTE PRESTIGE [21065612] | Yes | NIL | NIL |\n"
+            )
+            (root / "ireps_tech_tabulation.md").write_text(tech_md, encoding="utf-8")
+            out_md = checks.build_verified_facts(root)
+            md_text = out_md.read_text(encoding="utf-8")
+            html_text = auditor.render_markdown_html(md_text, title="Test")
+            self.assertIn("## 3A. Eligibility Criteria & Sub-Criteria Breakdown", md_text)
+            self.assertIn("Eligibility Criteria &amp; Sub-Criteria Breakdown", html_text)
+
 
 if __name__ == '__main__':
     unittest.main()

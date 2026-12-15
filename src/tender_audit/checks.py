@@ -310,6 +310,30 @@ def _tabulate_section_lines(
     return out
 
 
+def _build_eligibility_subcriteria_section(root: Path, nit_text: str, tech_md: str, fin_text: str = "") -> list[str]:
+    from tender_audit.checks_bidder_docs import _extract_bidder_docs_map
+    from tender_audit.checks_common import _evaluate_special_eligibility
+
+    res = _evaluate_special_eligibility(root, nit_text, tech_md, fin_text, docs_map=_extract_bidder_docs_map(root, fin_text, nit_text))
+    rows = res.get("sub_criteria_rows") or []
+    ext = res.get("extracted_requirements") or {}
+    if not rows:
+        return []
+    lines = [
+        "## 3A. Eligibility Criteria & Sub-Criteria Breakdown",
+        "",
+        "| Parent Criterion | Sub-Criteria / Scope | Extracted Rule | Bidder Status |",
+        "| :--- | :--- | :--- | :--- |",
+    ]
+    clauses = ext.get("clauses") or {}
+    if clauses:
+        for cid in sorted(clauses.keys()):
+            lines.append(f"| **Para 0500** | Clause `{cid}` | {clauses[cid]} | {rows[0]['bidders']} |")
+    for r in rows:
+        lines.append(f"| **{r['parent']}** | {r['sub_criterion']} | {r['rule']} | {r['bidders']} |")
+    return lines
+
+
 def build_verified_facts(root: Path) -> Path:
     """Run Source-First deterministic Python checks (IREPS + eOffice) and cross-verify TCM."""
     tc_path = _find_file(root, ["01_TC_Minutes_Page.md"])
@@ -443,6 +467,8 @@ def build_verified_facts(root: Path) -> Path:
         "",
         f"## 3. {nit_hdr_link} Baseline Diff, Sacrosanct Eligibility, Payment Terms & Additional NIT Checks",
         *_tabulate_section_lines(sec3_raw, root),
+        "",
+        *_build_eligibility_subcriteria_section(root, nit_text, tech_md, fin_text),
         "",
         "## 4. Rate Justification (Vetted Estimate, History Sheet & Comparable Zonal POs)",
         *_build_rate_justification_section(root, fin_text, nit_text, eo_text, tech_md=tech_md),
