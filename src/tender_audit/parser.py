@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import concurrent.futures
+import json
 import os
 import re
 from datetime import datetime
@@ -29,6 +30,45 @@ _IREPS_SIG_RE = re.compile(
     r"(?:page\s+\d+\s+of\s+\d+|Digitally\s+signed\s+by\b.*?Signature\s+Not\s+Verified|Reason\s*:\s*IREPS-CRIS|Location\s*:\s*New\s+Delhi)",
     re.I | re.S,
 )
+
+
+def _find_common_docs_dir(folder_root: Path) -> Path | None:
+    for candidate in (folder_root.parent / "_common_docs", Path("~/tenders/_common_docs").expanduser()):
+        try:
+            if candidate.is_dir() and (candidate / "manifest.json").is_file():
+                return candidate.resolve()
+        except OSError:
+            continue
+    return None
+
+
+def _resolve_common_canonical_pdf(pdf_path: Path, common_dir: Path) -> Path | None:
+    manifest_path = common_dir / "manifest.json"
+    if not manifest_path.is_file():
+        return None
+    try:
+        data = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    entries = data.get("common_attachments", [])
+    stem_norm = re.sub(r"[\s_-]+", " ", pdf_path.stem).strip().lower()
+    name_lower = pdf_path.name.lower()
+    for entry in entries:
+        cfile = (entry.get("canonical_file") or "").strip()
+        if not cfile:
+            continue
+        cpath = common_dir / cfile
+        if not cpath.is_file():
+            continue
+        if name_lower == cfile.lower() or pdf_path.stem.lower() == Path(cfile).stem.lower():
+            return cpath
+        for pat in entry.get("match_patterns", []):
+            try:
+                if re.search(pat, stem_norm, re.IGNORECASE) or re.search(pat, pdf_path.stem.replace("_", " "), re.IGNORECASE):
+                    return cpath
+            except re.error:
+                continue
+    return None
 
 
 def _strip_ireps_sig(text: str) -> str:
@@ -82,6 +122,9 @@ def extract_folder(folder_path: str | Path, force: bool = False) -> list[Path]:
         key=lambda p: p.name.lower(),
     )
 
+    common_dir = _find_common_docs_dir(root)
+    is_common_root = bool(common_dir and root == common_dir)
+    common_refreshed = False
     outputs: list[Path] = []
     total = len(pdf_files)
     for i, pdf_path in enumerate(pdf_files, 1):
@@ -89,6 +132,24 @@ def extract_folder(folder_path: str | Path, force: bool = False) -> list[Path]:
         if not force and out_path.is_file() and out_path.stat().st_mtime >= pdf_path.stat().st_mtime:
             outputs.append(out_path)
             continue
+
+        if common_dir and not is_common_root:
+            canonical_pdf = _resolve_common_canonical_pdf(pdf_path, common_dir)
+            if canonical_pdf is not None:
+                common_extracted = common_dir / "_extracted" / f"{canonical_pdf.stem}.md"
+                if (force and not common_refreshed) or not common_extracted.is_file() or common_extracted.stat().st_mtime < canonical_pdf.stat().st_mtime:
+                    extract_folder(common_dir, force=force)
+                    common_refreshed = True
+                if common_extracted.is_file():
+                    content = common_extracted.read_text(encoding="utf-8")
+                    header = f"<!-- Shared from _common_docs/{canonical_pdf.name} -->\n"
+                    if not content.startswith("<!-- Shared from _common_docs/"):
+                        content = header + content
+                    out_path.write_text(content, encoding="utf-8")
+                    ts_skip = datetime.now().strftime("%H:%M:%S")
+                    print(f"[{ts_skip}] [extract {i}/{total}] Reused _common_docs/{canonical_pdf.name} for {pdf_path.name}", flush=True)
+                    outputs.append(out_path)
+                    continue
 
         ts = datetime.now().strftime("%H:%M:%S")
         print(f"[{ts}] [extract {i}/{total}] Processing {pdf_path.name}...", flush=True)
@@ -120,6 +181,7 @@ def extract_folder(folder_path: str | Path, force: bool = False) -> list[Path]:
                     p_idx, p_img = item
                     return p_idx, (pytesseract.image_to_string(p_img) or "").strip()
 
+                os.environ.setdefault("OMP_THREAD_LIMIT", "1")
                 workers = min(4, os.cpu_count() or 2)
                 with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
                     for p_idx, ocr_txt in pool.map(_run_ocr, ocr_tasks):
