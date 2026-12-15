@@ -891,6 +891,20 @@ class TestIntegrationTenders(unittest.TestCase):
             self.assertIn("INFO — SHARED IP /24 SUBNET (UNCORROBORATED)", out)
             self.assertNotIn("OVERLAP(S) DETECTED", out)
 
+    def test_bid_rigging_subnet_corroborated_by_doc_email(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ext = root / "_extracted_bidder"
+            ext.mkdir()
+            (ext / "3001_01-GST.md").write_text("Contact: shared.bidder@example.com", encoding="utf-8")
+            (ext / "3002_01-GST.md").write_text("Contact: shared.bidder@example.com", encoding="utf-8")
+            fin_md = "| EPSILON IND - CHENNAI / (L1) / [3001] |\n| ZETA TRADERS - CHENNAI / (L2) / [3002] |\n"
+            tech_md = "| EPSILON IND (3001)\nIP Address: 106.219.133.140 SERIAL NUMBER: 5555 Email: eps@eps.in\n| ZETA TRADERS (3002)\nIP Address: 106.219.133.149 SERIAL NUMBER: 6666 Email: zeta@zeta.in\n"
+            out = "\n".join(checks._check_bid_rigging(root, fin_md, tech_md))
+            self.assertIn("OVERLAP(S) DETECTED", out)
+            self.assertIn("CORROBORATING SHARED DOC EMAIL", out)
+            self.assertNotIn("INFO — SHARED IP /24 SUBNET (UNCORROBORATED)", out)
+
 
 if __name__ == "__main__":
     unittest.main()
