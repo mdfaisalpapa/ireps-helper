@@ -11,7 +11,9 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from tender_audit import checks  # noqa: E402
+import pymupdf
+
+from tender_audit import checks, checks_common  # noqa: E402
 
 
 class TestUnitHelpers(unittest.TestCase):
@@ -1093,6 +1095,125 @@ class TestIntegrationTenders(unittest.TestCase):
                 checks_ireps._check_emd_and_bid_securing_declaration(root, nit_srv, tech_md, fin_md, docs_map=dmap)
             )
             self.assertIn("PASS (all bidders covered", sec3_srv)
+
+    def test_special_eligibility_criteria_and_trader_oem_auth(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "bidder_docs" / "21066090").mkdir(parents=True)
+            (root / "bidder_docs" / "21065612").mkdir(parents=True)
+            (root / "bidder_docs" / "21065999").mkdir(parents=True)
+
+            auth_pdf = root / "bidder_docs" / "21065999" / "auth.pdf"
+            doc = pymupdf.open()
+            pg = doc.new_page()
+            pg.insert_text((72, 72), "TO WHOMSOEVER IT MAY CONCERN\nWe hereby appoint M/s Trader Corp as our Authorized Dealer for CNC machines.\n")
+            doc.save(str(auth_pdf))
+            doc.close()
+
+            tech_md = (
+                "| Tender No | 16265019 | Closing Date/Time | 01/12/2026 14:30 |\n"
+                "| Special Eligibility Criteria |\n"
+                "| 1 | Supply to be strictly as per enclosed technical Specification in Bid Document Part-I & II attached with this tender. |\n"
+                "| Bidder's Name | Complied | Bidder's Remarks | Docs. Attached |\n"
+                "| HYT ENGINEERING [21066090] | Yes | Complied | N/A |\n"
+                "| VIVENTE PRESTIGE [21065612] | Yes | NIL | N/A |\n"
+                "| TRADER CORP [21065999] | Yes | NIL | N/A |\n"
+                "| 2 | Preferably manufacturers should participate. Participating traders/agents must attach authorization letter issued by the OEM along with their offer. Authorization letter should preferably be tender specific. In case of general authorization letter, it must clearly indicate the validity period/expiry date. |\n"
+                "| Bidder's Name | Complied | Bidder's Remarks | Docs. Attached |\n"
+                "| HYT ENGINEERING [21066090] | Yes | Complied, We are OEM | NIL |\n"
+                "| VIVENTE PRESTIGE [21065612] | Yes | NIL | NIL |\n"
+                "| TRADER CORP [21065999] | Yes | NIL | ( Auth ) |\n"
+                "| 3 | As per para 0500-Qualifying requirement of tenderers vide clause 0501 to 0504 of Section-I of Bid Document Part-I attached with this tender. |\n"
+                "| Bidder's Name | Complied | Bidder's Remarks | Docs. Attached |\n"
+                "| HYT ENGINEERING [21066090] | Yes | Complied | ( Compliance 0500 ) |\n"
+                "| VIVENTE PRESTIGE [21065612] | Yes | NIL | NIL |\n"
+                "| TRADER CORP [21065999] | Yes | NIL | ( Para0500 ) |\n"
+                "| Make Brand |\n"
+                "| HYT ENGINEERING [21066090] | OEM |\n"
+                "| VIVENTE PRESTIGE [21065612] | approved make |\n"
+                "| TRADER CORP [21065999] | approved make |\n"
+            )
+
+            res = checks_common._evaluate_special_eligibility(root, "Supply of CNC Wheel Lathe", tech_md)
+            joined = "\n".join(res["findings"])
+            self.assertIn("MISSING OEM AUTHORIZATION", joined)
+            self.assertIn("VIVENTE PRESTIGE [21065612]", joined)
+            self.assertIn("INVALID OEM AUTHORIZATION", joined)
+            self.assertIn("SILENT on validity/expiry date", joined)
+            self.assertIn("0 eligibility/performance docs attached", joined)
+            self.assertIn("Missing OEM authorization", " ".join(res["per_bidder_notes"]["21065612"]))
+            self.assertIn("OEM auth invalid", " ".join(res["per_bidder_notes"]["21065999"]))
+
+    def test_profile_dynamic_bid_doc_para0500_extraction_and_verification(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "_extracted").mkdir()
+            (root / "bidder_docs" / "21066090").mkdir(parents=True)
+            (root / "bidder_docs" / "21065612").mkdir(parents=True)
+
+            (root / "ireps_03_viewDocsDetails.md").write_text(
+                "| S.No | File Name | Document Description |\n"
+                "| 1 | 5904881.pdf | Bid Document Part-I |\n"
+                "| 2 | 5887981.pdf | Bid Document Part-II |\n",
+                encoding="utf-8",
+            )
+            (root / "_extracted" / "5904881.md").write_text(
+                "# SPECIAL CONDITIONS FOR M&P PROCUREMENT BID DOCUMENT - PART I\n"
+                "|0501| (b) audited Annual financial statements for the last 3 years |\n"
+                "|0502| (a) A performance statement as in Annexure-1 in last 5 years (c) Annexure-2 |\n"
+                "|0503| actual visit to his works/office |\n"
+                "|0504| notarized affidavit on a non-judicial stamp paper enclosed as Annexure-A |\n",
+                encoding="utf-8",
+            )
+            (root / "_extracted" / "5887981.md").write_text(
+                "CNC Under Floor Wheel Lathe as per specification no. COFMOW/IR/CNC-UFWL (BG)/WITH WORKS/2019\n"
+                "Note: NO DEVIATION SHALL BE PERMITTED AGAINST MAJOR PARAMETERS\n"
+                "Qualifying Requirement of Tenderers - Clause 0501 (e)\n"
+                "1. valid ISO 9001 certificate on the date of closing of tender\n"
+                "2. List of past supplies made in last 10 years\n"
+                "5. Performance certificate of at least 01 no. of such machine\n"
+                "SECTION-VI ANNEXURE-A\n",
+                encoding="utf-8",
+            )
+
+            for fn in (
+                "84499657-Annex_4-E_AffidavitAnnexA.pdf",
+                "84499719-Annex_5-A_SupplyList10years.pdf",
+                "84500396-Annex_8_SecIVClausewiseSR-EDTP.pdf",
+                "84500968-Annex_14_ISO9001Cert.pdf",
+                "84501165-Annex_20_TurnoverCertificate.pdf",
+            ):
+                (root / "bidder_docs" / "21066090" / fn).write_bytes(b"%PDF-1.4\n")
+
+            for fn in (
+                "84522690-UdyamCertificate.pdf",
+                "84522724-COMPLETEDORDERS-14.11.26.pdf",
+            ):
+                (root / "bidder_docs" / "21065612" / fn).write_bytes(b"%PDF-1.4\n")
+
+            tech_md = (
+                "| Tender No | 16265019 | Closing Date/Time | 01/12/2026 14:30 |\n"
+                "| Special Eligibility Criteria |\n"
+                "| 1 | Supply to be strictly as per enclosed technical Specification in Bid Document Part-I & II attached with this tender. |\n"
+                "| Bidder's Name | Complied | Bidder's Remarks | Docs. Attached |\n"
+                "| HYT ENGINEERING [21066090] | Yes | Complied | ( Annex_8 ) |\n"
+                "| VIVENTE PRESTIGE [21065612] | Yes | NIL | N/A |\n"
+                "| 3 | As per para 0500-Qualifying requirement of tenderers vide clause 0501 to 0504 of Section-I of Bid Document Part-I attached with this tender. |\n"
+                "| Bidder's Name | Complied | Bidder's Remarks | Docs. Attached |\n"
+                "| HYT ENGINEERING [21066090] | Yes | Complied | ( Annex_13 ) |\n"
+                "| VIVENTE PRESTIGE [21065612] | Yes | NIL | NIL |\n"
+                "| Make Brand |\n"
+                "| HYT ENGINEERING [21066090] | OEM |\n"
+                "| VIVENTE PRESTIGE [21065612] | OEM |\n"
+            )
+
+            res = checks_common._evaluate_special_eligibility(root, "Bid Document Part-I and Bid Document Part-II", tech_md)
+            joined = "\n".join(res["findings"])
+            self.assertIn("Extracted Bid Document Requirements", joined)
+            self.assertIn("COFMOW/IR/CNC-UFWL (BG)/WITH WORKS/2019", joined)
+            self.assertIn("Verified all `5` `Para 0500 / Bid Doc` evidence categories", joined)
+            self.assertIn("Missing `Para 0500 / Bid Doc` evidence", joined)
+            self.assertIn("Notarized Affidavit", " ".join(res["per_bidder_notes"]["21065612"]))
 
 
 if __name__ == '__main__':

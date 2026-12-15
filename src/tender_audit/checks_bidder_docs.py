@@ -19,7 +19,7 @@ import pymupdf
 import pytesseract
 from PIL import Image
 
-from tender_audit.checks_common import _format_multi_items, detect_tender_profile
+from tender_audit.checks_common import _evaluate_special_eligibility, _format_multi_items, detect_tender_profile
 
 _logger = logging.getLogger(__name__)
 
@@ -331,6 +331,7 @@ def _check_financial_tabulation(root: Path, fin_text: str, tech_md: str = "", ni
                     emd_decl_bids.add(_me.group(1))
         m_nit_emd = re.search(r"Earnest\s*Money\s*\(INR\)\s*\|\s*([\d,.]+)", _clean_nit_text(nit_text).replace("**", "") if nit_text else "", re.I)
         nit_emd_val = _parse_num(m_nit_emd.group(1)) if m_nit_emd else 0.0
+        elig_notes_by_bid = _evaluate_special_eligibility(root, nit_text, tech_md, fin_text, docs_map).get("per_bidder_notes", {})
 
         uvam_hdr_url = _uvam_pdf_url(root)
         uvam_hdr = f"[UVAM Status]({uvam_hdr_url})" if uvam_hdr_url else "UVAM Status"
@@ -539,6 +540,9 @@ def _check_financial_tabulation(root: Path, fin_text: str, tech_md: str = "", ni
                 review_notes.append("Udyam name mismatch")
             if mse_udyam_ineligible_reason:
                 review_notes.append(mse_udyam_ineligible_reason)
+            for enote in elig_notes_by_bid.get(bid_id, []):
+                if enote not in review_notes:
+                    review_notes.append(enote)
             if pdf_ent in ("Micro", "Small", "Medium") and qr_ent in ("Micro", "Small", "Medium") and pdf_ent != qr_ent:
                 review_notes.append(f"Udyam {pdf_ent}->{qr_ent} on QR")
             elif pdf_ent == "?" and udyam_url:
@@ -1494,7 +1498,7 @@ def _parse_mse_ownership_map(tech_md: str) -> dict[str, str]:
     if not tech_md or "Bidder's Name / ID" not in tech_md:
         return mse_map
     ind_block = re.split(
-        r"\n\s*\|\s*(?:---End Of Report|Vendor|Bidder's Name\s*\|\s*Complied)\b",
+        r"\n\s*\|\s*(?:---End Of Report|Vendor|Bidder's Name\s*\|\s*Complied|Bid Security Exemption Declaration|Statutory Variation|Option Clause|Standard Governing|Special Eligibility)\b",
         tech_md.split("Bidder's Name / ID", 1)[1],
         maxsplit=1,
     )[0]

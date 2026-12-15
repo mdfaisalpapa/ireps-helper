@@ -19,7 +19,7 @@ import pymupdf
 import pytesseract
 from PIL import Image
 
-from tender_audit.checks_common import _format_multi_items, detect_tender_profile
+from tender_audit.checks_common import _evaluate_special_eligibility, _format_multi_items, detect_tender_profile
 
 
 def _parse_warranty_months(text: str) -> int | None:
@@ -1553,75 +1553,18 @@ def _check_nit_and_eligibility(root: Path, nit_text: str, fin_text: str) -> list
                 )
 
     if tech_md:
-        dealer_reqs = re.findall(
-            r"\|\s*([^|\n]+\[(\d+)\])\s*\|\s*([^|\n]+?)\s*/\s*Our Authorized Dealer",
-            tech_md,
-            re.I,
-        )
-        seen_bids: set[str] = set()
-        dealer_findings: list[str] = []
-        cache_dir = root / "_extracted" / "bidder_docs_cache"
-        t_no_m = re.search(r"Tender\s*(?:No\.?|Number)\s*[:|]\s*([A-Z0-9]+)", flat_nit, re.I)
-        tender_no = t_no_m.group(1) if t_no_m else ""
-
-        for raw_firm, bid_id, raw_dealer in dealer_reqs:
-            if bid_id in seen_bids:
-                continue
-            seen_bids.add(bid_id)
-            firm_clean = re.sub(r"\s+", " ", raw_firm).strip()
-            dealer_clean = re.sub(r"\s+", " ", raw_dealer).strip()
-            dealer_key = re.sub(r"\s*\(\d+\)\s*$", "", dealer_clean).split("-")[0].strip().lower()
-
-            # Check Commercial-Compliance #17 response in tech_md
-            c17_status = ""
-            m_c17 = re.search(
-                r"\|\s*17\s*\|\s*Preferably manufacturers should participate.*?(?=\n\s*\|\s*18\s*\||\Z)",
-                tech_md,
-                re.S | re.I,
-            )
-            if m_c17:
-                m_row = re.search(rf"\|\s*[^|\n]*\[{bid_id}\]\s*\|\s*([^|\n]+)\|\s*([^|\n]+)\|\s*([^|\n]+)", m_c17.group(0))
-                if m_row:
-                    c17_status = f"Clause #17=`{m_row.group(1).strip()}` / Doc=`{m_row.group(3).strip()}`"
-
-            # Scan bidder_docs/<bid_id>/*.pdf for OEM/dealer authorization
-            bdir = root / "bidder_docs" / bid_id
-            pdfs = sorted(bdir.glob("*.pdf")) if bdir.is_dir() else []
-            auth_hits: list[str] = []
-            for p in pdfs:
-                txt = _extract_pdf_cached(p, cache_dir, bid_id)
-                low = txt.lower()
-                has_auth = bool(
-                    re.search(
-                        r"authori[sz]ed\s+dealer|authori[sz]ed\s+stockist|oem\s+authori[sz]ation|dealership\s+certificate|authori[sz]ation\s+letter",
-                        low,
-                    )
-                )
-                has_dealer = bool(dealer_key and len(dealer_key) >= 4 and dealer_key in low)
-                if has_auth or has_dealer:
-                    tspec = bool(tender_no and tender_no.lower() in low)
-                    m_val = re.search(r"valid\s*(?:up\s*to|upto|till|until)\s*[:\-]?\s*([0-9./-]{6,12})", low)
-                    tag = "tender-specific" if tspec else (f"valid={m_val.group(1)}" if m_val else "validity not detected")
-                    auth_hits.append(f"`{p.name}` ({tag})")
-
-            if auth_hits:
-                dealer_findings.append(
-                    f"✅ `{firm_clean}` -> `{dealer_clean}` ({c17_status}): found in {', '.join(auth_hits[:3])}"
-                )
-            else:
-                dealer_findings.append(
-                    f"⚠️ **MISSING OEM AUTHORIZATION**: `{firm_clean}` opted for PO on Authorized Dealer `{dealer_clean}`, "
-                    f"but {c17_status or 'Clause #17=N/A'} and `0/{len(pdfs)}` PDFs in `bidder_docs/{bid_id}/` contain an OEM/dealer authorization letter "
-                    "(liable to be ignored per `Para 3.4 Part B` if dealer order is considered)"
-                )
-
-        if dealer_findings:
+        from .checks_bidder_docs import _extract_bidder_docs_map
+        _dmap = _extract_bidder_docs_map(root, fin_text, nit_text)
+        elig_res = _evaluate_special_eligibility(root, nit_text, tech_md, fin_text, docs_map=_dmap)
+        elig_findings = elig_res["findings"]
+        if elig_findings:
             out.append(
-                f"- **OEM / Authorized Dealer Authorization (`Para 3.4 Part B`)**"
-                + _format_multi_items(dealer_findings, indent="  ")
+                "- **Special Eligibility Criteria & OEM Authorization (`NIT Sec 4` / `Para 3.4 Part B`)**"
+                + _format_multi_items(elig_findings, indent="  ")
             )
         else:
-            out.append("- **OEM / Authorized Dealer Authorization (`Para 3.4 Part B`)**: **PASS — All bidders are direct OEMs (0 trader/dealer PO requests)**")
+            out.append("- **Special Eligibility Criteria & OEM Authorization (`NIT Sec 4` / `Para 3.4 Part B`)**: **PASS — All bidders confirmed eligibility & direct OEM status**")
+
 
     lb_present = bool(re.search(r"F\.No\.6/18/2019-PPD|land border", flat_nit, re.I))
     ci_present = bool(re.search(r"Code of Integrity|Clause 20", flat_nit, re.I))

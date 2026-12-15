@@ -462,3 +462,517 @@ def detect_tender_profile(
         "signals": matched[best_prof][:6],
     }
 
+
+def _parse_date_flexible(raw: str) -> datetime | None:
+    s = re.sub(r"\s+", "", raw.strip())
+    for fmt in ("%d/%m/%Y", "%d-%m-%Y", "%d.%m.%Y", "%d/%m/%y", "%d-%m-%y", "%d.%m.%y", "%Y-%m-%d"):
+        try:
+            return datetime.strptime(s, fmt)
+        except ValueError:
+            continue
+    return None
+
+
+def _evaluate_special_eligibility(
+    root: Path,
+    nit_text: str,
+    tech_md: str,
+    fin_md: str = "",
+    docs_map: dict[str, dict[str, str]] | None = None,
+) -> dict[str, Any]:
+    """Deterministically evaluate NIT Section 4 Special Eligibility Criteria across all bidders."""
+    findings: list[str] = []
+    per_bidder_notes: dict[str, list[str]] = defaultdict(list)
+    if not tech_md:
+        return {"findings": findings, "per_bidder_notes": dict(per_bidder_notes), "items_checked": 0}
+
+    plain_nit = _clean_nit_text(nit_text).replace("**", "") if nit_text else ""
+    flat_nit = re.sub(r"\s+", " ", plain_nit)
+
+    t_no_m = (
+        re.search(r"Tender\s*(?:No\.?|Number)\s*[:|]\s*([A-Z0-9]+)", tech_md, re.I)
+        or re.search(r"Tender\s*(?:No\.?|Number)\s*[:|]\s*([A-Z0-9]+)", flat_nit, re.I)
+    )
+    tender_no = t_no_m.group(1) if t_no_m else ""
+
+    closing_dt: datetime | None = None
+    m_close = re.search(
+        r"(?:Closing\s*Date\s*/?\s*Time|Tender\s*Closing\s*Date\s*Time)\s*\|\s*(\d{1,2}[./-]\d{1,2}[./-]\d{2,4})",
+        tech_md,
+        re.I,
+    )
+    if m_close:
+        closing_dt = _parse_date_flexible(m_close.group(1))
+
+    tender_prof = detect_tender_profile(root, nit_text=nit_text or "", fin_text=fin_md or "", tech_md=tech_md or "")["profile"]
+
+    # 1. Extract Special Eligibility Criteria blocks from tech_md
+    sec_match = re.search(
+        r"\|\s*Special\s+Eligibility\s+Criteria\s*\|(.*?)(?=\n\s*\|\s*(?:Certificate|Commercial-Compliance|Check\s*List|Technical-Compliance|Compliance\s+Conditions)\b|\Z)",
+        tech_md,
+        re.S | re.I,
+    )
+    criteria_items: list[dict[str, Any]] = []
+    if sec_match:
+        sec_block = sec_match.group(1)
+        item_splits = list(re.finditer(r"^\|\s*(\d+)\s*\|\s*(.+)$", sec_block, re.M))
+        for idx, m_item in enumerate(item_splits):
+            sno = m_item.group(1)
+            desc = re.sub(r"\s+", " ", m_item.group(2)).strip().rstrip("|").strip()
+            start_pos = m_item.end()
+            end_pos = item_splits[idx + 1].start() if idx + 1 < len(item_splits) else len(sec_block)
+            sub_tbl = sec_block[start_pos:end_pos]
+            rows: list[dict[str, str]] = []
+            for rline in sub_tbl.splitlines():
+                rs = rline.strip()
+                m_br = re.match(
+                    r"^\|\s*([^|]+?\[(\d+)\])\s*\|\s*([^|]*?)\s*\|\s*([^|]*?)\s*\|\s*([^|]*?)\s*\|?$",
+                    rs,
+                )
+                if m_br:
+                    rows.append(
+                        {
+                            "firm": re.sub(r"\s+", " ", m_br.group(1)).strip(),
+                            "bid_id": m_br.group(2),
+                            "complied": m_br.group(3).strip(),
+                            "remarks": m_br.group(4).strip(),
+                            "docs": m_br.group(5).strip(),
+                        }
+                    )
+            criteria_items.append({"sno": sno, "desc": desc, "rows": rows})
+
+    # 2. Parse Context Specific Documents Attached By Bidders
+    ctx_docs: dict[str, dict[str, str]] = defaultdict(dict)
+    m_ctx = re.search(
+        r"\|\s*Context\s+Specific\s+Documents\s+Attached\s+By\s+Bidders\s*\|(.*?)(?=\n\s*\|\s*(?:Make\s+Brand|Financial|Deviations|Bid\s+Security)\b|\Z)",
+        tech_md,
+        re.S | re.I,
+    )
+    if m_ctx:
+        cur_bid = ""
+        for cline in m_ctx.group(1).splitlines():
+            cs = cline.strip()
+            m_bf = re.match(r"^\|\s*\d+\s*\|\s*[^|]+?\[(\d+)\]", cs)
+            if m_bf:
+                cur_bid = m_bf.group(1)
+                continue
+            if cur_bid:
+                m_ct = re.match(r"^\|\s*([^|]+?)\s*\|\s*([^|]+?)\s*\|?$", cs)
+                if m_ct and m_ct.group(1).strip().lower() != "context type":
+                    ctx_docs[cur_bid][m_ct.group(1).strip().lower()] = m_ct.group(2).strip()
+
+    # 3. Parse Make Brand table & Authorized Dealer PO requests
+    make_by_bid: dict[str, list[str]] = defaultdict(list)
+    m_mb = re.search(r"\|\s*Make\s+Brand\s*\|(.*?)(?=\n\s*#|$)", tech_md, re.S | re.I)
+    if m_mb:
+        for mline in m_mb.group(1).splitlines():
+            ms = mline.strip()
+            m_mr = re.match(r"^\|\s*[^|]+?\[(\d+)\]\s*\|\s*([^|]+?)\s*\|?$", ms)
+            if m_mr:
+                mk = m_mr.group(2).strip()
+                if mk and mk != "-":
+                    make_by_bid[m_mr.group(1)].append(mk)
+
+    dealer_po_by_bid: dict[str, str] = {}
+    for raw_firm, bid_id, raw_dealer in re.findall(
+        r"\|\s*([^|\n]+\[(\d+)\])\s*\|\s*([^|\n]+?)\s*/\s*Our\s+Authorized\s+Dealer",
+        tech_md,
+        re.I,
+    ):
+        dealer_po_by_bid[bid_id] = re.sub(r"\s+", " ", raw_dealer).strip()
+
+    # Collect all known bidders
+    all_bidders: dict[str, str] = {}
+    for item in criteria_items:
+        for r in item["rows"]:
+            all_bidders[r["bid_id"]] = r["firm"]
+    for m_bf in re.finditer(r"\|\s*([^|\n]+?\[(\d+)\])\s*\|", tech_md):
+        bid_k = m_bf.group(2)
+        if bid_k not in all_bidders:
+            all_bidders[bid_k] = re.sub(r"\s+", " ", m_bf.group(1)).strip()
+
+    # 4. Evaluate each Special Eligibility row (Complied / Remarks / Attachments)
+    has_oem_criterion = False
+    has_para0500_criterion = False
+    for item in criteria_items:
+        sno = item["sno"]
+        desc_low = item["desc"].lower()
+        is_oem_row = "preferably manufacturers should participate" in desc_low or "authorization letter issued by the oem" in desc_low
+        is_0500_row = "para 0500" in desc_low or "0501" in desc_low
+        if is_oem_row:
+            has_oem_criterion = True
+        if is_0500_row:
+            has_para0500_criterion = True
+
+        for r in item["rows"]:
+            bid_id = r["bid_id"]
+            firm = r["firm"]
+            comp = r["complied"]
+            rem = r["remarks"]
+            docs_txt = r["docs"]
+            if comp.lower() != "yes":
+                msg = f"Sec 4 S.No.{sno}: Complied=`{comp or 'Blank'}` (Remarks: `{rem or 'NIL'}`)"
+                findings.append(f"⚠️ `{firm}` — {msg}")
+                per_bidder_notes[bid_id].append(msg)
+            elif rem and rem.upper() not in ("NIL", "N/A", "NA", "-", "COMPLIED", "COMPLIED, WE ARE OEM", "WE ARE OEM"):
+                if not re.fullmatch(r"complied[,;:\s-]*(?:we are oem|oem|noted|agreed|accepted)?", rem, re.I):
+                    msg = f"Sec 4 S.No.{sno} remark: `{rem[:90]}`"
+                    findings.append(f"⚠️ `{firm}` — {msg} (verify no hidden deviation)")
+                    per_bidder_notes[bid_id].append(msg)
+
+            if is_0500_row:
+                has_spec_doc = bool(docs_txt and docs_txt.upper() not in ("NIL", "N/A", "NA", "-"))
+                b_ctx = ctx_docs.get(bid_id, {})
+                has_ctx_elig = bool(
+                    b_ctx.get("special eligibility criteria")
+                    or b_ctx.get("perf-cd")
+                    or b_ctx.get("perf-poe")
+                )
+                if not has_spec_doc and not has_ctx_elig:
+                    msg = f"Sec 4 S.No.{sno} (`Para 0500` Qualifying Req.): 0 eligibility/performance docs attached (`Docs={docs_txt or 'NIL'}`)"
+                    findings.append(f"⚠️ `{firm}` — {msg}")
+                    per_bidder_notes[bid_id].append("Sec 4 Para 0500: no qualifying/performance docs attached")
+                else:
+                    attached_summary = docs_txt if has_spec_doc else ", ".join(
+                        f"{k}={v}" for k, v in b_ctx.items() if k in ("special eligibility criteria", "perf-cd", "perf-poe")
+                    )
+                    findings.append(f"✅ `{firm}` — Sec 4 S.No.{sno} (`Para 0500`): confirmed with `{attached_summary}`")
+
+    # 5. Evaluate OEM vs. Trader/Agent Authorization (Para 3.4 Part B / S.No. 2)
+    if has_oem_criterion or dealer_po_by_bid or make_by_bid:
+        cache_dir = root / "_extracted" / "bidder_docs_cache"
+        for bid_id, firm in sorted(all_bidders.items()):
+            makes = make_by_bid.get(bid_id, [])
+            dealer_name = dealer_po_by_bid.get(bid_id, "")
+            dinfo = (docs_map or {}).get(bid_id, {})
+            is_non_mfg_udyam = (
+                tender_prof != "service_works"
+                and dinfo.get("udyam_major_activity") in ("Services", "Trading")
+                and not dinfo.get("udyam_has_mfg")
+            )
+            is_non_oem_make = any(
+                not re.search(r"\b(?:oem|self|own|manufacturer)\b", mk, re.I)
+                for mk in makes
+            )
+            oem_remark = ""
+            for item in criteria_items:
+                if "preferably manufacturers should participate" in item["desc"].lower():
+                    for r in item["rows"]:
+                        if r["bid_id"] == bid_id:
+                            oem_remark = r["remarks"]
+
+            is_trader_or_agent = bool(dealer_name or is_non_oem_make or is_non_mfg_udyam)
+            if not is_trader_or_agent:
+                if oem_remark:
+                    findings.append(f"✅ `{firm}` — Direct OEM (`Make={', '.join(makes) or 'OEM'}`, Remark=`{oem_remark}`)")
+                continue
+
+            # Scan bidder_docs/<bid_id>/*.pdf for OEM authorization letter
+            bdir = root / "bidder_docs" / bid_id
+            pdfs = sorted(bdir.glob("*.pdf")) if bdir.is_dir() else []
+            dealer_key = re.sub(r"\s*\(\d+\)\s*$", "", dealer_name).split("-")[0].strip().lower() if dealer_name else ""
+            auth_hits: list[tuple[str, bool, str]] = []  # (filename, is_valid_auth, detail)
+            for p in pdfs:
+                txt = _extract_pdf_cached(p, cache_dir, bid_id)
+                low = txt.lower()
+                has_auth = bool(
+                    re.search(
+                        r"authori[sz]ed\s+(?:dealer|distributor|agent|stockist|representative)|oem\s+authori[sz]ation|manufacturer'?s?\s+authori[sz]ation|dealership\s+certificate|authori[sz]ation\s+letter",
+                        low,
+                    )
+                )
+                has_dealer = bool(dealer_key and len(dealer_key) >= 4 and dealer_key in low)
+                if has_auth or has_dealer:
+                    tspec = bool(tender_no and tender_no.lower() in low)
+                    m_val = re.search(
+                        r"valid\s*(?:up\s*to|upto|till|until|through)\s*[:\-]?\s*([0-9]{1,2}[./-][0-9]{1,2}[./-][0-9]{2,4}|[0-9]{4}-[0-9]{2}-[0-9]{2})",
+                        low,
+                    )
+                    if tspec:
+                        auth_hits.append((p.name, True, "tender-specific"))
+                    elif m_val:
+                        val_str = m_val.group(1)
+                        val_dt = _parse_date_flexible(val_str)
+                        if closing_dt and val_dt and val_dt < closing_dt:
+                            auth_hits.append((p.name, False, f"EXPIRED general auth (valid till {val_str} < closing)"))
+                        else:
+                            auth_hits.append((p.name, True, f"general auth valid till {val_str}"))
+                    else:
+                        auth_hits.append((p.name, False, "general auth SILENT on validity/expiry date"))
+
+            role_bits: list[str] = []
+            if makes:
+                role_bits.append(f"Make=`{', '.join(makes[:2])}`")
+            if dealer_name:
+                role_bits.append(f"PO on Dealer=`{dealer_name}`")
+            if is_non_mfg_udyam:
+                role_bits.append(f"Udyam=`{dinfo.get('udyam_major_activity')}-only`")
+            role_lbl = ", ".join(role_bits) or "Trader/Agent"
+
+            valid_hits = [h for h in auth_hits if h[1]]
+            invalid_hits = [h for h in auth_hits if not h[1]]
+            if valid_hits:
+                desc_hits = ", ".join(f"`{fn}` ({det})" for fn, _, det in valid_hits[:2])
+                findings.append(f"✅ `{firm}` ({role_lbl}) — OEM authorization verified: {desc_hits}")
+            elif invalid_hits:
+                desc_hits = ", ".join(f"`{fn}` ({det})" for fn, _, det in invalid_hits[:2])
+                findings.append(
+                    f"⚠️ **INVALID OEM AUTHORIZATION (`Para 3.4 Part B`)**: `{firm}` ({role_lbl}) attached {desc_hits} — "
+                    "offer liable to be ignored per Sec 4 S.No.2"
+                )
+                per_bidder_notes[bid_id].append(f"OEM auth invalid: {invalid_hits[0][2]} (Para 3.4 Part B)")
+            else:
+                findings.append(
+                    f"⚠️ **MISSING OEM AUTHORIZATION (`Para 3.4 Part B`)**: `{firm}` ({role_lbl}) attached `0/{len(pdfs)}` "
+                    "OEM authorization PDFs — offer liable to be ignored per Sec 4 S.No.2"
+                )
+                per_bidder_notes[bid_id].append(f"Missing OEM authorization ({role_lbl} — Para 3.4 Part B)")
+
+    # 6. Profile-Dynamic NIT Attached Bid Document Extraction & Bidder Document Verification
+    prof_res = _evaluate_profile_bid_doc_criteria(
+        root=root,
+        tender_prof=tender_prof,
+        plain_nit=plain_nit,
+        tech_md=tech_md,
+        all_bidders=all_bidders,
+        has_para0500=has_para0500_criterion,
+        docs_map=docs_map,
+    )
+    findings.extend(prof_res["findings"])
+    for _bid, _notes in prof_res["per_bidder_notes"].items():
+        for _n in _notes:
+            if _n not in per_bidder_notes[_bid]:
+                per_bidder_notes[_bid].append(_n)
+
+    return {
+        "findings": findings,
+        "per_bidder_notes": dict(per_bidder_notes),
+        "items_checked": len(criteria_items),
+        "has_para0500": has_para0500_criterion,
+        "extracted_requirements": prof_res["extracted_requirements"],
+    }
+
+
+def _load_nit_attached_docs_text(root: Path, plain_nit: str) -> dict[str, dict[str, str]]:
+    """Locate NIT-attached PDFs/markdowns (e.g., Bid Document Part-I/II) from viewDocsDetails or NIT."""
+    docs_src = ""
+    vd = root / "ireps_03_viewDocsDetails.md"
+    if vd.is_file():
+        try:
+            docs_src = vd.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            docs_src = ""
+    if not docs_src:
+        docs_src = plain_nit
+
+    attached: dict[str, dict[str, str]] = {}
+    for ln in docs_src.splitlines():
+        m = re.match(r"^\|\s*\d+\s*\|\s*([^|\s]+\.pdf)\s*\|\s*([^|]+?)\s*\|?$", ln.strip(), re.I)
+        if not m:
+            continue
+        fname = m.group(1).strip()
+        desc = re.sub(r"\s+", " ", m.group(2)).strip()
+        stem = Path(fname).stem
+        md_path = root / "_extracted" / f"{stem}.md"
+        txt = ""
+        if md_path.is_file():
+            try:
+                txt = md_path.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                txt = ""
+        elif (root / fname).is_file():
+            try:
+                doc = pymupdf.open(str(root / fname))
+                txt = "\n".join(pg.get_text("text") for pg in doc)
+                doc.close()
+            except Exception:
+                txt = ""
+        if txt:
+            attached[fname] = {"desc": desc, "text": txt}
+    return attached
+
+
+def _extract_para0500_and_part2_specs(attached_docs: dict[str, dict[str, str]]) -> dict[str, Any]:
+    """Extract Para 0500 (Clauses 0501-0504), Clause 0501(e) Reference Clause, and Part-II specs."""
+    part1_text = ""
+    part2_text = ""
+    for fname, info in attached_docs.items():
+        desc_l = info["desc"].lower()
+        txt = info["text"]
+        if "part-i" in desc_l and "part-ii" not in desc_l:
+            part1_text = txt
+        elif "part-ii" in desc_l or "part-2" in desc_l:
+            part2_text = txt
+        elif re.search(r"BID\s+DOCUMENT\s*[–-]\s*PART\s*I\b", txt, re.I):
+            part1_text = txt
+        elif re.search(r"BID\s+DOCUMENT\s*[–-]\s*PART\s*II\b", txt, re.I):
+            part2_text = txt
+
+    reqs: dict[str, Any] = {
+        "part1_found": bool(part1_text),
+        "part2_found": bool(part2_text),
+        "clauses": {},
+        "ref_clause": {},
+        "spec_no": "",
+        "no_deviation_major": False,
+    }
+    if part1_text:
+        flat1 = re.sub(r"<[^>]+>|\*\*|\s+", " ", part1_text)
+        if re.search(r"\b0501\b", flat1):
+            reqs["clauses"]["0501"] = "Regular manufacturer, 3-yr audited financials / bank report, plant & QC system, Special Conditions Ref Clause"
+        if re.search(r"\b0502\b", flat1):
+            m_yrs = re.search(r"Annexure-1[^.]{0,120}?last\s+(\d+)\s+years", flat1, re.I)
+            yrs = m_yrs.group(1) if m_yrs else "5"
+            reqs["clauses"]["0502"] = f"Annexure-1 performance statement ({yrs} yrs) + Annexure-2 equipment & QC statement"
+        if re.search(r"\b0503\b", flat1):
+            reqs["clauses"]["0503"] = "Works/office capacity assessment facility for Purchaser representative"
+        if re.search(r"\b0504\b", flat1):
+            reqs["clauses"]["0504"] = "Mandatory notarized non-judicial stamp paper Affidavit (Annexure-A) — summary rejection if missing"
+
+    if part2_text:
+        flat2 = re.sub(r"<[^>]+>|\*\*|\s+", " ", part2_text)
+        m_spec = re.search(r"specification\s+no\.?\s*([A-Z0-9/()._ -]+?/\d{4})\b", flat2, re.I)
+        if m_spec:
+            reqs["spec_no"] = m_spec.group(1)
+        if re.search(r"NO\s+DEVIATION\s+SHALL\s+BE\s+PERMITTED\s+AGAINST\s+MAJOR\s+PARAMETER", flat2, re.I):
+            reqs["no_deviation_major"] = True
+        m_ref = re.search(r"Qualifying\s+Requirement\s+of\s+Tenderers\s*[–-]\s*Clause\s*0501\s*\(e\)(.*?)(?=SECTION-VI|ANNEXURE-A|$)", flat2, re.I)
+        if m_ref:
+            ref_body = m_ref.group(1)
+            if re.search(r"ISO\s*9001", ref_body, re.I):
+                reqs["ref_clause"]["iso_9001"] = True
+            m_past = re.search(r"past\s+supplies\s+made\s+in\s+last\s+(\d+)\s+years", ref_body, re.I)
+            if m_past:
+                reqs["ref_clause"]["past_supply_years"] = m_past.group(1)
+            if re.search(r"Performance\s+certificate", ref_body, re.I):
+                reqs["ref_clause"]["perf_cert_1yr"] = True
+
+    return reqs
+
+
+def _bidder_doc_corpus(root: Path, bid_id: str) -> tuple[list[str], str]:
+    """Collect filenames and cached/extracted text for a bidder's uploaded PDFs."""
+    bdir = root / "bidder_docs" / bid_id
+    if not bdir.is_dir():
+        return [], ""
+    pdfs = sorted(bdir.glob("*.pdf"))
+    names = [p.name for p in pdfs]
+    chunks: list[str] = [" ".join(names)]
+    cache_dir = root / "_extracted" / "bidder_docs_cache"
+    ext_dir = root / "_extracted"
+    for p in pdfs:
+        stem = p.stem
+        for cand in (ext_dir / f"{stem}.md", cache_dir / f"{bid_id}_{stem}.rapidocr.md", cache_dir / f"{bid_id}_{stem}.md"):
+            if cand.is_file():
+                try:
+                    chunks.append(cand.read_text(encoding="utf-8", errors="replace")[:12000])
+                    break
+                except OSError:
+                    pass
+        else:
+            if p.stat().st_size <= 2_500_000:
+                try:
+                    doc = pymupdf.open(str(p))
+                    txt = "\n".join(doc[i].get_text("text") for i in range(min(2, len(doc))))
+                    doc.close()
+                    if txt.strip():
+                        chunks.append(txt[:6000])
+                except Exception:
+                    pass
+    return names, "\n".join(chunks)
+
+
+def _evaluate_profile_bid_doc_criteria(
+    root: Path,
+    tender_prof: str,
+    plain_nit: str,
+    tech_md: str,
+    all_bidders: dict[str, str],
+    has_para0500: bool,
+    docs_map: dict[str, dict[str, str]] | None = None,
+) -> dict[str, Any]:
+    """Profile-dynamic extraction of NIT Bid Documents and bidder attachment verification."""
+    findings: list[str] = []
+    per_bidder_notes: dict[str, list[str]] = defaultdict(list)
+    attached_docs = _load_nit_attached_docs_text(root, plain_nit)
+    extracted: dict[str, Any] = {"profile": tender_prof, "attached_count": len(attached_docs)}
+
+    if tender_prof == "mp_turnkey" or has_para0500:
+        reqs = _extract_para0500_and_part2_specs(attached_docs)
+        extracted.update(reqs)
+        if reqs["part1_found"] or reqs["part2_found"]:
+            summary_bits: list[str] = []
+            if reqs["clauses"]:
+                summary_bits.append("Part-I `Para 0500` (`" + "`, `".join(sorted(reqs["clauses"].keys())) + "`)")
+            if reqs["spec_no"]:
+                summary_bits.append(f"Part-II Spec `{reqs['spec_no']}`")
+            if reqs["no_deviation_major"]:
+                summary_bits.append("`NO DEVIATION ON MAJOR PARAMETERS`")
+            if reqs["ref_clause"].get("iso_9001"):
+                summary_bits.append("`ISO 9001` mandatory")
+            if reqs["ref_clause"].get("past_supply_years"):
+                summary_bits.append(f"`{reqs['ref_clause']['past_supply_years']}-yr` past supply + `>=1 yr` satisfactory Perf. Cert.")
+            if summary_bits:
+                findings.append("**Extracted Bid Document Requirements (`Part-I & Part-II`)**: " + "; ".join(summary_bits))
+
+        if reqs["part1_found"] or reqs["part2_found"] or has_para0500:
+            for bid_id, firm in sorted(all_bidders.items()):
+                names, corpus = _bidder_doc_corpus(root, bid_id)
+                if not names:
+                    continue
+                missing_buckets: list[str] = []
+                present_buckets: list[str] = []
+
+                has_affidavit = bool(re.search(r"affidavit|annex[_\s-]*4[_-]?e|non[-\s]?judicial\s+stamp", corpus, re.I))
+                has_financials = bool(re.search(r"balance\s*sheet|profit\s*(?:&|and)\s*loss|turnover|audited|bankers?\s*report|annex[_\s-]*(?:19|20|21)\b", corpus, re.I))
+                has_perf = bool(re.search(r"supply\s*list|completed\s*order|performance|proof\s*of\s*suppl|ptc|proven\s*test|annex[_\s-]*5", corpus, re.I))
+                has_iso_qc = bool(re.search(r"iso\s*9001|quality\s*assurance|\bqap\b|machinery\s*(?:&|and)?\s*plant|factory\s*license|annex[_\s-]*(?:11-c|12|14|23)", corpus, re.I))
+                has_tech_comp = bool(re.search(r"clausewise|sec\s*(?:iv|v|vi)|comments\s*on\s*cls\s*0500|annex[_\s-]*(?:8|9|10|13)\b", corpus, re.I))
+
+                if "0504" in reqs["clauses"] or reqs["part1_found"]:
+                    (present_buckets if has_affidavit else missing_buckets).append("Notarized Affidavit (`Cl. 0504 / Annex-A`)")
+                if "0501" in reqs["clauses"] or reqs["part1_found"]:
+                    (present_buckets if has_financials else missing_buckets).append("3-Yr Audited Financials / Bank Report (`Cl. 0501(b)`)")
+                if "0502" in reqs["clauses"] or has_para0500:
+                    (present_buckets if has_perf else missing_buckets).append("Performance Statement / PO & PTC Proof (`Cl. 0502(a)`)")
+                if reqs["ref_clause"].get("iso_9001") or "0502" in reqs["clauses"]:
+                    (present_buckets if has_iso_qc else missing_buckets).append("Plant/QAP & Valid ISO 9001 (`Cl. 0501(e)/0502(c)`)")
+                if reqs["part2_found"]:
+                    (present_buckets if has_tech_comp else missing_buckets).append("Sec IV/V/VI Technical Clause-wise Compliance")
+
+                if missing_buckets:
+                    findings.append(
+                        f"⚠️ `{firm}` (`{len(names)}` PDFs) — Missing `Para 0500 / Bid Doc` evidence: " + ", ".join(missing_buckets)
+                    )
+                    per_bidder_notes[bid_id].append(f"Missing Bid Doc/0500 items ({len(missing_buckets)}): " + ", ".join(re.sub(r"\s*\(`[^`]+`\)", "", m) for m in missing_buckets))
+                elif present_buckets:
+                    findings.append(
+                        f"✅ `{firm}` (`{len(names)}` PDFs) — Verified all `{len(present_buckets)}` `Para 0500 / Bid Doc` evidence categories"
+                    )
+
+    elif tender_prof == "stores_stock":
+        for bid_id, firm in sorted(all_bidders.items()):
+            dinfo = (docs_map or {}).get(bid_id, {})
+            names, corpus = _bidder_doc_corpus(root, bid_id)
+            if attached_docs and not names and not dinfo.get("uvam_status"):
+                findings.append(f"⚠️ `{firm}` — No vendor approval / technical credential PDF attached for `{tender_prof}` tender")
+                per_bidder_notes[bid_id].append("No vendor/STR credential PDF attached")
+
+    elif tender_prof == "service_works":
+        for bid_id, firm in sorted(all_bidders.items()):
+            names, corpus = _bidder_doc_corpus(root, bid_id)
+            if not names:
+                continue
+            missing_srv: list[str] = []
+            if not re.search(r"turnover|balance\s*sheet|ca\s*cert|audited", corpus, re.I):
+                missing_srv.append("Financial Turnover/CA Cert")
+            if not re.search(r"experience|completion|work\s*order|contract", corpus, re.I):
+                missing_srv.append("Work Experience/Completion Cert")
+            if re.search(r"\b(?:EPF|ESIC)\b", plain_nit, re.I) and not re.search(r"\b(?:EPF|ESIC|provident)\b", corpus, re.I):
+                missing_srv.append("EPF/ESIC Registration")
+            if missing_srv:
+                findings.append(f"⚠️ `{firm}` — Missing Service/Works eligibility docs: " + ", ".join(missing_srv))
+                per_bidder_notes[bid_id].append("Missing: " + ", ".join(missing_srv))
+
+    return {"findings": findings, "per_bidder_notes": dict(per_bidder_notes), "extracted_requirements": extracted}
+
