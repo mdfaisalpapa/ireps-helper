@@ -1309,6 +1309,31 @@ class TestIntegrationTenders(unittest.TestCase):
             self.assertIn("## 3A. Eligibility Criteria & Sub-Criteria Breakdown", md_text)
             self.assertIn("Eligibility Criteria &amp; Sub-Criteria Breakdown", html_text)
 
+    def test_perf_cert_age_thresholds_and_missing_unreadable_dates(self) -> None:
+        from tender_audit.checks_common import _check_iso9001_and_perf_dates, _parse_ddmmyyyy_date
+
+        tech_md = "| Closing Date/Time | 01/12/2026 14:30 |"
+        stale_notes = _check_iso9001_and_perf_dates(
+            "Performance certificate issued on 01/05/2019 for CNC lathe supply",
+            tech_md,
+        )
+        self.assertTrue(any("5 years" in n.lower() or "older" in n.lower() or "2019" in n for n in stale_notes))
+
+        recent_notes = _check_iso9001_and_perf_dates(
+            "Performance certificate issued on 15/06/2023 for CNC lathe supply",
+            tech_md,
+        )
+        self.assertFalse(any("older than 5 years" in n.lower() or "stale" in n.lower() for n in recent_notes))
+
+        missing_date_notes = _check_iso9001_and_perf_dates(
+            "Performance certificate enclosed with no date field mentioned",
+            tech_md,
+        )
+        self.assertEqual(missing_date_notes, [])
+
+        self.assertIsNone(_parse_ddmmyyyy_date("not-a-date"))
+        self.assertIsNone(_parse_ddmmyyyy_date(""))
+
 
 if __name__ == '__main__':
     unittest.main()
