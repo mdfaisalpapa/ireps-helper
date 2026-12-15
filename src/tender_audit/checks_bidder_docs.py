@@ -1095,7 +1095,12 @@ def _decode_pdf_qr_url(pdf_path: Path, max_pages: int = 6) -> str:
     return ""
 
 
-def _extract_bidder_docs_map(root: Path, fin_text: str, nit_text: str) -> dict[str, dict[str, str]]:
+def _extract_bidder_docs_map(
+    root: Path,
+    fin_text: str,
+    nit_text: str,
+    on_progress: Callable[[str], None] | None = None,
+) -> dict[str, dict[str, str]]:
     """Extract per-BidId Local Content %, UDIN, Udyam number/type, and Gender from bidder_docs/."""
     docs_map: dict[str, dict[str, str]] = {}
     bidder_dir = root / "bidder_docs"
@@ -1169,10 +1174,18 @@ def _extract_bidder_docs_map(root: Path, fin_text: str, nit_text: str) -> dict[s
         if offer_md and re.search(r"submitted\s+online\s+EMD\s+payment|\(\s*EMD\s+Receipt\s*\)", offer_md, re.I):
             emd_online_declared = True
         b_hints = tech_udyam_hints.get(bid_id, set())
-        for pdf in sorted(bdir.glob("*.pdf")):
+        cand_pdfs = [
+            p
+            for p in sorted(bdir.glob("*.pdf"))
+            if (any(h and h in p.name.lower() for h in b_hints) or _BIDDER_DOC_KEYWORDS.search(p.name))
+            and p.stat().st_size <= 10_000_000
+        ]
+        if on_progress and cand_pdfs:
+            on_progress(f"Reading bidder {bid_id}: {len(cand_pdfs)} PDF(s)...")
+        for idx, pdf in enumerate(cand_pdfs, 1):
             is_ind_hint = any(h and h in pdf.name.lower() for h in b_hints)
-            if (not is_ind_hint and not _BIDDER_DOC_KEYWORDS.search(pdf.name)) or pdf.stat().st_size > 10_000_000:
-                continue
+            if on_progress:
+                on_progress(f"Reading bidder {bid_id} [{idx}/{len(cand_pdfs)}]: {pdf.name}")
             txt = _extract_pdf_cached(pdf, cache_dir, bid_id)
             fn_emd_low = pdf.name.lower()
             if ("emd" in fn_emd_low or "receipt" in fn_emd_low) and not any(

@@ -147,7 +147,10 @@ def extract_cmd(
     folder: Path = typer.Argument(..., help="Folder containing PDF files to extract."),
 ) -> None:
     """Extract PDFs in a folder to _extracted/*.md with OCR fallback."""
-    outputs = parser.extract_folder(folder)
+    outputs = parser.extract_folder(
+        folder,
+        on_progress=lambda msg: console.print(f"  [dim]{msg}[/dim]", highlight=False),
+    )
     for path in outputs:
         console.print(f"[green]Extracted:[/green] {path}")
     console.print(f"Extracted {len(outputs)} file(s).")
@@ -167,10 +170,14 @@ def check_cmd(
             for m in missing:
                 console.print(f"  [red]•[/red] {m}")
             raise typer.Exit(code=1)
+    def _emit_progress(msg: str) -> None:
+        console.print(f"  [dim]{msg}[/dim]", highlight=False)
+
     extracted_dir = root / "_extracted"
     if not extracted_dir.is_dir() or not any(extracted_dir.glob("*.md")):
-        parser.extract_folder(root)
-    facts_path = checks.build_verified_facts(root)
+        parser.extract_folder(root, on_progress=_emit_progress)
+    _emit_progress("Running deterministic verification checks & building VERIFIED_FACTS.md...")
+    facts_path = checks.build_verified_facts(root, on_progress=_emit_progress)
     html_path = facts_path.with_suffix(".html")
     html_path.write_text(
         auditor.render_markdown_html(facts_path.read_text(encoding="utf-8"), title=f"{root.name} - Verified Facts"),

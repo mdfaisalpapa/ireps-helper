@@ -11,7 +11,7 @@ import urllib.request
 from collections import defaultdict
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 from urllib.parse import quote, urlparse
 
 import pymupdf
@@ -361,19 +361,43 @@ def _build_eligibility_subcriteria_section(root: Path, nit_text: str, tech_md: s
     for cid in sorted(clauses.keys()):
         clean_rule = re.sub(r"\s+", " ", str(clauses[cid] or "")).strip()
         lines.append(f"- **Para 0500 — Clause `{cid}`**: {clean_rule}")
-        lines.extend(_clause_bidder_bullets(cid, clean_rule))
     for r in rows:
         clean_parent = re.sub(r"\s+", " ", str(r.get("parent") or "")).strip()
         clean_sub = re.sub(r"\s+", " ", str(r.get("sub_criterion") or "")).strip()
         clean_rule = re.sub(r"\s+", " ", str(r.get("rule") or "")).strip()
-        clean_bidders = re.sub(r"\s+", " ", str(r.get("bidders") or "")).strip()
         lines.append(f"- **{clean_parent}** ({clean_sub}): {clean_rule}")
-        lines.append(f"  - Bidder Summary: {clean_bidders}")
+
+    bidder_meta: dict[str, str] = {}
+    for m in re.finditer(r"\|\s*(L\d+(?:/L\d+)*)\s*\|[^|\n]*\|\s*([^|\n]+?)\s*\[\s*(\d{5,})\s*\]", fin_text or ""):
+        bidder_meta[m.group(3)] = f"{m.group(2).strip()} (`{m.group(3)}`, {m.group(1)})"
+
+    if all_bids:
+        lines.extend([
+            "",
+            "| Bidder (ID & Rank) | Status | Findings | Evidence |",
+            "|---|---|---|---|",
+        ])
+        for b in all_bids:
+            b_notes = [re.sub(r"\s+", " ", str(n)).strip().replace("|", "\\|") for n in (per_bidder.get(b) or []) if str(n).strip()]
+            has_warn = any(any(tok in n.lower() for tok in ("⚠️", "missing", "mismatch", "fail", "not ", "deviation", "older", "stale")) for n in b_notes)
+            status = "⚠️ Review" if has_warn else "✅ OK"
+            findings = "; ".join(b_notes) if b_notes else "All checked eligibility criteria satisfied"
+            ev_parts: list[str] = []
+            if (root / "bidder_docs" / b).is_dir():
+                ev_parts.append(f"[bidder_docs/{b}/](bidder_docs/{b}/)")
+            evidence = " · ".join(ev_parts) if ev_parts else "—"
+            label = bidder_meta.get(b, f"Bidder `{b}`")
+            lines.append(f"| {label} | {status} | {findings} | {evidence} |")
     return lines
 
 
-def build_verified_facts(root: Path) -> Path:
+def build_verified_facts(root: Path, on_progress: Callable[[str], None] | None = None) -> Path:
     """Run Source-First deterministic Python checks (IREPS + eOffice) and cross-verify TCM."""
+    def _emit(msg: str) -> None:
+        if on_progress is not None:
+            on_progress(msg)
+
+    _emit("Loading tender inputs & profile...")
     tc_path = _find_file(root, ["01_TC_Minutes_Page.md"])
     fin_path = _find_file(root, ["ireps_fin_tabulation.md"])
     nit_path = _find_file(root, [], prefix="viewNitPdf")
@@ -408,6 +432,7 @@ def build_verified_facts(root: Path) -> Path:
     )
     qty_lines = _check_quantity_review(root, eo_text, nit_text, tc_text) if eoffice_available else []
     if eoffice_available:
+        _emit("Running eOffice & quantity checks...")
         eoffice_lines = _check_eoffice(root, eo_text, notings_text, qty_lines=qty_lines, nit_text=nit_text, fin_text=fin_text)
         if not (root / "_extracted" / "eoffice_notings.md").is_file():
             eoffice_lines.extend(_extract_complete_eoffice_highlights(root))
@@ -429,25 +454,36 @@ def build_verified_facts(root: Path) -> Path:
 
     nit_pdfs = sorted(root.glob("viewNitPdf*.pdf"))
     nit_hdr_link = f"[NIT PDF]({nit_pdfs[0].name})" if nit_pdfs else "NIT"
-    sec3_raw = [
-        *corrigendum_lines,
-        *_check_nit_and_eligibility(root, nit_text, fin_text),
-        *_check_eligibility_mode_and_performance(root, nit_text, tech_md, fin_text),
-        *_check_supplier_class_and_local_content(nit_text, tech_md, root=root, fin_text=fin_text),
-        *_check_emd_and_bid_securing_declaration(root, nit_text, tech_md, fin_text, docs_map=_extract_bidder_docs_map(root, fin_text, nit_text)),
-        *_check_10_point_certificate(tech_md),
-        *_check_for_delivery(nit_text, tech_md, root),
-        *_check_delivery_schedule_compliance(nit_text, tech_md, root, fin_text=fin_text, qty_lines=qty_lines),
-        *_check_brand_offered(nit_text, tech_md),
-        *_check_payment_terms(nit_text, tech_md, tc_text, root=root),
-        *_check_inspection_clauses(nit_text, tech_md, root),
-        *_check_guarantee_warranty(nit_text, tech_md, root),
-        *_check_responsiveness_svc_pvc(nit_text, tech_md, root),
-        *_check_pvc_vs_earlier_tender(root, nit_text, tech_md, eo_text),
-        *_check_min_quoted_quantity(fin_text),
-        *_check_sr_tender_condition_rules(root, nit_text, fin_text, tech_md, tc_text),
-        *_check_finance_and_capacity_risks(root, nit_text, fin_text, tech_md),
+    _emit("Extracting bidder documents...")
+    docs_map = _extract_bidder_docs_map(root, fin_text, nit_text, on_progress=on_progress)
+    _emit("Running deterministic NIT, eligibility & commercial checks...")
+    nit_label = nit_path.name if nit_path is not None else "viewNitPdf*.md"
+    fin_label = fin_path.name if fin_path is not None else "ireps_fin_tabulation.md"
+    tech_label = "ireps_tech_tabulation.md"
+    tc_label = tc_path.name if tc_path is not None else "01_TC_Minutes_Page.md"
+    eo_label = eo_path.name if eo_path is not None else "eoffice_file_text.md"
+    sec3_raw: list[str] = [*corrigendum_lines]
+    check_steps: list[tuple[str, str, Callable[[], list[str]]]] = [
+        ("NIT & eligibility", f"{nit_label}, {fin_label}", lambda: _check_nit_and_eligibility(root, nit_text, fin_text)),
+        ("eligibility mode & performance", f"{nit_label}, {tech_label}, {fin_label}", lambda: _check_eligibility_mode_and_performance(root, nit_text, tech_md, fin_text)),
+        ("supplier class & local content", f"{nit_label}, {tech_label}, {fin_label}", lambda: _check_supplier_class_and_local_content(nit_text, tech_md, root=root, fin_text=fin_text)),
+        ("EMD & bid securing declaration", f"{nit_label}, {tech_label}, {fin_label}, bidder_docs/", lambda: _check_emd_and_bid_securing_declaration(root, nit_text, tech_md, fin_text, docs_map=docs_map)),
+        ("10-point certificate", tech_label, lambda: _check_10_point_certificate(tech_md)),
+        ("FOR delivery", f"{nit_label}, {tech_label}", lambda: _check_for_delivery(nit_text, tech_md, root)),
+        ("delivery schedule compliance", f"{nit_label}, {tech_label}, {fin_label}", lambda: _check_delivery_schedule_compliance(nit_text, tech_md, root, fin_text=fin_text, qty_lines=qty_lines)),
+        ("brand offered", f"{nit_label}, {tech_label}", lambda: _check_brand_offered(nit_text, tech_md)),
+        ("payment terms", f"{nit_label}, {tech_label}, {tc_label}", lambda: _check_payment_terms(nit_text, tech_md, tc_text, root=root)),
+        ("inspection clauses", f"{nit_label}, {tech_label}", lambda: _check_inspection_clauses(nit_text, tech_md, root)),
+        ("guarantee & warranty", f"{nit_label}, {tech_label}", lambda: _check_guarantee_warranty(nit_text, tech_md, root)),
+        ("responsiveness, SVC & PVC", f"{nit_label}, {tech_label}", lambda: _check_responsiveness_svc_pvc(nit_text, tech_md, root)),
+        ("PVC vs earlier tender", f"{nit_label}, {tech_label}, {eo_label}", lambda: _check_pvc_vs_earlier_tender(root, nit_text, tech_md, eo_text)),
+        ("minimum quoted quantity", fin_label, lambda: _check_min_quoted_quantity(fin_text)),
+        ("SR tender condition rules", f"{nit_label}, {fin_label}, {tech_label}, {tc_label}", lambda: _check_sr_tender_condition_rules(root, nit_text, fin_text, tech_md, tc_text)),
+        ("finance & capacity risks", f"{nit_label}, {fin_label}, {tech_label}", lambda: _check_finance_and_capacity_risks(root, nit_text, fin_text, tech_md)),
     ]
+    for idx, (label, src_files, fn) in enumerate(check_steps, start=1):
+        _emit(f"[check {idx}/{len(check_steps)}] {label} ({src_files})...")
+        sec3_raw.extend(fn())
 
     bdocs_hdr_link = "[bidder_docs/](bidder_docs/)" if (root / "bidder_docs").is_dir() else "`bidder_docs/`"
     eo_hdr_parts = [

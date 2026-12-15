@@ -7,6 +7,7 @@ import json
 import os
 import re
 from datetime import datetime
+from collections.abc import Callable
 from pathlib import Path
 
 import pymupdf
@@ -104,7 +105,11 @@ def _extract_page_markdown(doc: pymupdf.Document, page_index: int) -> tuple[str,
     return text.strip(), used_ocr
 
 
-def extract_folder(folder_path: str | Path, force: bool = False) -> list[Path]:
+def extract_folder(
+    folder_path: str | Path,
+    force: bool = False,
+    on_progress: Callable[[str], None] | None = None,
+) -> list[Path]:
     """Extract all PDFs in folder_path to _extracted/<filename>.md with <!-- Page N --> markers."""
     root = Path(folder_path).expanduser().resolve()
     if not root.is_dir():
@@ -152,7 +157,10 @@ def extract_folder(folder_path: str | Path, force: bool = False) -> list[Path]:
                     continue
 
         ts = datetime.now().strftime("%H:%M:%S")
-        print(f"[{ts}] [extract {i}/{total}] Processing {pdf_path.name}...", flush=True)
+        msg = f"[extract {i}/{total}] Reading {pdf_path.name}..."
+        if on_progress:
+            on_progress(msg)
+        print(f"[{ts}] {msg}", flush=True)
         doc = pymupdf.open(pdf_path)
         ocr_pages = 0
         try:

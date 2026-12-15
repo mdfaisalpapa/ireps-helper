@@ -1335,6 +1335,26 @@ class TestIntegrationTenders(unittest.TestCase):
         self.assertIsNone(_parse_ddmmyyyy_date("not-a-date"))
         self.assertIsNone(_parse_ddmmyyyy_date(""))
 
+    def test_build_verified_facts_emits_on_progress_messages(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "bidder_docs" / "21065612").mkdir(parents=True)
+            (root / "viewNitPdf_123.md").write_text("NIT text", encoding="utf-8")
+            (root / "ireps_fin_tabulation.md").write_text("| Rank | Bidder |\n| L1 | TEST [21065612] |\n", encoding="utf-8")
+            (root / "ireps_tech_tabulation.md").write_text("| Bidder |\n| TEST [21065612] |\n", encoding="utf-8")
+            (root / "bidder_docs" / "21065612" / "84522690-UdyamCertificate.pdf").write_bytes(
+                b"%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj 2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj 3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 200 200]>>endobj\nxref\n0 4\n0000000000 65535 f \n0000000009 00000 n \n0000000058 00000 n \n0000000115 00000 n \ntrailer<</Size 4/Root 1 0 R>>\nstartxref\n178\n%%EOF"
+            )
+            progress: list[str] = []
+            out_md = checks.build_verified_facts(root, on_progress=progress.append)
+            self.assertTrue(out_md.is_file())
+            self.assertTrue(any("Loading tender inputs" in m for m in progress))
+            self.assertTrue(any("Extracting bidder documents" in m for m in progress))
+            self.assertTrue(any("84522690-UdyamCertificate.pdf" in m for m in progress))
+            self.assertTrue(any("Running deterministic NIT" in m for m in progress))
+            self.assertTrue(any("[check 1/16] NIT & eligibility (" in m for m in progress))
+            self.assertTrue(any("[check 16/16] finance & capacity risks" in m for m in progress))
+
 
 if __name__ == '__main__':
     unittest.main()
