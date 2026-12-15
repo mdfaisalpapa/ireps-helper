@@ -335,10 +335,10 @@ def _build_eligibility_subcriteria_section(root: Path, nit_text: str, tech_md: s
         "0504": ("0504", "affidavit", "annexure-a", "stamp", "notarized", "oem"),
     }
 
-    def _fmt_clause_bidders(cid: str, rule_txt: str) -> str:
+    def _clause_bidder_bullets(cid: str, rule_txt: str) -> list[str]:
         kws = clause_keywords.get(cid, (cid.lower(),))
         rule_tokens = [w.lower() for w in re.findall(r"[a-z0-9]{4,}", rule_txt or "") if w.lower() not in {"para", "clause", "with", "from", "that", "this"}]
-        parts: list[str] = []
+        bullets: list[str] = []
         for b in all_bids:
             b_notes = per_bidder.get(b) or []
             matched = [
@@ -346,30 +346,29 @@ def _build_eligibility_subcriteria_section(root: Path, nit_text: str, tech_md: s
                 if any(k in n.lower() for k in kws) or any(tok in n.lower() for tok in rule_tokens)
             ]
             if matched:
-                parts.append(f"`{b}`: " + "; ".join(matched))
+                status_txt = "; ".join(matched)
             elif b_notes:
-                parts.append(f"`{b}`: No direct {cid} flag")
+                status_txt = f"No direct {cid} flag"
             else:
-                parts.append(f"`{b}`: OK")
-        return " | ".join(parts) if parts else "-"
+                status_txt = "OK"
+            bullets.append(f"  - Bidder `{b}`: {status_txt}")
+        return bullets
 
     lines = [
-        "## 3A. Eligibility Criteria & Sub-Criteria Breakdown",
-        "",
-        "| Parent Criterion | Sub-Criteria / Scope | Extracted Rule | Bidder Status |",
-        "| :--- | :--- | :--- | :--- |",
+        "## 3A. Eligibility Criteria & Sub-Criteria Breakdown (Para 0500 & Bid Documents)",
     ]
     clauses = ext.get("clauses") or {}
-    if clauses:
-        for cid in sorted(clauses.keys()):
-            clean_rule = re.sub(r"\s+", " ", str(clauses[cid] or "")).strip()
-            lines.append(f"| **Para 0500** | Clause `{cid}` | {clean_rule} | {_fmt_clause_bidders(cid, clean_rule)} |")
+    for cid in sorted(clauses.keys()):
+        clean_rule = re.sub(r"\s+", " ", str(clauses[cid] or "")).strip()
+        lines.append(f"- **Para 0500 — Clause `{cid}`**: {clean_rule}")
+        lines.extend(_clause_bidder_bullets(cid, clean_rule))
     for r in rows:
         clean_parent = re.sub(r"\s+", " ", str(r.get("parent") or "")).strip()
         clean_sub = re.sub(r"\s+", " ", str(r.get("sub_criterion") or "")).strip()
         clean_rule = re.sub(r"\s+", " ", str(r.get("rule") or "")).strip()
         clean_bidders = re.sub(r"\s+", " ", str(r.get("bidders") or "")).strip()
-        lines.append(f"| **{clean_parent}** | {clean_sub} | {clean_rule} | {clean_bidders} |")
+        lines.append(f"- **{clean_parent}** ({clean_sub}): {clean_rule}")
+        lines.append(f"  - Bidder Summary: {clean_bidders}")
     return lines
 
 

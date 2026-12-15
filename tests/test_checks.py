@@ -1306,7 +1306,8 @@ class TestIntegrationTenders(unittest.TestCase):
             out_md = checks.build_verified_facts(root)
             md_text = out_md.read_text(encoding="utf-8")
             html_text = auditor.render_markdown_html(md_text, title="Test")
-            self.assertIn("## 3A. Eligibility Criteria & Sub-Criteria Breakdown", md_text)
+            self.assertIn("## 3A. Eligibility Criteria & Sub-Criteria Breakdown (Para 0500 & Bid Documents)", md_text)
+            self.assertIn("- **Para 0500 — Clause `0501`**:", md_text)
             self.assertIn("Eligibility Criteria &amp; Sub-Criteria Breakdown", html_text)
 
     def test_perf_cert_age_thresholds_and_missing_unreadable_dates(self) -> None:
