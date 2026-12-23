@@ -18,6 +18,7 @@ import pymupdf
 import pytesseract
 from PIL import Image
 
+from tender_audit.ireps_parser import write_parsed_ireps
 from tender_audit.logging_utils import attach_tender_log
 
 
@@ -480,6 +481,8 @@ def _build_verified_facts_impl(root: Path, on_progress: Callable[[str], None] | 
             on_progress(msg)
 
     _emit("Loading tender inputs & profile...")
+    if any((root / fn).is_file() for fn in ("ireps_fin_tabulation.html", "ireps_fin_tabulation.md", "ireps_tech_tabulation.html", "ireps_tech_tabulation.md")):
+        write_parsed_ireps(root)
     tc_path = _find_file(root, ["01_TC_Minutes_Page.md"])
     fin_path = _find_file(root, ["ireps_fin_tabulation.md"])
     nit_path = _find_file(root, [], prefix="viewNitPdf")

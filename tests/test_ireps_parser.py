@@ -1,0 +1,164 @@
+"""Tests for typed IREPS models and HTML-first ireps_parser."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+from tender_audit.ireps_parser import parse_ireps_folder, write_parsed_ireps
+from tender_audit.models import (
+    BrandDeclaration,
+    DigitalCertificate,
+    FinancialQuote,
+    ParsedIreps,
+)
+
+
+def test_parsed_ireps_roundtrip() -> None:
+    orig = ParsedIreps(
+        schema_version=1,
+        tender_dir="/tmp/t1",
+        fin_source="ireps_fin_tabulation.html",
+        tech_source="ireps_tech_tabulation.html",
+        is_group_tender=False,
+        financial_quotes=[
+            FinancialQuote(
+                bid_id="20924366",
+                bidder_name="ADINATH INDUSTRIES-DELHI",
+                rank="L1",
+                qty=100.0,
+                basic_rate=10.5,
+                discount_pct=0.0,
+                packing=0.0,
+                forwarding=0.0,
+                freight=0.0,
+                gst_pct=18.0,
+                tur=12.39,
+                group_value=None,
+                is_group=False,
+            )
+        ],
+        brand_declarations=[
+            BrandDeclaration(
+                bid_id="20924366",
+                bidder_name="ADINATH INDUSTRIES-DELHI",
+                item_code="60110569022",
+                item_type="Goods",
+                brand="Self",
+            )
+        ],
+        digital_certificates=[
+            DigitalCertificate(
+                bidder_name="ADINATH INDUSTRIES-DELHI",
+                vendor_code="1015620",
+                user_details="Name: GAURAV JAIN",
+                serial_number="BBF67A18",
+                issuer="CN=XtraTrust",
+                expiry_date="May 26, 2029",
+            )
+        ],
+    )
+    restored = ParsedIreps.from_dict(orig.to_dict())
+    assert restored == orig
+
+
+def test_parse_standard_and_group_financial_html(tmp_path: Path) -> None:
+    std_dir = tmp_path / "std"
+    std_dir.mkdir()
+    (std_dir / "ireps_fin_tabulation.html").write_text(
+        """
+        <table>
+          <tr><th>Bid ID</th><th>Rank</th><th>Qty</th><th>Basic Rate</th><th>Uncond. Discount</th><th>Packing Charges</th><th>Forwarding</th><th>Freight</th><th>GST</th><th>TUR</th></tr>
+          <tr><td>ACME CORP [111111]</td><td>L1</td><td>50</td><td>100.00</td><td>5</td><td>0</td><td>0</td><td>2.5</td><td>18</td><td>115.05</td></tr>
+        </table>
+        """,
+        encoding="utf-8",
+    )
+    std_parsed = parse_ireps_folder(std_dir)
+    assert std_parsed.is_group_tender is False
+    assert len(std_parsed.financial_quotes) == 1
+    q = std_parsed.financial_quotes[0]
+    assert q.bid_id == "111111"
+    assert q.rank == "L1"
+    assert q.basic_rate == 100.0
+    assert q.tur == 115.05
+
+    grp_dir = tmp_path / "grp"
+    grp_dir.mkdir()
+    (grp_dir / "ireps_fin_tabulation.html").write_text(
+        """
+        <table>
+          <tr><th>Bid ID</th><th>Rank</th><th>All Inclusive Value (Group)</th></tr>
+          <tr><td>HYT ENGINEERING [21066090]</td><td>L1</td><td>205854714.54</td></tr>
+        </table>
+        """,
+        encoding="utf-8",
+    )
+    grp_parsed = parse_ireps_folder(grp_dir)
+    assert grp_parsed.is_group_tender is True
+    assert len(grp_parsed.financial_quotes) == 1
+    gq = grp_parsed.financial_quotes[0]
+    assert gq.is_group is True
+    assert gq.group_value == 205854714.54
+
+    hdr_dir = tmp_path / "grp_hdr"
+    hdr_dir.mkdir()
+    (hdr_dir / "ireps_fin_tabulation.html").write_text(
+        """
+        <table>
+          <tr><td>Evaluation Criteria</td><td>Group Wise</td></tr>
+          <tr><td>HYT ENGINEERING CO-PUNE</td><td>Bid ID/ Date/Time- [21066090]/ 01/12/2026 12:27 Hrs</td><td>Rank</td></tr>
+          <tr><td>All Inclusive Value (Group) ( Rs.) 102927357.27</td><td>(L1)</td></tr>
+        </table>
+        """,
+        encoding="utf-8",
+    )
+    hdr_parsed = parse_ireps_folder(hdr_dir)
+    assert hdr_parsed.is_group_tender is True
+    assert len({q.bid_id for q in hdr_parsed.financial_quotes if q.bid_id}) == 1
+    hq = hdr_parsed.financial_quotes[0]
+    assert hq.bid_id == "21066090"
+    assert hq.bidder_name == "HYT ENGINEERING CO-PUNE"
+    assert hq.rank == "L1"
+    assert hq.group_value == 102927357.27
+
+
+def test_parse_brand_goods_vs_service_and_dsc_html(tmp_path: Path) -> None:
+    (tmp_path / "ireps_tech_tabulation.html").write_text(
+        """
+        <table>
+          <tr><td>Item101 (Goods) Make/Brand</td></tr>
+          <tr><td><table><tr><td>HYT [21066090]</td><td>OEM</td></tr></table></td></tr>
+          <tr><td>Item202 (Service) Make/Brand</td></tr>
+          <tr><td><table><tr><td>HYT [21066090]</td><td>Self</td></tr></table></td></tr>
+        </table>
+        <table>
+          <tr><th>Bidder's Name</th><th>Bidder User Details</th><th>Certificate Details</th><th>Issuer Details</th><th>Expiry Date</th></tr>
+          <tr><td>HYT [21066090] (55511) 1.2.3.4</td><td>Name: A</td><td>SERIAl NUMBER= ABC123,CN=A</td><td>CN=CA</td><td>Jun 30, 2028</td></tr>
+        </table>
+        """,
+        encoding="utf-8",
+    )
+    parsed = parse_ireps_folder(tmp_path)
+    assert len(parsed.brand_declarations) == 2
+    assert parsed.brand_declarations[0].item_type == "Goods"
+    assert parsed.brand_declarations[0].brand == "OEM"
+    assert parsed.brand_declarations[1].item_type == "Service"
+    assert parsed.brand_declarations[1].brand == "Self"
+    assert len(parsed.digital_certificates) == 1
+    assert parsed.digital_certificates[0].serial_number == "ABC123"
+
+
+def test_markdown_fallback_and_write_parsed_ireps(tmp_path: Path) -> None:
+    (tmp_path / "ireps_fin_tabulation.md").write_text(
+        "| Bid ID | Rank | Basic Rate | TUR |\n"
+        "|---|---|---|---|\n"
+        "| TEST FIRM [998877] | L1 | 250.0 | 295.0 |\n",
+        encoding="utf-8",
+    )
+    out_path = write_parsed_ireps(tmp_path)
+    assert out_path == (tmp_path / "_parsed_ireps.json").resolve()
+    data = json.loads(out_path.read_text(encoding="utf-8"))
+    assert data["fin_source"] == "ireps_fin_tabulation.md"
+    assert len(data["financial_quotes"]) == 1
+    assert data["financial_quotes"][0]["bid_id"] == "998877"
