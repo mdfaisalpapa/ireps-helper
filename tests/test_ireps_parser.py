@@ -62,6 +62,49 @@ def test_parsed_ireps_roundtrip() -> None:
     assert restored == orig
 
 
+def test_checks_consume_parsed_ireps_directly(tmp_path: Path) -> None:
+    from tender_audit.checks_bidder_docs import _check_financial_tabulation
+    from tender_audit.checks_ireps import _check_brand_offered
+
+    parsed = ParsedIreps(
+        is_group_tender=False,
+        financial_quotes=[
+            FinancialQuote(
+                bid_id="20924366",
+                bidder_name="ADINATH INDUSTRIES-DELHI",
+                rank="L1",
+                qty=100.0,
+                basic_rate=10.5,
+                freight=0.0,
+                gst_pct=18.0,
+                tur=12.39,
+                is_group=False,
+            )
+        ],
+        brand_declarations=[
+            BrandDeclaration(
+                bid_id="20924366",
+                bidder_name="ADINATH INDUSTRIES-DELHI",
+                item_code="60110569022",
+                item_type="Goods",
+                brand="Self",
+            ),
+            BrandDeclaration(
+                bid_id="20924366",
+                bidder_name="ADINATH INDUSTRIES-DELHI",
+                item_code="6528SER1",
+                item_type="Service",
+                brand="",
+            ),
+        ],
+    )
+    brand_lines = _check_brand_offered("", "", parsed_ireps=parsed)
+    assert any("All `1` bidders declared Make/Brand" in ln and "excluded `1` Service" in ln for ln in brand_lines)
+
+    fin_lines = _check_financial_tabulation(tmp_path, "", "", "", parsed_ireps=parsed)
+    assert any("20924366" in ln and "12.39" in ln for ln in fin_lines)
+
+
 def test_parse_standard_and_group_financial_html(tmp_path: Path) -> None:
     std_dir = tmp_path / "std"
     std_dir.mkdir()
@@ -109,13 +152,17 @@ def test_parse_standard_and_group_financial_html(tmp_path: Path) -> None:
           <tr><td>Evaluation Criteria</td><td>Group Wise</td></tr>
           <tr><td>HYT ENGINEERING CO-PUNE</td><td>Bid ID/ Date/Time- [21066090]/ 01/12/2026 12:27 Hrs</td><td>Rank</td></tr>
           <tr><td>All Inclusive Value (Group) ( Rs.) 102927357.27</td><td>(L1)</td></tr>
+          <tr><td>SSE/CnW/ED, SR (1.00)</td><td>1.00</td><td>Basic Rate- Rs.100.00</td></tr>
+          <tr><td>VIVENTE GLOBAL-CHENNAI</td><td>Bid ID/ Date/Time- [21065612]/ 01/12/2026 11:23 Hrs</td><td>Rank</td></tr>
+          <tr><td>All Inclusive Value (Group) ( Rs.) 2793110834.58</td><td>(L2)</td></tr>
         </table>
         """,
         encoding="utf-8",
     )
     hdr_parsed = parse_ireps_folder(hdr_dir)
     assert hdr_parsed.is_group_tender is True
-    assert len({q.bid_id for q in hdr_parsed.financial_quotes if q.bid_id}) == 1
+    assert len(hdr_parsed.financial_quotes) == 2
+    assert {q.bid_id for q in hdr_parsed.financial_quotes} == {"21066090", "21065612"}
     hq = hdr_parsed.financial_quotes[0]
     assert hq.bid_id == "21066090"
     assert hq.bidder_name == "HYT ENGINEERING CO-PUNE"

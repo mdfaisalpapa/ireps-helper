@@ -21,6 +21,7 @@ from PIL import Image
 
 from tender_audit.checks_common import _evaluate_special_eligibility, _format_multi_items, detect_tender_profile
 from tender_audit.logging_utils import get_logger
+from tender_audit.models import ParsedIreps
 
 logger = get_logger(__name__)
 
@@ -480,27 +481,57 @@ def _check_10_point_certificate(tech_md: str) -> list[str]:
     return ["- **10-Point Bidder Certificate (`ireps_tech_tabulation.md`)**: **⚠️ NON-STANDARD CONFIRMATION** — 'All the bidders confirmed and certified' line missing; verify per-bidder compliance manually"]
 
 
-def _check_brand_offered(nit_text: str, tech_md: str) -> list[str]:
+def _check_brand_offered(nit_text: str, tech_md: str, parsed_ireps: ParsedIreps | None = None) -> list[str]:
     """Extract Make/Brand offered per bidder from tech tabulation and compare with NIT Make/Brand if specified."""
     out: list[str] = []
     plain_nit = _clean_nit_text(nit_text).replace("**", "") if nit_text else ""
     m_nit_brand = re.search(r"(?:Approved\s*Makes?|Make\s*/\s*Brand|Brand\s*Name)\s*[:|\-]\s*([^\n|]{3,120})", plain_nit, re.I)
     nit_brand = m_nit_brand.group(1).strip() if m_nit_brand else ""
 
-    if not tech_md or "| Make Brand" not in tech_md:
-        return [f"- **Make / Brand Offered**: NIT Brand=`{nit_brand or 'Not restricted (RDSO/Spec)'}`; `Make Brand` table not found in `ireps_tech_tabulation.md`"]
-
-    after = tech_md.split("| Make Brand", 1)[1]
-    block = re.split(r"\n\s*\|\s*(?:PO to be placed|GST Jurisdictional|Industry and Ownership)\b", after, maxsplit=1, flags=re.I)[0]
     bidder_brands: dict[str, list[str]] = {}
     bidder_short: dict[str, str] = {}
     blank_by_bidder: dict[str, list[str]] = {}
     mismatches: list[str] = []
     seen_mismatches: set[tuple[str, str]] = set()
     service_items: list[str] = []
+    goods_items_seen: set[str] = set()
+
+    if parsed_ireps is not None and parsed_ireps.brand_declarations:
+        for decl in parsed_ireps.brand_declarations:
+            item_code = (decl.item_code or "").strip()
+            kind = (decl.item_type or "").strip().lower()
+            if kind == "service":
+                if item_code and item_code not in service_items:
+                    service_items.append(item_code)
+                continue
+            if kind == "goods" and item_code:
+                goods_items_seen.add(item_code)
+            firm = re.sub(r"\s+", " ", f"{decl.bidder_name} [{decl.bid_id}]").strip()
+            br = (decl.brand or "").strip()
+            short = firm.split("[")[0].split("-")[0].strip()
+            bidder_short[firm] = short
+            vals = bidder_brands.setdefault(firm, [])
+            if br.upper() in ("", "NIL", "N/A", "NA", "-"):
+                item_list = blank_by_bidder.setdefault(firm, [])
+                if item_code and item_code not in item_list:
+                    item_list.append(item_code)
+            else:
+                if br not in vals:
+                    vals.append(br)
+                if nit_brand and br.upper() != "SELF" and br.lower() not in nit_brand.lower():
+                    key = (firm, br.lower())
+                    if key not in seen_mismatches:
+                        seen_mismatches.add(key)
+                        mismatches.append(f"`{firm}` offered `{br}` (NIT specifies `{nit_brand}`)")
+        block = ""
+    else:
+        if not tech_md or "| Make Brand" not in tech_md:
+            return [f"- **Make / Brand Offered**: NIT Brand=`{nit_brand or 'Not restricted (RDSO/Spec)'}`; `Make Brand` table not found in `ireps_tech_tabulation.md`"]
+        after = tech_md.split("| Make Brand", 1)[1]
+        block = re.split(r"\n\s*\|\s*(?:PO to be placed|GST Jurisdictional|Industry and Ownership)\b", after, maxsplit=1, flags=re.I)[0]
+
     current_item = ""
     current_kind = ""
-    goods_items_seen: set[str] = set()
 
     for raw_line in block.splitlines():
         line = raw_line.strip()

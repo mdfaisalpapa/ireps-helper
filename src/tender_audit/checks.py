@@ -18,7 +18,7 @@ import pymupdf
 import pytesseract
 from PIL import Image
 
-from tender_audit.ireps_parser import write_parsed_ireps
+from tender_audit.ireps_parser import parse_ireps_folder, write_parsed_ireps
 from tender_audit.logging_utils import attach_tender_log
 
 
@@ -481,8 +481,10 @@ def _build_verified_facts_impl(root: Path, on_progress: Callable[[str], None] | 
             on_progress(msg)
 
     _emit("Loading tender inputs & profile...")
+    parsed_ireps = None
     if any((root / fn).is_file() for fn in ("ireps_fin_tabulation.html", "ireps_fin_tabulation.md", "ireps_tech_tabulation.html", "ireps_tech_tabulation.md")):
-        write_parsed_ireps(root)
+        parsed_ireps = parse_ireps_folder(root)
+        write_parsed_ireps(root, parsed=parsed_ireps)
     tc_path = _find_file(root, ["01_TC_Minutes_Page.md"])
     fin_path = _find_file(root, ["ireps_fin_tabulation.md"])
     nit_path = _find_file(root, [], prefix="viewNitPdf")
@@ -556,7 +558,7 @@ def _build_verified_facts_impl(root: Path, on_progress: Callable[[str], None] | 
         ("10-point certificate", tech_label, lambda: _check_10_point_certificate(tech_md)),
         ("FOR delivery", f"{nit_label}, {tech_label}", lambda: _check_for_delivery(nit_text, tech_md, root)),
         ("delivery schedule compliance", f"{nit_label}, {tech_label}, {fin_label}", lambda: _check_delivery_schedule_compliance(nit_text, tech_md, root, fin_text=fin_text, qty_lines=qty_lines)),
-        ("brand offered", f"{nit_label}, {tech_label}", lambda: _check_brand_offered(nit_text, tech_md)),
+        ("brand offered", f"{nit_label}, {tech_label}", lambda: _check_brand_offered(nit_text, tech_md, parsed_ireps=parsed_ireps)),
         ("payment terms", f"{nit_label}, {tech_label}, {tc_label}", lambda: _check_payment_terms(nit_text, tech_md, tc_text, root=root)),
         ("inspection clauses", f"{nit_label}, {tech_label}", lambda: _check_inspection_clauses(nit_text, tech_md, root)),
         ("guarantee & warranty", f"{nit_label}, {tech_label}", lambda: _check_guarantee_warranty(nit_text, tech_md, root)),
@@ -618,7 +620,7 @@ def _build_verified_facts_impl(root: Path, on_progress: Callable[[str], None] | 
         *_build_tender_overview(root, fin_text, raw_nit_text, eo_text, profile_info=profile_info),
         "",
         f"## 1. Source: {fin_html_link}{fin_ireps_link} · {tech_html_link} & Evaluated Bidder Docs ({bdocs_hdr_link})",
-        *_check_financial_tabulation(root, fin_text, tech_md, nit_text),
+        *_check_financial_tabulation(root, fin_text, tech_md, nit_text, parsed_ireps=parsed_ireps),
         *_check_bid_rigging(root, fin_text, tech_md),
         "",
         f"## 2. Source: eOffice File, Notings & Quantity Review ({eo_hdr_str})",

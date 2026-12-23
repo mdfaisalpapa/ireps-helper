@@ -150,15 +150,14 @@ def _parse_fin_tables(tables: list[list[list[str]]]) -> tuple[bool, list[Financi
                             is_group=True,
                         )
                     )
-                col_map = _map_fin_columns(row)
-                for data_row in tbl[idx + 1 :]:
-                    q = _row_to_quote(data_row, col_map, is_group=True)
-                    if q is not None:
-                        if not q.bid_id and cur_bid_id:
-                            q.bid_id = cur_bid_id
-                        if not q.bidder_name and cur_bidder_name:
-                            q.bidder_name = cur_bidder_name
-                        quotes.append(q)
+                else:
+                    col_map = _map_fin_columns(row)
+                    for data_row in tbl[idx + 1 :]:
+                        q = _row_to_quote(data_row, col_map, is_group=True)
+                        if q is not None:
+                            quotes.append(q)
+                    matched_header = True
+                    break
                 matched_header = True
             if any("basic rate" in c for c in low_cells) and any("rank" in c for c in low_cells):
                 col_map = _map_fin_columns(row)
@@ -422,10 +421,10 @@ def parse_ireps_folder(folder: Path) -> ParsedIreps:
     return result
 
 
-def write_parsed_ireps(folder: Path) -> Path:
+def write_parsed_ireps(folder: Path, parsed: ParsedIreps | None = None) -> Path:
     """Parse IREPS tabulations in folder and write <folder>/_parsed_ireps.json."""
     root = Path(folder).expanduser().resolve()
-    parsed = parse_ireps_folder(root)
+    data = parsed if parsed is not None else parse_ireps_folder(root)
     out_path = root / "_parsed_ireps.json"
-    out_path.write_text(json.dumps(parsed.to_dict(), indent=2), encoding="utf-8")
+    out_path.write_text(json.dumps(data.to_dict(), indent=2), encoding="utf-8")
     return out_path

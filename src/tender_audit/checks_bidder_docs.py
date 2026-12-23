@@ -20,6 +20,7 @@ import pytesseract
 from PIL import Image
 
 from tender_audit.checks_common import _evaluate_special_eligibility, _format_multi_items, detect_tender_profile
+from tender_audit.models import ParsedIreps
 
 _logger = logging.getLogger(__name__)
 
@@ -232,7 +233,13 @@ def _check_bidder_docs(root: Path, fin_text: str, nit_text: str) -> list[str]:
     return out
 
 
-def _check_financial_tabulation(root: Path, fin_text: str, tech_md: str = "", nit_text: str = "") -> list[str]:
+def _check_financial_tabulation(
+    root: Path,
+    fin_text: str,
+    tech_md: str = "",
+    nit_text: str = "",
+    parsed_ireps: ParsedIreps | None = None,
+) -> list[str]:
     out: list[str] = []
     row_re = re.compile(
         r"\|\s*([^|/]+?)\s*/\s*\(\s*(L\d+)\s*\)\s*/\s*\[(\d+)\][^|]*\|\s*([\d.]+)\s*\|\s*"
@@ -243,16 +250,37 @@ def _check_financial_tabulation(root: Path, fin_text: str, tech_md: str = "", ni
     )
     bidder_summary: dict[str, dict] = defaultdict(lambda: {"name": "", "ranks": set(), "turs": set(), "freights": set(), "basic": None, "gst": None})
 
-    for m in row_re.finditer(fin_text):
-        name, rank, bid_id = m.group(1).strip(), m.group(2), m.group(3)
-        basic, freight, gst, tur = float(m.group(5)), float(m.group(9)), float(m.group(10)), float(m.group(11))
-        b = bidder_summary[bid_id]
-        b["name"] = name
-        b["ranks"].add(rank)
-        b["turs"].add(tur)
-        b["freights"].add(freight)
-        b["basic"] = basic
-        b["gst"] = gst
+    if parsed_ireps is not None and parsed_ireps.financial_quotes:
+        for q in parsed_ireps.financial_quotes:
+            if not q.bid_id:
+                continue
+            val = q.group_value if (q.is_group and q.group_value is not None) else q.tur
+            if val is None:
+                continue
+            b = bidder_summary[q.bid_id]
+            if q.bidder_name:
+                b["name"] = q.bidder_name
+            if q.rank:
+                b["ranks"].add(q.rank)
+            b["turs"].add(val)
+            if q.freight is not None:
+                b["freights"].add(q.freight)
+            if q.basic_rate is not None:
+                b["basic"] = q.basic_rate
+            if q.gst_pct is not None:
+                b["gst"] = q.gst_pct
+
+    if not bidder_summary:
+        for m in row_re.finditer(fin_text):
+            name, rank, bid_id = m.group(1).strip(), m.group(2), m.group(3)
+            basic, freight, gst, tur = float(m.group(5)), float(m.group(9)), float(m.group(10)), float(m.group(11))
+            b = bidder_summary[bid_id]
+            b["name"] = name
+            b["ranks"].add(rank)
+            b["turs"].add(tur)
+            b["freights"].add(freight)
+            b["basic"] = basic
+            b["gst"] = gst
 
     if not bidder_summary:
         grp_re = re.compile(
