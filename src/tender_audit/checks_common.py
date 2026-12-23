@@ -6,6 +6,7 @@ import difflib
 import logging
 import os
 import re
+import tempfile
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
@@ -238,24 +239,36 @@ def _extract_pdf_cached(
     cache_dir.mkdir(parents=True, exist_ok=True)
     fname = f"{bid_id}_{pdf_path.stem}.md"
     cached = cache_dir / fname
+    pdf_mtime_ns = pdf_path.stat().st_mtime_ns if pdf_path.is_file() else None
     for cand in (cached, *(d / fname for d in alt_cache_dirs)):
-        if cand.is_file():
-            c_txt = cand.read_text(encoding="utf-8", errors="replace")
-            if _OCR_DONE_MARKER in c_txt:
+        if not cand.is_file():
+            continue
+        c_stat = cand.stat()
+        if pdf_mtime_ns is not None and c_stat.st_mtime_ns < pdf_mtime_ns:
+            continue
+        c_txt = cand.read_text(encoding="utf-8", errors="replace")
+        if _OCR_DONE_MARKER in c_txt:
+            return c_txt
+        if c_stat.st_size > 200:
+            pages = re.split(r"<!--\s*Page\s+\d+\s*-->", c_txt)[1:] or [c_txt]
+            needs_reocr = any(
+                ("IREPS-CRIS" in p or "Signature Not" in p) and len(_IREPS_SIG_RE.sub("", p).strip()) < 50
+                for p in pages
+            )
+            if not needs_reocr and len(_IREPS_SIG_RE.sub("", c_txt).strip()) >= 50:
                 return c_txt
-            if cand.stat().st_size > 200:
-                pages = re.split(r"<!--\s*Page\s+\d+\s*-->", c_txt)[1:] or [c_txt]
-                needs_reocr = any(
-                    ("IREPS-CRIS" in p or "Signature Not" in p) and len(_IREPS_SIG_RE.sub("", p).strip()) < 50
-                    for p in pages
-                )
-                if not needs_reocr and len(_IREPS_SIG_RE.sub("", c_txt).strip()) >= 50:
-                    return c_txt
 
     doc = pymupdf.open(pdf_path)
     n_pages = len(doc)
+    def _ocr_single(img: Image.Image) -> tuple[str, Exception | None]:
+        try:
+            return (pytesseract.image_to_string(img) or "").strip(), None
+        except (OSError, RuntimeError, ValueError) as exc:
+            return "", exc
+
     page_texts: dict[int, str] = {}
     ocr_indices: list[int] = []
+    ocr_errors = 0
     try:
         for i, page in enumerate(doc):
             t = (page.get_text("text") or "").strip()
@@ -271,9 +284,19 @@ def _extract_pdf_cached(
                 on_progress(f"OCR {pdf_path.name} ({len(ocr_indices)}/{n_pages} scanned pages, {workers}w)...")
             if workers == 1:
                 for idx in ocr_indices:
-                    pix = doc[idx].get_pixmap(dpi=200)
-                    img = Image.frombytes("RGBA" if pix.alpha else "RGB", [pix.width, pix.height], pix.samples)
-                    page_texts[idx] = (pytesseract.image_to_string(img) or "").strip()
+                    try:
+                        pix = doc[idx].get_pixmap(dpi=200)
+                        img = Image.frombytes("RGBA" if pix.alpha else "RGB", [pix.width, pix.height], pix.samples)
+                    except (OSError, RuntimeError, ValueError) as exc:
+                        _logger.warning("Render failed for %s page %d: %s", pdf_path.name, idx + 1, exc)
+                        page_texts[idx] = ""
+                        ocr_errors += 1
+                        continue
+                    txt, err = _ocr_single(img)
+                    if err is not None:
+                        _logger.warning("OCR failed for %s page %d: %s", pdf_path.name, idx + 1, err)
+                        ocr_errors += 1
+                    page_texts[idx] = txt
             else:
                 batch_size = workers * 2
                 with ThreadPoolExecutor(max_workers=workers) as pool:
@@ -283,16 +306,42 @@ def _extract_pdf_cached(
                         batch = ocr_indices[start : start + batch_size]
                         imgs: list[tuple[int, Image.Image]] = []
                         for idx in batch:
-                            pix = doc[idx].get_pixmap(dpi=200)
-                            img = Image.frombytes("RGBA" if pix.alpha else "RGB", [pix.width, pix.height], pix.samples)
-                            imgs.append((idx, img))
-                        for idx, txt in zip(batch, pool.map(lambda pair: (pytesseract.image_to_string(pair[1]) or "").strip(), imgs), strict=True):
-                            page_texts[idx] = txt
+                            try:
+                                pix = doc[idx].get_pixmap(dpi=200)
+                                img = Image.frombytes("RGBA" if pix.alpha else "RGB", [pix.width, pix.height], pix.samples)
+                                imgs.append((idx, img))
+                            except (OSError, RuntimeError, ValueError) as exc:
+                                _logger.warning("Render failed for %s page %d: %s", pdf_path.name, idx + 1, exc)
+                                page_texts[idx] = ""
+                                ocr_errors += 1
+                        if imgs:
+                            for (idx, _img), (txt, err) in zip(imgs, pool.map(lambda pair: _ocr_single(pair[1]), imgs), strict=True):
+                                if err is not None:
+                                    _logger.warning("OCR failed for %s page %d: %s", pdf_path.name, idx + 1, err)
+                                    ocr_errors += 1
+                                page_texts[idx] = txt
     finally:
         doc.close()
     parts = [f"<!-- Page {i + 1} -->\n{page_texts.get(i, '')}" for i in range(n_pages)]
-    text = "\n\n".join(parts) + f"\n{_OCR_DONE_MARKER}\n"
-    cached.write_text(text, encoding="utf-8")
+    marker = f"\n{_OCR_DONE_MARKER}\n" if ocr_errors == 0 else "\n"
+    text = "\n\n".join(parts) + marker
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=cache_dir,
+            prefix=f".{cached.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as fh:
+            tmp_path = Path(fh.name)
+            fh.write(text)
+        os.replace(tmp_path, cached)
+    except BaseException:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+        raise
     return text
 
 

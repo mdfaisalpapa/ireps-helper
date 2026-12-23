@@ -14,7 +14,25 @@ from typing import Any
 
 import pymupdf
 
-from tender_audit.checks_common import _evaluate_special_eligibility, _format_multi_items, detect_tender_profile
+from tender_audit.checks_bidder_docs import (
+    _attached_dev_msgs,
+    _best_uvam_md,
+    _extract_bidder_docs_map,
+    _resolve_uvam_status_by_bid_id,
+)
+from tender_audit.checks_common import (
+    _clean_nit_text,
+    _core_firm_tokens,
+    _evaluate_special_eligibility,
+    _extract_nit_clauses,
+    _find_common_docs_dir,
+    _find_eoffice_correspondence_pdf,
+    _find_file,
+    _format_multi_items,
+    _parse_num,
+    _read,
+    detect_tender_profile,
+)
 from tender_audit.logging_utils import get_logger
 from tender_audit.models import ParsedIreps
 
@@ -198,24 +216,6 @@ def _extract_bidder_deviations(tech_md: str, include_non_substantive: bool = Fal
                 )
     return out
 
-
-from tender_audit.checks_common import (
-    _clean_nit_text,
-    _core_firm_tokens,
-    _extract_nit_clauses,
-    _find_common_docs_dir,
-    _find_eoffice_correspondence_pdf,
-    _find_file,
-    _parse_num,
-    _read,
-)
-
-from tender_audit.checks_bidder_docs import (
-    _attached_dev_msgs,
-    _best_uvam_md,
-    _extract_bidder_docs_map,
-    _resolve_uvam_status_by_bid_id,
-)
 
 def _analyse_delivery_schedule(
     plain_nit: str,
@@ -1924,6 +1924,7 @@ def _check_supplier_class_and_local_content(
     tech_md: str,
     root: Path | None = None,
     fin_text: str = "",
+    docs_map: dict[str, dict[str, Any]] | None = None,
 ) -> list[str]:
     """Verify supplier class restrictions (MII Class-I, MSE Reserved) and local content % compliance."""
     if not nit_text and not tech_md:
@@ -1996,7 +1997,8 @@ def _check_supplier_class_and_local_content(
                             lc_pct_map[firm] = val
 
     # 3. Evaluate each bidder against MII Class-I / Local Content rules (cross-checking uploaded PDFs)
-    docs_map = _extract_bidder_docs_map(root, fin_text, nit_text)
+    if docs_map is None:
+        docs_map = _extract_bidder_docs_map(root, fin_text, nit_text)
     all_firms = sorted(set(lc_decl_complied) | set(lc_pct_map))
     if all_firms:
         deviations: list[str] = []

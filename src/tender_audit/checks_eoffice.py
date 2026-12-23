@@ -17,7 +17,20 @@ import pymupdf
 import pytesseract
 from PIL import Image
 
-from tender_audit.checks_common import _format_multi_items
+from tender_audit.checks_bidder_docs import (
+    _best_uvam_md,
+    _resolve_uvam_status_by_bid_id,
+)
+from tender_audit.checks_common import (
+    _clean_nit_text,
+    _extract_nit_pl,
+    _find_eoffice_correspondence_pdf,
+    _find_file,
+    _fmt_rate,
+    _format_multi_items,
+    _parse_num,
+    _read,
+)
 from tender_audit.logging_utils import get_logger
 
 logger = get_logger(__name__)
@@ -49,20 +62,6 @@ def _compute_sr_security_deposit(contract_value: float) -> dict[str, Any]:
     }
 
 
-from tender_audit.checks_common import (
-    _clean_nit_text,
-    _extract_nit_pl,
-    _find_eoffice_correspondence_pdf,
-    _find_file,
-    _fmt_rate,
-    _parse_num,
-    _read,
-)
-
-from tender_audit.checks_bidder_docs import (
-    _best_uvam_md,
-    _resolve_uvam_status_by_bid_id,
-)
 
 def _fetch_ireps_po_and_mas_text(
     root: Path,

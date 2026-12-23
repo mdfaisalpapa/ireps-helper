@@ -17,10 +17,63 @@ from urllib.parse import urlparse
 
 import pymupdf
 
-from tender_audit.checks_common import _evaluate_special_eligibility, _format_multi_items, detect_tender_profile
+from tender_audit.checks_common import (
+    _BIDDER_DOC_KEYWORDS,
+    _IREPS_SIG_RE,
+    _LC_DOC_SUBSTRS,
+    _OFFICIAL_UDYAM_HOSTS,
+    _clean_nit_text,
+    _evaluate_special_eligibility,
+    _extract_pdf_cached,
+    _extract_udin,
+    _firm_name_matches,
+    _fmt_rate,
+    _format_multi_items,
+    _ireps_doc_url_map,
+    _ocr_pdf_rapidocr,
+    _parse_num,
+    _read,
+    detect_tender_profile,
+)
 from tender_audit.models import ParsedIreps
 
 _logger = logging.getLogger(__name__)
+
+_DED_LC_SUBSTRS = ("local", "makeinindia", "-lc", "_lc", "self_decla", "delcer", "cacert")
+
+
+def _extract_lc_doc_fields(pdf_name: str, txt: str) -> tuple[bool, int | None, str | None]:
+    """Extract (is_dedicated_lc_doc, lc_pct, udin) from a local-content candidate PDF."""
+    low_name = pdf_name.lower()
+    is_ded_lc = any(k in low_name for k in _DED_LC_SUBSTRS)
+    pct_num = _extract_lc_pct(txt, is_ded_lc=is_ded_lc)
+    return is_ded_lc, pct_num, _extract_udin(txt)
+
+
+def _parse_lc_cert_date(txt: str, *, line_anchored: bool = True) -> tuple[datetime | None, str]:
+    """Parse a local-content certificate date string and datetime if present."""
+    pat = r"(?m)^\s*Dated?[:\s-]+(\d{2}[./-]\d{2}[./-]\d{4})" if line_anchored else r"Dated?[:\s-]*(\d{2}[./-]\d{2}[./-]\d{4})"
+    m_dt = re.search(pat, txt, re.I)
+    if m_dt:
+        raw_dt = m_dt.group(1)
+        try:
+            return datetime.strptime(re.sub(r"[.-]", "/", raw_dt), "%d/%m/%Y"), raw_dt
+        except ValueError:
+            return None, raw_dt
+    if not line_anchored:
+        return None, ""
+    m_dt2 = re.search(
+        r"(?m)^\s*Dated?[:\s-]+(?:this\s+)?(\d{1,2})(?:st|nd|rd|th)?\s+(?:day\s+of\s+)?(Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:tember)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?),?\s+(\d{4})",
+        txt,
+        re.I,
+    )
+    if m_dt2:
+        raw_dt = f"{m_dt2.group(1)} {m_dt2.group(2)[:3]} {m_dt2.group(3)}"
+        try:
+            return datetime.strptime(raw_dt, "%d %b %Y"), raw_dt
+        except ValueError:
+            return None, raw_dt
+    return None, ""
 
 
 def _extract_lc_pct(txt: str, is_ded_lc: bool = False) -> int | None:
@@ -48,22 +101,6 @@ def _extract_lc_pct(txt: str, is_ded_lc: bool = False) -> int | None:
             return pct_num
     return None
 
-
-from tender_audit.checks_common import (
-    _BIDDER_DOC_KEYWORDS,
-    _IREPS_SIG_RE,
-    _LC_DOC_SUBSTRS,
-    _OFFICIAL_UDYAM_HOSTS,
-    _clean_nit_text,
-    _extract_pdf_cached,
-    _extract_udin,
-    _firm_name_matches,
-    _fmt_rate,
-    _ireps_doc_url_map,
-    _ocr_pdf_rapidocr,
-    _parse_num,
-    _read,
-)
 
 def _attached_dev_msgs(root: Path | None, tech_md: str, category: str) -> list[str]:
     """Format attached-PDF deviations for a given category with firm name and clickable link."""
@@ -168,26 +205,21 @@ def _check_bidder_docs(root: Path, fin_text: str, nit_text: str) -> list[str]:
         for pdf in sorted(bdir.glob("*.pdf")):
             if not _BIDDER_DOC_KEYWORDS.search(pdf.name) or pdf.stat().st_size > 10_000_000:
                 continue
-            txt = _extract_pdf_cached(pdf, cache_dir, bid_id)
+            txt = _extract_pdf_cached(
+                pdf,
+                cache_dir,
+                bid_id,
+                alt_cache_dirs=(root / "_extracted" / "bidder_docs_cache",),
+            )
             if any(k in pdf.name.lower() for k in _LC_DOC_SUBSTRS):
-                is_ded_lc = any(
-                    k in pdf.name.lower()
-                    for k in ("local", "makeinindia", "-lc", "_lc", "self_decla", "delcer", "cacert")
-                )
-                pct_num = _extract_lc_pct(txt, is_ded_lc=is_ded_lc)
+                is_ded_lc, pct_num, found_udin = _extract_lc_doc_fields(pdf.name, txt)
                 if pct_num is not None and (lc_pct == "?" or is_ded_lc):
                     lc_pct = f"{pct_num}%"
-                found_udin = _extract_udin(txt)
                 if found_udin and udin == "?":
                     udin = found_udin
-                m_dt = re.search(r"Dated?[:\s-]*(\d{2}[./-]\d{2}[./-]\d{4})", txt, re.I)
-                if m_dt and closing_dt:
-                    try:
-                        cert_dt = datetime.strptime(re.sub(r"[.-]", "/", m_dt.group(1)), "%d/%m/%Y")
-                        if cert_dt > closing_dt:
-                            lc_date_note = f" ⚠️ Post-opening cert `{m_dt.group(1)}`"
-                    except ValueError:
-                        pass
+                cert_dt, raw_dt = _parse_lc_cert_date(txt, line_anchored=False)
+                if cert_dt is not None and closing_dt and cert_dt > closing_dt:
+                    lc_date_note = f" ⚠️ Post-opening cert `{raw_dt}`"
             if "udyam" in pdf.name.lower() or "msme" in pdf.name.lower():
                 txt_no_hdr = re.sub(
                     r"(?:Ministry\s+of\s+)?(?:MICRO|WOCRO)[,\s]+SMALL\s+(?:and|&|4)\s+MEDIUM\s+ENTERPRISES",
@@ -1169,7 +1201,13 @@ def _extract_bidder_docs_map(
             is_ind_hint = any(h and h in pdf.name.lower() for h in b_hints)
             if on_progress:
                 on_progress(f"Reading bidder {bid_id} [{idx}/{len(cand_pdfs)}]: {pdf.name}")
-            txt = _extract_pdf_cached(pdf, cache_dir, bid_id)
+            txt = _extract_pdf_cached(
+                pdf,
+                cache_dir,
+                bid_id,
+                alt_cache_dirs=(root / "_extracted" / "bidder_docs_cache",),
+                on_progress=on_progress,
+            )
             fn_emd_low = pdf.name.lower()
             if ("emd" in fn_emd_low or "receipt" in fn_emd_low) and not any(
                 k in fn_emd_low for k in ("declaration", "exemption")
@@ -1203,15 +1241,10 @@ def _extract_bidder_docs_map(
                         if cand_sts:
                             emd_status = cand_sts
             if any(k in pdf.name.lower() for k in _LC_DOC_SUBSTRS):
-                is_ded_lc = any(
-                    k in pdf.name.lower()
-                    for k in ("local", "makeinindia", "-lc", "_lc", "self_decla", "delcer", "cacert")
-                )
-                pct_num = _extract_lc_pct(txt, is_ded_lc=is_ded_lc)
+                is_ded_lc, pct_num, found_udin = _extract_lc_doc_fields(pdf.name, txt)
                 m_pct = pct_num is not None
                 if pct_num is not None and (lc_pct == "?" or is_ded_lc):
                     lc_pct = f"{pct_num}%"
-                found_udin = _extract_udin(txt)
                 if found_udin and udin == "?":
                     udin = found_udin
                     lc_src_pdf = pdf
@@ -1224,27 +1257,7 @@ def _extract_bidder_docs_map(
                     lc_src_pdf = pdf
                     lc_src_txt = txt
                 if pdf == lc_src_pdf and (closing_dt or pub_dt):
-                    cert_dt = None
-                    raw_dt = ""
-                    m_dt = re.search(r"(?m)^\s*Dated?[:\s-]+(\d{2}[./-]\d{2}[./-]\d{4})", txt, re.I)
-                    if m_dt:
-                        raw_dt = m_dt.group(1)
-                        try:
-                            cert_dt = datetime.strptime(re.sub(r"[.-]", "/", raw_dt), "%d/%m/%Y")
-                        except ValueError:
-                            cert_dt = None
-                    else:
-                        m_dt2 = re.search(
-                            r"(?m)^\s*Dated?[:\s-]+(?:this\s+)?(\d{1,2})(?:st|nd|rd|th)?\s+(?:day\s+of\s+)?(Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:tember)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?),?\s+(\d{4})",
-                            txt,
-                            re.I,
-                        )
-                        if m_dt2:
-                            raw_dt = f"{m_dt2.group(1)} {m_dt2.group(2)[:3]} {m_dt2.group(3)}"
-                            try:
-                                cert_dt = datetime.strptime(raw_dt, "%d %b %Y")
-                            except ValueError:
-                                cert_dt = None
+                    cert_dt, raw_dt = _parse_lc_cert_date(txt, line_anchored=True)
                     if cert_dt is not None:
                         if closing_dt and cert_dt > closing_dt:
                             lc_date_note = f" ⚠️ Post-opening `{raw_dt}`"
@@ -1808,7 +1821,12 @@ def _scan_attached_commercial_deviations(root: Path) -> dict[str, list[tuple[str
         for p in sorted(bdir.glob("*.pdf")):
             if skip_pat.search(p.name) or not comm_hint.search(p.name) or p.stat().st_size > 5_000_000:
                 continue
-            txt = _extract_pdf_cached(p, cache_dir, bid_id)
+            txt = _extract_pdf_cached(
+                p,
+                cache_dir,
+                bid_id,
+                alt_cache_dirs=(root / "_extracted" / "bidder_docs_cache",),
+            )
             pg = 1
             for line in txt.splitlines():
                 m_pg = re.match(r"<!--\s*Page\s+(\d+)\s*-->", line)

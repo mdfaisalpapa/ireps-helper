@@ -308,3 +308,114 @@ def test_build_eligibility_subcriteria_section_uses_passed_elig_res(tmp_path: Pa
         elig_res={"clauses": [], "bidders": [], "matrix": []},
     )
     assert isinstance(out, list)
+
+
+def test_extract_pdf_cached_invalidates_stale_mtime(tmp_path: Path, monkeypatch) -> None:
+    import os
+
+    import pymupdf
+    import tender_audit.checks_common as cc
+
+    cache_dir = tmp_path / "_extracted_bidder"
+    cache_dir.mkdir()
+    pdf_path = tmp_path / "stale.pdf"
+    doc = pymupdf.open()
+    doc.new_page(width=100, height=100)
+    doc.save(pdf_path)
+    doc.close()
+
+    cached = cache_dir / "20924104_stale.md"
+    cached.write_text(f"<!-- Page 1 -->\nOld cached text\n{cc._OCR_DONE_MARKER}\n", encoding="utf-8")
+    os.utime(cached, (1000, 1000))
+    os.utime(pdf_path, (2000, 2000))
+
+    monkeypatch.setattr(cc.pytesseract, "image_to_string", lambda _img: "Fresh OCR text")
+    out = cc._extract_pdf_cached(pdf_path, cache_dir, "20924104")
+    assert "Fresh OCR text" in out
+    assert "Old cached text" not in out
+    assert cc._OCR_DONE_MARKER in out
+
+
+def test_extract_pdf_cached_omits_marker_on_ocr_error(tmp_path: Path, monkeypatch) -> None:
+    import threading
+
+    import pymupdf
+    import tender_audit.checks_common as cc
+
+    cache_dir = tmp_path / "_extracted_bidder"
+    pdf_path = tmp_path / "partial_fail.pdf"
+    doc = pymupdf.open()
+    doc.new_page(width=100, height=100)
+    doc.new_page(width=100, height=100)
+    doc.save(pdf_path)
+    doc.close()
+
+    lock = threading.Lock()
+    calls = 0
+
+    def _flaky_ocr(_img):
+        nonlocal calls
+        with lock:
+            calls += 1
+            if calls == 1:
+                raise RuntimeError("tesseract failed")
+        return "Page two text"
+
+    monkeypatch.setattr(cc.pytesseract, "image_to_string", _flaky_ocr)
+    out = cc._extract_pdf_cached(pdf_path, cache_dir, "20924105")
+    assert "Page two text" in out
+    assert cc._OCR_DONE_MARKER not in out
+    cached_txt = (cache_dir / "20924105_partial_fail.md").read_text(encoding="utf-8")
+    assert cc._OCR_DONE_MARKER not in cached_txt
+
+
+def test_extract_pdf_cached_atomic_write_cleans_tmp_on_error(tmp_path: Path, monkeypatch) -> None:
+    import os
+
+    import pymupdf
+    import pytest
+    import tender_audit.checks_common as cc
+
+    cache_dir = tmp_path / "_extracted_bidder"
+    cache_dir.mkdir()
+    pdf_path = tmp_path / "atomic.pdf"
+    doc = pymupdf.open()
+    doc.new_page(width=100, height=100)
+    doc.save(pdf_path)
+    doc.close()
+
+    cached = cache_dir / "20924106_atomic.md"
+    cached.write_text("Existing content", encoding="utf-8")
+    os.utime(cached, (1000, 1000))
+    os.utime(pdf_path, (2000, 2000))
+
+    def _fail_replace(_src, _dst):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(cc.pytesseract, "image_to_string", lambda _img: "New OCR text")
+    monkeypatch.setattr(cc.os, "replace", _fail_replace)
+    with pytest.raises(OSError, match="disk full"):
+        cc._extract_pdf_cached(pdf_path, cache_dir, "20924106")
+    assert cached.read_text(encoding="utf-8") == "Existing content"
+    assert list(cache_dir.glob("*.tmp")) == []
+
+
+def test_extract_lc_doc_fields_and_parse_cert_date() -> None:
+    from datetime import datetime
+
+    from tender_audit.checks_bidder_docs import _extract_lc_doc_fields, _parse_lc_cert_date
+
+    is_ded, pct, udin = _extract_lc_doc_fields("Local_Content_Decl.pdf", "Local content is 85% UDIN: 26123456ABCDEF1234")
+    assert is_ded is True
+    assert pct == 85
+    assert udin == "26123456ABCDEF1234"
+
+    is_ded2, pct2, _ = _extract_lc_doc_fields("general_note.pdf", "80%")
+    assert is_ded2 is False
+    assert pct2 is None
+
+    assert _parse_lc_cert_date("Dated: 12.08.2026", line_anchored=True) == (datetime(2026, 8, 12), "12.08.2026")
+    assert _parse_lc_cert_date("Ref Note Date-05-09-2026", line_anchored=True) == (None, "")
+    assert _parse_lc_cert_date("Ref Note Date-05-09-2026", line_anchored=False) == (datetime(2026, 9, 5), "05-09-2026")
+    assert _parse_lc_cert_date("Intro\nDated: this 15th day of August, 2026", line_anchored=True) == (datetime(2026, 8, 15), "15 Aug 2026")
+    assert _parse_lc_cert_date("Dated: 32.13.2026", line_anchored=True) == (None, "32.13.2026")
