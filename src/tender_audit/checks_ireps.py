@@ -31,6 +31,7 @@ from tender_audit.checks_common import (
     _format_multi_items,
     _parse_num,
     _read,
+    _scan_zonal_pos_pvc,
     detect_tender_profile,
 )
 from tender_audit.logging_utils import get_logger
@@ -671,8 +672,8 @@ def _check_eligibility_mode_and_performance(root: Path, nit_text: str, tech_md: 
         k in elig_blob for k in ("past performance", "supply performance", "satisfactory performance", "similar item", "proven", "r-note", "rnote", "crac")
     )
     sr_auto_perf = bool(
-        re.search(r"southern\s+railway.*?(?:performance|supply).*?(?:even if not|without|not uploaded|railway record|own record)", flat_nit, re.I)
-        or re.search(r"(?:even if not|without)\s+uploaded.*?(?:southern\s+railway|sr\s+performance)", flat_nit, re.I)
+        re.search(r"southern\s+railway[^.]{0,120}(?:performance|supply)[^.]{0,120}(?:even if not|without|not uploaded|railway record|own record)", flat_nit, re.I)
+        or re.search(r"(?:even if not|without)\s+uploaded[^.]{0,120}(?:southern\s+railway|sr\s+performance)", flat_nit, re.I)
     )
 
     modes: list[str] = []
@@ -1805,24 +1806,9 @@ def _check_pvc_vs_earlier_tender(root: Path, nit_text: str, tech_md: str, eo_tex
     finally:
         doc.close()
 
-    zp_cache = root / "_extracted" / "zonal_pos_cache.json"
-    if zp_cache.is_file():
-        try:
-            zp_data = json.loads(zp_cache.read_text(encoding="utf-8"))
-            for zk, zv in zp_data.items():
-                if not isinstance(zv, str):
-                    continue
-                for m_pvc in re.finditer(r"PVC\s*[:|=]\s*(NOT\s*APPLICABLE|APPLICABLE)", zv, re.I):
-                    val = re.sub(r"\s+", " ", m_pvc.group(1)).strip().upper()
-                    if val == "NOT APPLICABLE":
-                        prev_na_hits.append(f"ZonalPO F/{zk}")
-                    else:
-                        prev_app_hits.append(f"ZonalPO F/{zk}")
-                if not prev_app_hits and re.search(r"Price\s*Variation\s*Clause\b", zv, re.I):
-                    if any(k in zv.lower() for k in ("p.o.no", "purchase order", "history sheet")):
-                        prev_app_hits.append(f"ZonalPO F/{zk}")
-        except (OSError, json.JSONDecodeError, ValueError, TypeError) as exc:
-            logger.warning("Failed to read zonal_pos_cache in %s: %s", root, exc)
+    zp_app_hits, zp_na_hits = _scan_zonal_pos_pvc(root, has_existing_app_hits=bool(prev_app_hits))
+    prev_app_hits.extend(zp_app_hits)
+    prev_na_hits.extend(zp_na_hits)
 
     if prev_app_hits and prev_na_hits:
         prev_status = "Mixed (some POs Applicable, some Not Applicable)"

@@ -1978,8 +1978,8 @@ def _verify_udyam_qr_cached(
                         "verified" if data["udyam_no"].upper() == pdf_udyam_no.upper() else "mismatch"
                     )
                 return data
-        except (OSError, ValueError):
-            pass
+        except (OSError, ValueError) as exc:
+            _logger.warning("Corrupt QR cache %s: %s", qcache, exc)
 
     qr_url = _decode_pdf_qr_url(pdf_path)
     if qr_url == "__CV2_MISSING__":

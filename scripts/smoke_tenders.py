@@ -59,7 +59,10 @@ def summarize_verified_facts(md_text: str) -> dict[str, object]:
                 status = "INFO"
             verdicts[key] = status
 
-    bid_ids = sorted(set(re.findall(r"\[(\d{7,9})\]", md_text)))
+    bid_ids = sorted(
+        set(re.findall(r"\[(\d{7,9})\]", md_text))
+        | set(re.findall(r"^\|\s*L\d+\s*\|[^|\n]*\|[^|\n]*\|\s*`(\d{7,9})`\s*\|", md_text, re.M))
+    )
     return {
         "section_count": len(sections),
         "sections": sections,

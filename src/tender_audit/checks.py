@@ -6,7 +6,8 @@ from __future__ import annotations
 import json
 import re
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
+from collections.abc import Callable
 
 
 from tender_audit.ireps_parser import parse_ireps_folder, write_parsed_ireps

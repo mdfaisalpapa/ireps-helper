@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import difflib
+import json
 import logging
 import os
 import re
@@ -26,6 +27,46 @@ _RAPIDOCR_ENGINE: Any = None
 def clear_run_cache() -> None:
     """Clear per-run memoization cache."""
     _RUN_CACHE.clear()
+
+
+def _load_zonal_pos_cache(root: Path) -> dict[str, str]:
+    """Load `_extracted/zonal_pos_cache.json` safely, returning `{}` on missing/invalid data."""
+    cache_path = root / "_extracted" / "zonal_pos_cache.json"
+    if not cache_path.is_file():
+        return {}
+    try:
+        raw = json.loads(cache_path.read_text(encoding="utf-8"))
+        return raw if isinstance(raw, dict) else {}
+    except (OSError, json.JSONDecodeError, ValueError, TypeError) as exc:
+        _logger.warning("Failed to read zonal_pos_cache %s: %s", cache_path, exc)
+        return {}
+
+
+def _scan_zonal_pos_pvc(root: Path, *, has_existing_app_hits: bool = False) -> tuple[list[str], list[str]]:
+    """Scan cached Zonal PO texts for PVC Applicable / Not Applicable references."""
+    app_hits: list[str] = []
+    na_hits: list[str] = []
+    for zk, zv in _load_zonal_pos_cache(root).items():
+        if not isinstance(zv, str):
+            continue
+        for m_pvc in re.finditer(r"PVC\s*[:|=]\s*(NOT\s*APPLICABLE|APPLICABLE)", zv, re.I):
+            val = re.sub(r"\s+", " ", m_pvc.group(1)).strip().upper()
+            if val == "NOT APPLICABLE":
+                na_hits.append(f"ZonalPO F/{zk}")
+            else:
+                app_hits.append(f"ZonalPO F/{zk}")
+        if not (has_existing_app_hits or app_hits) and re.search(r"Price\s*Variation\s*Clause\b", zv, re.I):
+            if any(k in zv.lower() for k in ("p.o.no", "purchase order", "history sheet")):
+                app_hits.append(f"ZonalPO F/{zk}")
+    return app_hits, na_hits
+
+
+def _bidder_cache_dirs(root: Path, *, existing_only: bool = False) -> tuple[Path, ...]:
+    """Return canonical bidder PDF extraction cache directories in lookup order."""
+    dirs = (root / "_extracted" / "bidder_docs_cache", root / "_extracted_bidder")
+    if existing_only:
+        return tuple(d for d in dirs if d.is_dir())
+    return dirs
 
 
 _BIDDER_DOC_KEYWORDS = re.compile(
@@ -1053,17 +1094,17 @@ def _bidder_doc_corpus(root: Path, bid_id: str) -> tuple[list[str], str]:
     pdfs = sorted(bdir.glob("*.pdf"))
     names = [p.name for p in pdfs]
     chunks: list[str] = [" ".join(names)]
-    cache_dir = root / "_extracted" / "bidder_docs_cache"
-    alt_cache = root / "_extracted_bidder"
+    cache_dirs = _bidder_cache_dirs(root)
+    cache_dir = cache_dirs[0]
     ext_dir = root / "_extracted"
     for p in pdfs:
         stem = p.stem
-        for cand in (
+        cands = (
             ext_dir / f"{stem}.md",
             cache_dir / f"{bid_id}_{stem}.rapidocr.md",
-            cache_dir / f"{bid_id}_{stem}.md",
-            alt_cache / f"{bid_id}_{stem}.md",
-        ):
+            *(cdir / f"{bid_id}_{stem}.md" for cdir in cache_dirs),
+        )
+        for cand in cands:
             if cand.is_file():
                 try:
                     chunks.append(cand.read_text(encoding="utf-8", errors="replace")[:12000])

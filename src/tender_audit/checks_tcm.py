@@ -16,6 +16,7 @@ from PIL import Image
 
 
 from tender_audit.checks_common import (
+    _bidder_cache_dirs,
     _clean_nit_text,
     _extract_nit_pl,
     _find_eoffice_correspondence_pdf,
@@ -214,8 +215,8 @@ def _check_mse_scst_women_benefits(root: Path, nit_text: str, tech_md: str, fin_
                 cur_parts.append(s)
         flush_ind()
 
-    # Cross-check Udyam PDFs in _extracted_bidder/ and bidder_docs_cache/ for Gender / Medium mismatch
-    udyam_cache_dirs = [d for d in (root / "_extracted_bidder", root / "_extracted" / "bidder_docs_cache") if d.is_dir()]
+    # Cross-check Udyam PDFs in bidder_docs_cache/ and _extracted_bidder/ for Gender / Medium mismatch
+    udyam_cache_dirs = list(_bidder_cache_dirs(root, existing_only=True))
     if udyam_cache_dirs:
         for bid_id, info in mse_firms.items():
             ufiles_by_name: dict[str, Path] = {}
@@ -528,7 +529,7 @@ def _check_tcm_accuracy_vs_sources(
                 mismatches.append(f"BidId `{bid_id}` TUR/AIR: TCM states `Rs.{_fmt_rate(val)}` vs FinTab `{exp}`")
 
     # 4. Bidder Udyam Woman-MSE & Local Content % facts in TCM vs Udyam/TechTab
-    udyam_cache_dirs = [d for d in (root / "_extracted_bidder", root / "_extracted" / "bidder_docs_cache") if d.is_dir()]
+    udyam_cache_dirs = list(_bidder_cache_dirs(root, existing_only=True))
     if udyam_cache_dirs:
         for m_off in re.finditer(r"Offer\s+of\s+M/s\.?\s*([^\n(]{4,40})(.*?)(?=\n\s*\d+\.\d+|\Z)", tc_text, re.I | re.S):
             firm_short = re.sub(r"\s+", " ", m_off.group(1)).split(",")[0].strip()[:15]

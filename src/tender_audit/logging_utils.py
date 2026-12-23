@@ -5,7 +5,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 import logging
 from pathlib import Path
-from typing import Iterator
+from collections.abc import Iterator
 
 _PACKAGE_LOGGER_NAME = "tender_audit"
 _LOG_FORMAT = "%(asctime)s %(levelname)s [%(name)s] %(message)s"

@@ -28,6 +28,7 @@ from tender_audit.checks_common import (
     _find_file,
     _fmt_rate,
     _format_multi_items,
+    _load_zonal_pos_cache,
     _parse_num,
     _read,
 )
@@ -265,13 +266,7 @@ def _analyse_zonal_po_references(
         return None, []
 
     cache_path = root / "_extracted" / "zonal_pos_cache.json"
-    cache: dict[str, str] = {}
-    if cache_path.is_file():
-        try:
-            cache = json.loads(cache_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
-            logger.warning("Failed to read zonal_pos_cache %s: %s", cache_path, exc)
-            cache = {}
+    cache = _load_zonal_pos_cache(root)
 
     plain_nit = _clean_nit_text(nit_text).replace("**", "") if nit_text else ""
     nit_pl = _extract_nit_pl(plain_nit)
@@ -609,13 +604,7 @@ def _build_rate_justification_section(
         if m_c and re.search(r"^(?:WR|NWR|SECR|SER|SWR|ECoR|WCR|NR|NER|CR|ER|SCR|ECR|NFR|NCR|SR|SRLY)\s+(?:REFERENCE\s+)?PO\b", m_c.group(2), re.I):
             corr_entries.append((m_c.group(1), re.sub(r"\s+", " ", m_c.group(2)).strip(), m_c.group(3), m_c.group(4)))
 
-    cache: dict[str, str] = {}
-    if cache_path.is_file():
-        try:
-            cache = json.loads(cache_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
-            logger.warning("Failed to read zonal_pos_cache %s: %s", cache_path, exc)
-            cache = {}
+    cache = _load_zonal_pos_cache(root)
 
     has_cover = 1
     if corr_pdf and corr_pdf.is_file():

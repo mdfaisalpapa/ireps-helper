@@ -10,7 +10,7 @@ import tempfile
 import urllib.error
 import urllib.parse
 import urllib.request
-from datetime import date, datetime, timezone
+from datetime import date, datetime, UTC
 from pathlib import Path
 from typing import Any
 
@@ -272,8 +272,9 @@ def download_po_pdf(
         except urllib.error.HTTPError as e:
             last_err = f"HTTP {e.code} on {url}"
             continue
-        except Exception as e:
+        except (urllib.error.URLError, OSError, ValueError) as e:
             last_err = f"{type(e).__name__}: {e}"
+            logger.warning("PO PDF download failed for %s (%s): %s", po_clean, url, last_err)
             continue
 
         if not data.startswith(b"%PDF") or len(data) < 1024:
@@ -298,7 +299,7 @@ def download_po_pdf(
             "rly_code": c,
             "size_bytes": len(data),
             "sha256": sha,
-            "fetched_at": datetime.now(timezone.utc).isoformat(),
+            "fetched_at": datetime.now(UTC).isoformat(),
         }
         meta_path.write_text(json.dumps(meta_obj, indent=2), encoding="utf-8")
         return {
@@ -590,8 +591,9 @@ def download_ma_pdf(
         except urllib.error.HTTPError as e:
             last_err = f"HTTP {e.code} on {url}"
             continue
-        except Exception as e:
+        except (urllib.error.URLError, OSError, ValueError) as e:
             last_err = f"{type(e).__name__}: {e}"
+            logger.warning("MA PDF download failed for %s (%s): %s", stem, url, last_err)
             continue
 
         if not data.startswith(b"%PDF") or len(data) < 1024:
@@ -617,7 +619,7 @@ def download_ma_pdf(
             "rly_code": c,
             "size_bytes": len(data),
             "sha256": sha,
-            "fetched_at": datetime.now(timezone.utc).isoformat(),
+            "fetched_at": datetime.now(UTC).isoformat(),
         }
         meta_path.write_text(json.dumps(meta_obj, indent=2), encoding="utf-8")
         out_dl: dict[str, Any] = {

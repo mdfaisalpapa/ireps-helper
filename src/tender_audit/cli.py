@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from datetime import datetime
 from pathlib import Path
-from typing import Optional
 
 import httpx
 import typer
@@ -222,7 +221,7 @@ def case_history_cmd(
 @app.command("audit")
 def audit_cmd(
     folder: Path = typer.Argument(..., help="Folder containing tender PDFs or _extracted/*.md."),
-    tc_file: Optional[str] = typer.Option(None, "--tc-file", help="Override TC Minutes filename."),
+    tc_file: str | None = typer.Option(None, "--tc-file", help="Override TC Minutes filename."),
     model: str = typer.Option("qwen3.5:9b", "--model", help="Ollama model name."),
     think: bool = typer.Option(False, "--think/--no-think", help="Enable Ollama thinking mode."),
     include_all: bool = typer.Option(
@@ -564,6 +563,7 @@ def menu_cmd() -> None:
                 style = "bold green" if ok else "bold red"
                 console.print(f"[{_ts()}] [{style}]{msg}[/{style}]")
         except Exception as exc:
+            logger.exception("Interactive menu error: %s", exc)
             console.print(f"[{_ts()}] [bold red]Error:[/bold red] {exc}")
 
 

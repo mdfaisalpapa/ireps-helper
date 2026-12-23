@@ -811,7 +811,8 @@ def _capture_ireps_tab_impl(
         if uvam_id:
             try:
                 saved.extend(_capture_uvam_with_context(page, target_dir, uvam_id))
-            except Exception as exc:
+            except (PlaywrightError, OSError, ValueError) as exc:
+                logger.warning("Live UVAM directory fetch skipped (Item ID %s): %s", uvam_id, exc)
                 print(f"[warn] Live UVAM directory fetch skipped (Item ID {uvam_id}): {exc}", flush=True)
 
     return saved
@@ -1018,13 +1019,15 @@ def _capture_eoffice_tab_impl(
                     logger.debug("Failed to click eOffice modal close button: %s", exc)
             try:
                 modal.wait_for(state="hidden", timeout=10000)
-            except Exception:
+            except PlaywrightError as exc:
+                logger.debug("eOffice modal wait timed out: %s", exc)
                 page.wait_for_timeout(800)
             mask = test_frame.locator(".wicket-mask-dark, .wicket-mask-transparent").first
             if mask.count() > 0:
                 try:
                     mask.wait_for(state="hidden", timeout=5000)
-                except Exception:
+                except PlaywrightError as exc:
+                    logger.debug("eOffice mask wait timed out: %s", exc)
                     page.wait_for_timeout(500)
 
         def _log_eoffice_warn(msg: str) -> None:
@@ -1097,8 +1100,9 @@ def _capture_eoffice_tab_impl(
                     saved.append(dest)
                     _dismiss_eoffice_modal()
                     return
-                except Exception as exc:
+                except (PlaywrightError, OSError) as exc:
                     last_exc = exc
+                    logger.warning("eOffice %s PDF download attempt %d failed: %s", label, attempt, exc)
                     _dismiss_eoffice_modal()
                     if attempt < max_attempts:
                         print(

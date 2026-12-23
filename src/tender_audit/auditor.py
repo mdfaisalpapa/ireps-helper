@@ -11,7 +11,10 @@ import httpx
 from markdown_it import MarkdownIt
 
 from tender_audit.checks import build_verified_facts
+from tender_audit.logging_utils import get_logger
 from tender_audit.parser import extract_folder
+
+logger = get_logger(__name__)
 
 
 def _ts() -> str:
@@ -172,7 +175,8 @@ def generate_case_history(
                 resp = client.post(f"{ollama_url}/api/chat", json=payload)
             resp.raise_for_status()
             content = ((resp.json().get("message") or {}).get("content") or "").strip()
-    except Exception as exc:
+    except (httpx.HTTPError, ValueError) as exc:
+        logger.warning("Case History Ollama error: %s", exc)
         if force:
             print(f"[warn] Case History Ollama error: {exc}", flush=True)
         return None
