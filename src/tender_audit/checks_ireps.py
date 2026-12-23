@@ -1268,7 +1268,12 @@ def _check_min_quoted_quantity(fin_text: str) -> list[str]:
     return out
 
 
-def _check_nit_and_eligibility(root: Path, nit_text: str, fin_text: str) -> list[str]:
+def _check_nit_and_eligibility(
+    root: Path,
+    nit_text: str,
+    fin_text: str,
+    parsed_ireps: ParsedIreps | None = None,
+) -> list[str]:
     """Check NIT attachments vs _common_docs, diff NIT clauses, and enforce sacrosanct eligibility."""
     out: list[str] = []
     if not nit_text:
@@ -1614,7 +1619,7 @@ def _check_nit_and_eligibility(root: Path, nit_text: str, fin_text: str) -> list
         )
 
     # 5f. Allied / Sister Concerns & Code of Integrity Cross-Check (Part B Para 22.0–24.0)
-    allied = _check_allied_sister_concerns(root, tech_md)
+    allied = _check_allied_sister_concerns(root, tech_md, parsed_ireps=parsed_ireps)
     if allied["bidders_checked"] > 0:
         if not allied["flags"]:
             out.append(
@@ -2162,7 +2167,11 @@ def _normalize_phone_key(raw: str) -> str:
     return digits
 
 
-def _check_allied_sister_concerns(root: Path, tech_md: str) -> dict[str, Any]:
+def _check_allied_sister_concerns(
+    root: Path,
+    tech_md: str,
+    parsed_ireps: ParsedIreps | None = None,
+) -> dict[str, Any]:
     """Cross-check bidders for Allied/Sister Concern indicators (Part B Para 22.0–24.0).
 
     Checks shared PAN / GSTIN root (10-char PAN slice), Bid IP address, Email,
@@ -2213,7 +2222,36 @@ def _check_allied_sister_concerns(root: Path, tech_md: str) -> dict[str, Any]:
 
     # 2. Digital Certificates Used table -> Bid IP, Email, Phone/Cell
     ip_bidders: set[str] = set()
-    if tech_md and "| Digital Certificates Used" in tech_md:
+    parsed_dscs = [
+        d for d in (parsed_ireps.digital_certificates if parsed_ireps is not None else []) if d.vendor_code and d.bid_ip
+    ]
+    if parsed_dscs:
+        for dsc in parsed_dscs:
+            firm = re.sub(r"\s+", " ", dsc.bidder_name).strip()
+            vendor_id = dsc.vendor_code.strip()
+            bid_ip = dsc.bid_ip.strip()
+            nk = _norm_firm(firm)
+            bkey = name_to_key.get(nk, f"v:{vendor_id}")
+            vid_to_bkey[vendor_id] = bkey
+            if bkey not in bid_to_label:
+                bid_to_label[bkey] = f"{firm} ({vendor_id})"
+            if bkey not in bkey_to_firm:
+                bkey_to_firm[bkey] = firm
+            all_keys.add(bkey)
+            ip_bidders.add(bkey)
+
+            if bid_ip not in ("127.0.0.1", "0.0.0.0"):
+                ip_map[bid_ip].add(bkey)
+
+            blob = f"{dsc.user_details}\n{dsc.certificate_details}"
+            for em in re.findall(r"(?:Email|EMAILADDRESS)\s*[:=]\s*([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})", blob, re.I):
+                email_map[em.strip().lower()].add(bkey)
+
+            for ph in re.findall(r"(?:Cell\s*No|Phone\s*No)\s*:\s*([+\d\-\s]{8,18})", blob, re.I):
+                pk = _normalize_phone_key(ph)
+                if pk:
+                    phone_map[pk].add(bkey)
+    elif tech_md and "| Digital Certificates Used" in tech_md:
         dsc_blk = tech_md.split("| Digital Certificates Used", 1)[1]
         dsc_blk = re.split(r"\|\s*---End Of Report---", dsc_blk, maxsplit=1, flags=re.I)[0]
         # Each bidder entry starts with "| FIRM NAME (vendor_id)\nIP\nDD/MM/YYYY HH:MM:SS | Name:" 

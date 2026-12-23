@@ -225,18 +225,24 @@ def _extract_nit_pl(plain_nit: str) -> str:
     return ""
 
 
+_OCR_DONE_MARKER = "<!-- ocr_done:v1 -->"
+
+
 def _extract_pdf_cached(pdf_path: Path, cache_dir: Path, bid_id: str) -> str:
     cache_dir.mkdir(parents=True, exist_ok=True)
     cached = cache_dir / f"{bid_id}_{pdf_path.stem}.md"
-    if cached.is_file() and cached.stat().st_size > 200:
+    if cached.is_file():
         c_txt = cached.read_text(encoding="utf-8", errors="replace")
-        pages = re.split(r"<!--\s*Page\s+\d+\s*-->", c_txt)[1:] or [c_txt]
-        needs_reocr = any(
-            ("IREPS-CRIS" in p or "Signature Not" in p) and len(_IREPS_SIG_RE.sub("", p).strip()) < 50
-            for p in pages
-        )
-        if not needs_reocr and len(_IREPS_SIG_RE.sub("", c_txt).strip()) >= 50:
+        if _OCR_DONE_MARKER in c_txt:
             return c_txt
+        if cached.stat().st_size > 200:
+            pages = re.split(r"<!--\s*Page\s+\d+\s*-->", c_txt)[1:] or [c_txt]
+            needs_reocr = any(
+                ("IREPS-CRIS" in p or "Signature Not" in p) and len(_IREPS_SIG_RE.sub("", p).strip()) < 50
+                for p in pages
+            )
+            if not needs_reocr and len(_IREPS_SIG_RE.sub("", c_txt).strip()) >= 50:
+                return c_txt
 
     doc = pymupdf.open(pdf_path)
     parts: list[str] = []
@@ -251,7 +257,7 @@ def _extract_pdf_cached(pdf_path: Path, cache_dir: Path, bid_id: str) -> str:
             parts.append(f"<!-- Page {i + 1} -->\n{t}")
     finally:
         doc.close()
-    text = "\n\n".join(parts) + "\n"
+    text = "\n\n".join(parts) + f"\n{_OCR_DONE_MARKER}\n"
     cached.write_text(text, encoding="utf-8")
     return text
 

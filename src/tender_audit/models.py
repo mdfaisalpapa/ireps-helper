@@ -46,6 +46,8 @@ class DigitalCertificate:
     serial_number: str
     issuer: str
     expiry_date: str
+    bid_ip: str = ""
+    certificate_details: str = ""
 
 
 @dataclass

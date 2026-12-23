@@ -105,6 +105,53 @@ def test_checks_consume_parsed_ireps_directly(tmp_path: Path) -> None:
     assert any("20924366" in ln and "12.39" in ln for ln in fin_lines)
 
 
+def test_dsc_br_ip_extraction_and_allied_check(tmp_path: Path) -> None:
+    from tender_audit.checks_ireps import _check_allied_sister_concerns
+
+    (tmp_path / "ireps_tech_tabulation.html").write_text(
+        """
+        <table>
+          <tr><th>Bidder Name</th><th>User Details</th><th>Certificate Details</th><th>Issuer</th><th>Expiry</th></tr>
+          <tr>
+            <td>FIRM ALPHA-DELHI (101)<br>122.160.197.160<br>30/10/2026 13:14:30</td>
+            <td>Name: A , Email:shared@example.com , Cell No:919821898540</td>
+            <td>SERIAl NUMBER= AAA111,CN=A</td>
+            <td>eMudhra</td>
+            <td>2027</td>
+          </tr>
+          <tr>
+            <td>FIRM BETA-DELHI (202)<br>122.160.197.160<br>30/10/2026 13:20:00</td>
+            <td>Name: B , Email:shared@example.com , Cell No:919821898540</td>
+            <td>SERIAl NUMBER= BBB222,CN=B</td>
+            <td>eMudhra</td>
+            <td>2027</td>
+          </tr>
+        </table>
+        """,
+        encoding="utf-8",
+    )
+    parsed = parse_ireps_folder(tmp_path)
+    assert len(parsed.digital_certificates) == 2
+    assert parsed.digital_certificates[0].bid_ip == "122.160.197.160"
+    res = _check_allied_sister_concerns(tmp_path, "", parsed_ireps=parsed)
+    assert res["ip_bidders"] == 2
+    kinds = {f["kind"] for f in res["flags"]}
+    assert {"Shared Bid IP", "Shared Email", "Shared Phone"} <= kinds
+
+
+def test_extract_pdf_cached_honors_ocr_done_marker(tmp_path: Path) -> None:
+    from tender_audit.checks_common import _OCR_DONE_MARKER, _extract_pdf_cached
+
+    cache_dir = tmp_path / "_extracted_bidder"
+    cache_dir.mkdir()
+    fake_pdf = tmp_path / "missing_doc.pdf"
+    cached_md = cache_dir / "20924101_missing_doc.md"
+    cached_md.write_text(f"<!-- Page 1 -->\nSignature Not Verified\n{_OCR_DONE_MARKER}\n", encoding="utf-8")
+
+    out = _extract_pdf_cached(fake_pdf, cache_dir, "20924101")
+    assert _OCR_DONE_MARKER in out
+
+
 def test_parse_standard_and_group_financial_html(tmp_path: Path) -> None:
     std_dir = tmp_path / "std"
     std_dir.mkdir()

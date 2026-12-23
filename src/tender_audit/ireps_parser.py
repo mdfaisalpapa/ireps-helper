@@ -20,6 +20,7 @@ logger = get_logger(__name__)
 
 _BID_ID_RE = re.compile(r"^(.*?)\s*\[(\d+)\]\s*$")
 _VENDOR_CODE_RE = re.compile(r"^(.*?)\s*\((\d+)\)\s*(?:\d{1,3}(?:\.\d{1,3}){3}.*)?$")
+_BID_IP_RE = re.compile(r"\(\d+\)\s*(\d{1,3}(?:\.\d{1,3}){3})\b")
 _SERIAL_RE = re.compile(r"SERIAl\s*NUMBER\s*=\s*([A-Za-z0-9]+)", re.I)
 _ITEM_HEADER_RE = re.compile(r"([A-Za-z0-9_-]+)\s*\((Goods|Service)\)", re.I)
 _BID_HEADER_RE = re.compile(r"Bid\s*ID/\s*Date/Time-\s*\[(\d+)\]", re.I)
@@ -55,6 +56,8 @@ class _TableExtractor(HTMLParser):
             self._stack[-1]["cur_row"] = []
         elif tag in ("td", "th") and self._stack and self._stack[-1]["cur_row"] is not None:
             self._stack[-1]["cur_cell"] = []
+        elif tag in ("br", "p", "div") and self._stack and self._stack[-1]["cur_cell"] is not None:
+            self._stack[-1]["cur_cell"].append(" ")
 
     def handle_endtag(self, tag: str) -> None:
         if tag in ("td", "th") and self._stack and self._stack[-1]["cur_cell"] is not None:
@@ -279,9 +282,12 @@ def _parse_tech_tables(
             for row in tbl[1:]:
                 if len(row) < 5:
                     continue
-                m_vc = _VENDOR_CODE_RE.match(row[0].strip())
-                b_name = m_vc.group(1).strip() if m_vc else row[0].strip()
+                cell0 = row[0].strip()
+                m_vc = _VENDOR_CODE_RE.match(cell0)
+                b_name = m_vc.group(1).strip() if m_vc else cell0
                 v_code = m_vc.group(2).strip() if m_vc else ""
+                m_ip = _BID_IP_RE.search(cell0)
+                bid_ip = m_ip.group(1).strip() if m_ip else ""
                 m_sn = _SERIAL_RE.search(row[2])
                 serial = m_sn.group(1).strip() if m_sn else row[2].strip()
                 dscs.append(
@@ -292,6 +298,8 @@ def _parse_tech_tables(
                         serial_number=serial,
                         issuer=row[3].strip(),
                         expiry_date=row[4].strip(),
+                        bid_ip=bid_ip,
+                        certificate_details=row[2].strip(),
                     )
                 )
             continue
@@ -362,6 +370,8 @@ def _parse_tech_markdown(md_text: str) -> tuple[list[BrandDeclaration], list[Dig
             m_vc = _VENDOR_CODE_RE.match(cells[0])
             b_name = m_vc.group(1).strip() if m_vc else cells[0]
             v_code = m_vc.group(2).strip() if m_vc else ""
+            m_ip = _BID_IP_RE.search(cells[0])
+            bid_ip = m_ip.group(1).strip() if m_ip else ""
             m_sn = _SERIAL_RE.search(cells[2])
             serial = m_sn.group(1).strip() if m_sn else cells[2]
             dscs.append(
@@ -372,6 +382,8 @@ def _parse_tech_markdown(md_text: str) -> tuple[list[BrandDeclaration], list[Dig
                     serial_number=serial,
                     issuer=cells[3],
                     expiry_date=cells[4],
+                    bid_ip=bid_ip,
+                    certificate_details=cells[2],
                 )
             )
     return brands, dscs

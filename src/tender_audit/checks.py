@@ -551,7 +551,7 @@ def _build_verified_facts_impl(root: Path, on_progress: Callable[[str], None] | 
     eo_label = eo_path.name if eo_path is not None else "eoffice_file_text.md"
     sec3_raw: list[str] = [*corrigendum_lines]
     check_steps: list[tuple[str, str, Callable[[], list[str]]]] = [
-        ("NIT & eligibility", f"{nit_label}, {fin_label}", lambda: _check_nit_and_eligibility(root, nit_text, fin_text)),
+        ("NIT & eligibility", f"{nit_label}, {fin_label}", lambda: _check_nit_and_eligibility(root, nit_text, fin_text, parsed_ireps=parsed_ireps)),
         ("eligibility mode & performance", f"{nit_label}, {tech_label}, {fin_label}", lambda: _check_eligibility_mode_and_performance(root, nit_text, tech_md, fin_text)),
         ("supplier class & local content", f"{nit_label}, {tech_label}, {fin_label}", lambda: _check_supplier_class_and_local_content(nit_text, tech_md, root=root, fin_text=fin_text)),
         ("EMD & bid securing declaration", f"{nit_label}, {tech_label}, {fin_label}, bidder_docs/", lambda: _check_emd_and_bid_securing_declaration(root, nit_text, tech_md, fin_text, docs_map=docs_map)),
