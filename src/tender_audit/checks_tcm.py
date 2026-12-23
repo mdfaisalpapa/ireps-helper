@@ -3,17 +3,12 @@
 
 from __future__ import annotations
 
-import difflib
-import html as _html
-import json
 import logging
 import re
-import urllib.request
 from collections import defaultdict
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote, urlparse
 
 import pymupdf
 import pytesseract
@@ -21,81 +16,25 @@ from PIL import Image
 
 
 from tender_audit.checks_common import (
-    _BIDDER_DOC_KEYWORDS,
-    _FIRM_STOP_WORDS,
-    _IREPS_SIG_RE,
-    _LC_DOC_SUBSTRS,
-    _OFFICIAL_UDYAM_HOSTS,
     _clean_nit_text,
-    _core_firm_tokens,
-    _extract_nit_clauses,
     _extract_nit_pl,
-    _extract_pdf_cached,
-    _extract_udin,
-    _find_common_docs_dir,
     _find_eoffice_correspondence_pdf,
     _find_file,
-    _firm_name_matches,
     _fmt_rate,
     _format_multi_items,
-    _ireps_doc_url_map,
     _parse_num,
     _read,
-    clear_run_cache,
 )
 
 from tender_audit.checks_bidder_docs import (
-    _attached_dev_msgs,
-    _best_uvam_md,
-    _check_bidder_docs,
-    _check_financial_tabulation,
-    _check_rdso_vendor_and_factory,
-    _check_tech_deviations,
-    _decode_pdf_qr_url,
-    _extract_bidder_docs_map,
-    _extract_inspection_info_by_bid_id,
-    _extract_inspection_pins_by_bid_id,
-    _parse_mse_ownership_map,
-    _parse_tech_tab_summary,
     _resolve_uvam_details_by_bid_id,
     _resolve_uvam_status_by_bid_id,
     _scan_attached_commercial_deviations,
-    _try_decode_qr_image,
-    _uvam_pdf_url,
-    _verify_udyam_qr_cached,
 )
 
-from tender_audit.checks_ireps import (
-    _analyse_delivery_schedule,
-    _apply_corrigenda_to_nit,
-    _check_10_point_certificate,
-    _check_brand_offered,
-    _check_delivery_schedule_compliance,
-    _check_eligibility_mode_and_performance,
-    _check_emd_and_bid_securing_declaration,
-    _check_for_delivery,
-    _check_guarantee_warranty,
-    _check_inspection_clauses,
-    _check_min_quoted_quantity,
-    _check_nit_and_eligibility,
-    _check_payment_terms,
-    _check_pvc_vs_earlier_tender,
-    _check_responsiveness_svc_pvc,
-    _check_supplier_class_and_local_content,
-    _is_standard_clause,
-    _is_standard_payment_terms,
-)
 
 from tender_audit.checks_eoffice import (
-    _analyse_zonal_po_references,
-    _build_rate_justification_section,
     _check_bid_rigging,
-    _check_eoffice,
-    _check_finance_and_capacity_risks,
-    _check_quantity_review,
-    _extract_complete_eoffice_highlights,
-    _hidden_eoffice_notings_digest,
-    _notings_qty_fallback,
 )
 
 _logger = logging.getLogger(__name__)

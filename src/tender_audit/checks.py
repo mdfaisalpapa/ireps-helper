@@ -3,20 +3,11 @@
 
 from __future__ import annotations
 
-import difflib
-import html as _html
 import json
 import re
-import urllib.request
-from collections import defaultdict
-from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Callable
-from urllib.parse import quote, urlparse
 
-import pymupdf
-import pytesseract
-from PIL import Image
 
 from tender_audit.ireps_parser import parse_ireps_folder, write_parsed_ireps
 from tender_audit.logging_utils import attach_tender_log
@@ -47,13 +38,7 @@ from tender_audit.checks_common import (
 )
 
 from tender_audit.checks_bidder_docs import (
-    _attached_dev_msgs,
-    _best_uvam_md,
-    _check_bidder_docs,
     _check_financial_tabulation,
-    _check_rdso_vendor_and_factory,
-    _check_tech_deviations,
-    _decode_pdf_qr_url,
     _extract_bidder_docs_map,
     _extract_inspection_info_by_bid_id,
     _extract_inspection_pins_by_bid_id,

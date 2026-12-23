@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import difflib
 import html as _html
 import json
 import logging
@@ -11,14 +10,12 @@ import re
 import urllib.request
 from collections import defaultdict
 from collections.abc import Callable
-from datetime import datetime, timedelta
+from datetime import datetime
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote, urlparse
+from urllib.parse import urlparse
 
 import pymupdf
-import pytesseract
-from PIL import Image
 
 from tender_audit.checks_common import _evaluate_special_eligibility, _format_multi_items, detect_tender_profile
 from tender_audit.models import ParsedIreps
@@ -54,26 +51,18 @@ def _extract_lc_pct(txt: str, is_ded_lc: bool = False) -> int | None:
 
 from tender_audit.checks_common import (
     _BIDDER_DOC_KEYWORDS,
-    _FIRM_STOP_WORDS,
     _IREPS_SIG_RE,
     _LC_DOC_SUBSTRS,
     _OFFICIAL_UDYAM_HOSTS,
     _clean_nit_text,
-    _core_firm_tokens,
-    _extract_nit_clauses,
-    _extract_nit_pl,
     _extract_pdf_cached,
     _extract_udin,
-    _find_common_docs_dir,
-    _find_eoffice_correspondence_pdf,
-    _find_file,
     _firm_name_matches,
     _fmt_rate,
     _ireps_doc_url_map,
     _ocr_pdf_rapidocr,
     _parse_num,
     _read,
-    clear_run_cache,
 )
 
 def _attached_dev_msgs(root: Path | None, tech_md: str, category: str) -> list[str]:

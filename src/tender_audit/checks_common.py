@@ -3,18 +3,15 @@
 from __future__ import annotations
 
 import difflib
-import html as _html
-import json
 import logging
 import os
 import re
-import urllib.request
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timedelta
+from datetime import datetime
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote, urlparse
+from urllib.parse import quote
 
 import pymupdf
 import pytesseract

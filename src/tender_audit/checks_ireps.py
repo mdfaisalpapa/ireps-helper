@@ -4,20 +4,15 @@
 from __future__ import annotations
 
 import difflib
-import html as _html
 import json
 import math
 import re
-import urllib.request
 from collections import defaultdict
-from datetime import datetime, timedelta
+from datetime import datetime
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote, urlparse
 
 import pymupdf
-import pytesseract
-from PIL import Image
 
 from tender_audit.checks_common import _evaluate_special_eligibility, _format_multi_items, detect_tender_profile
 from tender_audit.logging_utils import get_logger
@@ -205,47 +200,21 @@ def _extract_bidder_deviations(tech_md: str, include_non_substantive: bool = Fal
 
 
 from tender_audit.checks_common import (
-    _BIDDER_DOC_KEYWORDS,
-    _FIRM_STOP_WORDS,
-    _IREPS_SIG_RE,
-    _LC_DOC_SUBSTRS,
-    _OFFICIAL_UDYAM_HOSTS,
     _clean_nit_text,
     _core_firm_tokens,
     _extract_nit_clauses,
-    _extract_nit_pl,
-    _extract_pdf_cached,
-    _extract_udin,
     _find_common_docs_dir,
     _find_eoffice_correspondence_pdf,
     _find_file,
-    _firm_name_matches,
-    _fmt_rate,
-    _ireps_doc_url_map,
     _parse_num,
     _read,
-    clear_run_cache,
 )
 
 from tender_audit.checks_bidder_docs import (
     _attached_dev_msgs,
     _best_uvam_md,
-    _check_bidder_docs,
-    _check_financial_tabulation,
-    _check_rdso_vendor_and_factory,
-    _check_tech_deviations,
-    _decode_pdf_qr_url,
     _extract_bidder_docs_map,
-    _extract_inspection_info_by_bid_id,
-    _extract_inspection_pins_by_bid_id,
-    _parse_mse_ownership_map,
-    _parse_tech_tab_summary,
-    _resolve_uvam_details_by_bid_id,
     _resolve_uvam_status_by_bid_id,
-    _scan_attached_commercial_deviations,
-    _try_decode_qr_image,
-    _uvam_pdf_url,
-    _verify_udyam_qr_cached,
 )
 
 def _analyse_delivery_schedule(
