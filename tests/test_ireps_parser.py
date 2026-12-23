@@ -419,3 +419,18 @@ def test_extract_lc_doc_fields_and_parse_cert_date() -> None:
     assert _parse_lc_cert_date("Ref Note Date-05-09-2026", line_anchored=False) == (datetime(2026, 9, 5), "05-09-2026")
     assert _parse_lc_cert_date("Intro\nDated: this 15th day of August, 2026", line_anchored=True) == (datetime(2026, 8, 15), "15 Aug 2026")
     assert _parse_lc_cert_date("Dated: 32.13.2026", line_anchored=True) == (None, "32.13.2026")
+
+
+def test_bidder_doc_corpus_reads_extracted_bidder(tmp_path: Path) -> None:
+    from tender_audit.checks_common import _bidder_doc_corpus
+
+    bdir = tmp_path / "bidder_docs" / "20999999"
+    bdir.mkdir(parents=True)
+    (bdir / "SampleDoc.pdf").write_bytes(b"%PDF-1.4")
+    ext_bid = tmp_path / "_extracted_bidder"
+    ext_bid.mkdir()
+    (ext_bid / "20999999_SampleDoc.md").write_text("ISO 9001 valid certificate", encoding="utf-8")
+
+    names, corpus = _bidder_doc_corpus(tmp_path, "20999999")
+    assert names == ["SampleDoc.pdf"]
+    assert "ISO 9001 valid certificate" in corpus

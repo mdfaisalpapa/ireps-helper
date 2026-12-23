@@ -214,11 +214,16 @@ def _check_mse_scst_women_benefits(root: Path, nit_text: str, tech_md: str, fin_
                 cur_parts.append(s)
         flush_ind()
 
-    # Cross-check Udyam PDFs in _extracted_bidder/ for Gender / Medium mismatch
-    cache_dir = root / "_extracted_bidder"
-    if cache_dir.is_dir():
+    # Cross-check Udyam PDFs in _extracted_bidder/ and bidder_docs_cache/ for Gender / Medium mismatch
+    udyam_cache_dirs = [d for d in (root / "_extracted_bidder", root / "_extracted" / "bidder_docs_cache") if d.is_dir()]
+    if udyam_cache_dirs:
         for bid_id, info in mse_firms.items():
-            for ufile in cache_dir.glob(f"{bid_id}_*udyam*.md"):
+            ufiles_by_name: dict[str, Path] = {}
+            for cdir in udyam_cache_dirs:
+                for p in sorted(cdir.glob(f"{bid_id}_*.md")):
+                    if "udyam" in p.name.lower() and p.name not in ufiles_by_name:
+                        ufiles_by_name[p.name] = p
+            for ufile in ufiles_by_name.values():
                 utxt = _read(ufile)
                 if re.search(r"Type of Enterprise\s*\|\s*MEDIUM", utxt, re.I) and info["is_mse"] == "Yes":
                     info["note"] = "⚠️ Udyam says MEDIUM (not MSE)"
@@ -523,14 +528,19 @@ def _check_tcm_accuracy_vs_sources(
                 mismatches.append(f"BidId `{bid_id}` TUR/AIR: TCM states `Rs.{_fmt_rate(val)}` vs FinTab `{exp}`")
 
     # 4. Bidder Udyam Woman-MSE & Local Content % facts in TCM vs Udyam/TechTab
-    cache_dir = root / "_extracted_bidder"
-    if cache_dir.is_dir():
+    udyam_cache_dirs = [d for d in (root / "_extracted_bidder", root / "_extracted" / "bidder_docs_cache") if d.is_dir()]
+    if udyam_cache_dirs:
         for m_off in re.finditer(r"Offer\s+of\s+M/s\.?\s*([^\n(]{4,40})(.*?)(?=\n\s*\d+\.\d+|\Z)", tc_text, re.I | re.S):
             firm_short = re.sub(r"\s+", " ", m_off.group(1)).split(",")[0].strip()[:15]
             sec = m_off.group(2)[:1800]
             # Check Woman-MSE labeling
             for bid_id, _ in re.findall(r"\[BidId\s*:\s*(\d+)\]", m_off.group(0)):
-                for ufile in cache_dir.glob(f"{bid_id}_*udyam*.md"):
+                ufiles_by_name: dict[str, Path] = {}
+                for cdir in udyam_cache_dirs:
+                    for p in sorted(cdir.glob(f"{bid_id}_*.md")):
+                        if "udyam" in p.name.lower() and p.name not in ufiles_by_name:
+                            ufiles_by_name[p.name] = p
+                for ufile in ufiles_by_name.values():
                     if re.search(r"Gender\s*[:|]\s*Female", _read(ufile), re.I) and re.search(r"as\s+MSE\b(?!-Woman)", sec, re.I):
                         mismatches.append(f"`{firm_short}` (`{bid_id}`): Udyam Gender=Female, but TCM labels `MSE` without `Woman`")
 

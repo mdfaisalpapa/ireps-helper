@@ -1310,7 +1310,13 @@ def _extract_bidder_docs_map(
             for pdf in sorted(bdir.glob("*.pdf")):
                 if pdf.stat().st_size > 2_000_000:
                     continue
-                txt_fb = _extract_pdf_cached(pdf, cache_dir, bid_id)
+                txt_fb = _extract_pdf_cached(
+                    pdf,
+                    cache_dir,
+                    bid_id,
+                    alt_cache_dirs=(root / "_extracted" / "bidder_docs_cache",),
+                    on_progress=on_progress,
+                )
                 fb_udin = _extract_udin(txt_fb)
                 if fb_udin or re.search(r"local\s+content", txt_fb, re.I):
                     lc_src_pdf = pdf
@@ -1474,7 +1480,12 @@ def _extract_inspection_info_by_bid_id(root: Path, tech_md: str) -> dict[str, di
             bid_id = bdir.name
             for pdf in sorted(bdir.glob("*.pdf")):
                 if "inspect" in pdf.name.lower() and pdf.stat().st_size <= 10_000_000:
-                    txt = _extract_pdf_cached(pdf, cache_dir, bid_id)
+                    txt = _extract_pdf_cached(
+                        pdf,
+                        cache_dir,
+                        bid_id,
+                        alt_cache_dirs=(root / "_extracted" / "bidder_docs_cache",),
+                    )
                     clean = _IREPS_SIG_RE.sub("", re.sub(r"<!--.*?-->", "", txt))
                     # Drop corporate footer lines containing Tel./CIN/Reason
                     body_lines = [

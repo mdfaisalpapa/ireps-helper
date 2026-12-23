@@ -1054,10 +1054,16 @@ def _bidder_doc_corpus(root: Path, bid_id: str) -> tuple[list[str], str]:
     names = [p.name for p in pdfs]
     chunks: list[str] = [" ".join(names)]
     cache_dir = root / "_extracted" / "bidder_docs_cache"
+    alt_cache = root / "_extracted_bidder"
     ext_dir = root / "_extracted"
     for p in pdfs:
         stem = p.stem
-        for cand in (ext_dir / f"{stem}.md", cache_dir / f"{bid_id}_{stem}.rapidocr.md", cache_dir / f"{bid_id}_{stem}.md"):
+        for cand in (
+            ext_dir / f"{stem}.md",
+            cache_dir / f"{bid_id}_{stem}.rapidocr.md",
+            cache_dir / f"{bid_id}_{stem}.md",
+            alt_cache / f"{bid_id}_{stem}.md",
+        ):
             if cand.is_file():
                 try:
                     chunks.append(cand.read_text(encoding="utf-8", errors="replace")[:12000])
