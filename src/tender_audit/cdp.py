@@ -176,7 +176,7 @@ def _open_missing_portals(port: int, urls: tuple[str, ...]) -> list[str]:
                     pg.goto(u, wait_until="domcontentloaded", timeout=15000)
                     opened.append(u)
     except PlaywrightError as exc:
-        logger.warning("Failed to open default tabs via CDP %s: %s", cdp_url, exc)
+        logger.warning("Failed to open default tabs via CDP http://127.0.0.1:%s: %s", port, exc)
     return opened
 
 
@@ -863,7 +863,7 @@ def extract_uvam_item_id(tender_dir: str | Path) -> str:
                     val = m.group(1)
                     return val[:7] if len(val) >= 9 else val
         except (OSError, RuntimeError, ValueError) as exc:
-            logger.warning("Failed to extract UVAM Item ID from %s: %s", pdf_path, exc)
+            logger.warning("Failed to extract UVAM Item ID from %s: %s", pdf, exc)
     return ""
 
 

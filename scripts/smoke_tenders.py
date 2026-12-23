@@ -11,6 +11,7 @@ import argparse
 import json
 import re
 import sys
+import time
 from pathlib import Path
 
 from tender_audit.checks import build_verified_facts
@@ -82,16 +83,46 @@ def discover_tenders(tenders_dir: Path, only: list[str] | None = None) -> list[P
     return folders
 
 
-def collect_snapshot(tenders_dir: Path, *, from_existing: bool, only: list[str] | None) -> dict[str, dict[str, object]]:
+def collect_snapshot(
+    tenders_dir: Path,
+    *,
+    from_existing: bool,
+    only: list[str] | None,
+    quiet: bool = False,
+) -> dict[str, dict[str, object]]:
     snapshot: dict[str, dict[str, object]] = {}
-    for folder in discover_tenders(tenders_dir, only):
+    folders = discover_tenders(tenders_dir, only)
+    total = len(folders)
+    t_all = time.monotonic()
+    for idx, folder in enumerate(folders, start=1):
+        t0 = time.monotonic()
+        mode_label = "reading existing" if from_existing else "running checks"
+        if not quiet:
+            print(f"[{idx}/{total}] {folder.name}: {mode_label}...", flush=True)
         vf_path = folder / "VERIFIED_FACTS.md"
         if not from_existing:
-            vf_path = build_verified_facts(folder)
+            def _on_progress(msg: str, *, _idx: int = idx, _name: str = folder.name, _t0: float = t0) -> None:
+                elapsed = time.monotonic() - _t0
+                print(f"  [{_idx}/{total} {_name} +{elapsed:5.1f}s] {msg}", flush=True)
+
+            vf_path = build_verified_facts(folder, on_progress=None if quiet else _on_progress)
         if not vf_path.is_file():
             snapshot[folder.name] = {"missing": True}
+            if not quiet:
+                print(f"[{idx}/{total}] {folder.name}: MISSING VERIFIED_FACTS.md", flush=True)
             continue
-        snapshot[folder.name] = summarize_verified_facts(vf_path.read_text(encoding="utf-8", errors="ignore"))
+        info = summarize_verified_facts(vf_path.read_text(encoding="utf-8", errors="ignore"))
+        snapshot[folder.name] = info
+        if not quiet:
+            elapsed = time.monotonic() - t0
+            print(
+                f"[{idx}/{total}] {folder.name}: done in {elapsed:.1f}s "
+                f"(sections={info.get('section_count')}, bids={info.get('unique_bid_id_count')}, "
+                f"pass={info.get('pass_lines')}, warn={info.get('warn_lines')}, fail={info.get('fail_lines')})",
+                flush=True,
+            )
+    if not quiet and total:
+        print(f"Finished {total} tender(s) in {time.monotonic() - t_all:.1f}s.", flush=True)
     return snapshot
 
 
@@ -134,9 +165,10 @@ def main() -> int:
     ap.add_argument("--baseline", type=Path, default=DEFAULT_BASELINE)
     ap.add_argument("--from-existing", action="store_true", help="Read existing VERIFIED_FACTS.md without re-running checks.")
     ap.add_argument("--tender", action="append", help="Restrict to specific tender folder name(s).")
+    ap.add_argument("-q", "--quiet", action="store_true", help="Suppress live per-step progress output.")
     args = ap.parse_args()
 
-    current = collect_snapshot(args.tenders_dir, from_existing=args.from_existing, only=args.tender)
+    current = collect_snapshot(args.tenders_dir, from_existing=args.from_existing, only=args.tender, quiet=args.quiet)
     if args.record:
         args.baseline.parent.mkdir(parents=True, exist_ok=True)
         args.baseline.write_text(json.dumps(current, indent=2, sort_keys=True) + "\n", encoding="utf-8")

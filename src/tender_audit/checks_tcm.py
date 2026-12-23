@@ -499,7 +499,7 @@ def _check_sr_tender_condition_rules(
             bid_turs = app_turs
     bid_turs.sort(key=lambda x: x[1])
     if len(bid_turs) >= 2:
-        (l1_bid_s, l1_tur_s), (l2_bid_s, l2_tur_s) = bid_turs[0], bid_turs[1]
+        (l1_bid_s, l1_tur_s), (_l2_bid_s, l2_tur_s) = bid_turs[0], bid_turs[1]
         sp_rule = _compute_sr_splitting_rule(l1_tur_s, l2_tur_s)
         nit_lbl = "Pre-decided splitting ENABLED" if has_nit_split else "Not stipulated in NIT (Para 5.1)"
         rec_by_bid: dict[str, float] = {}

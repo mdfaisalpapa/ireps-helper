@@ -10,6 +10,7 @@ import logging
 import re
 import urllib.request
 from collections import defaultdict
+from collections.abc import Callable
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -168,10 +169,6 @@ def _check_bidder_docs(root: Path, fin_text: str, nit_text: str) -> list[str]:
         r"Closing\s*Date/Time[^\d]*(\d{2}/\d{2}/\d{4})", nit_text, re.I
     )
     closing_dt = datetime.strptime(m_close.group(1), "%d/%m/%Y") if m_close else None
-    plain_nit_dt = _clean_nit_text(nit_text).replace("**", "") if nit_text else ""
-    m_pub = re.search(r"Publishing\s*Date\s*/\s*Time\s*\|\s*(\d{2}/\d{2}/\d{4})", plain_nit_dt, re.I)
-    pub_dt = datetime.strptime(m_pub.group(1), "%d/%m/%Y") if m_pub else None
-
     cache_dir = root / "_extracted_bidder"
     out: list[str] = []
     for bid_id in eval_ids:
@@ -189,7 +186,6 @@ def _check_bidder_docs(root: Path, fin_text: str, nit_text: str) -> list[str]:
                     for k in ("local", "makeinindia", "-lc", "_lc", "self_decla", "delcer", "cacert")
                 )
                 pct_num = _extract_lc_pct(txt, is_ded_lc=is_ded_lc)
-                m_pct = pct_num is not None
                 if pct_num is not None and (lc_pct == "?" or is_ded_lc):
                     lc_pct = f"{pct_num}%"
                 found_udin = _extract_udin(txt)
@@ -1021,36 +1017,6 @@ def _check_tech_deviations(root: Path) -> list[str]:
             )
         out.append("")
 
-        # Financial Tabulation Line-Item Arithmetic Check
-        math_rows = 0
-        math_errs: list[str] = []
-        for m_row in re.finditer(
-            r"\|\s*[^|/]+?/\s*\(\s*(L\d+)\s*\)\s*/\s*\[(\d+)\][^|]*\|\s*([\d,.]+)\s*\|\s*Basic\s*Rate-\s*Rs\.?([\d,.]+),\s*Uncond\.\s*Discount-\s*([\d.]+)%,\s*Packing\s*Charges-\s*Rs\.?([\d,.]+),\s*Forwarding-\s*Rs\.?([\d,.]+)\s*Freight-\s*Rs\.?([\d,.]+),\s*GST-\s*Extra\s*([\d.]+)%\s*\|\s*([\d,.]+)\s*\|\s*([\d,.]+)",
-            fin_text,
-            re.I,
-        ):
-            math_rows += 1
-            rk, bid_id = m_row.group(1), m_row.group(2)
-            qty = _parse_num(m_row.group(3))
-            basic = _parse_num(m_row.group(4))
-            disc = float(m_row.group(5))
-            pkg = _parse_num(m_row.group(6))
-            fwd = _parse_num(m_row.group(7))
-            fr = _parse_num(m_row.group(8))
-            gst = float(m_row.group(9))
-            tur = _parse_num(m_row.group(10))
-            all_incl_v = _parse_num(m_row.group(11))
-            calc_tur = (basic * (1.0 - disc / 100.0) + pkg + fwd + fr) * (1.0 + gst / 100.0)
-            if abs(calc_tur - tur) > max(0.02, 0.0005 * tur):
-                math_errs.append(f"{rk} (`{bid_id}`): calc TUR `{_fmt_rate(calc_tur)}` != `{_fmt_rate(tur)}`")
-            if all_incl_v > 0 and abs(tur * qty - all_incl_v) > max(1.0, 0.0005 * all_incl_v):
-                math_errs.append(f"{rk} (`{bid_id}`): TUR*Qty `{tur*qty:,.2f}` != All-Incl `{all_incl_v:,.2f}`")
-        if math_rows:
-            if math_errs:
-                out.append(f"- **Financial Tabulation Math Check**: **⚠️ {len(math_errs)} MISMATCH(ES)** — {'; '.join(math_errs[:4])}")
-            else:
-                out.append(f"- **Financial Tabulation Math Check**: **PASS — All `{math_rows}/{math_rows}` bidder rows verified (TUR & All-Incl Value)**")
-
     return out
 
 
@@ -1700,10 +1666,6 @@ def _resolve_uvam_details_by_bid_id(root: Path, fin_text: str, nit_text: str = "
         r"Closing\s*Date/Time[^\d]*(\d{2}/\d{2}/\d{4})", nit_text, re.I
     )
     closing_dt = datetime.strptime(m_close.group(1), "%d/%m/%Y") if m_close else None
-    plain_nit_dt = _clean_nit_text(nit_text).replace("**", "") if nit_text else ""
-    m_pub = re.search(r"Publishing\s*Date\s*/\s*Time\s*\|\s*(\d{2}/\d{2}/\d{4})", plain_nit_dt, re.I)
-    pub_dt = datetime.strptime(m_pub.group(1), "%d/%m/%Y") if m_pub else None
-
     dev_pos = uvam_text.find("Developmental Vendors")
     vid_info: dict[str, dict[str, str]] = {}
     uvam_entries: list[tuple[str, dict[str, str], str]] = []

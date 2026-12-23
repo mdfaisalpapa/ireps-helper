@@ -6,9 +6,11 @@ import difflib
 import html as _html
 import json
 import logging
+import os
 import re
 import urllib.request
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -228,35 +230,70 @@ def _extract_nit_pl(plain_nit: str) -> str:
 _OCR_DONE_MARKER = "<!-- ocr_done:v1 -->"
 
 
-def _extract_pdf_cached(pdf_path: Path, cache_dir: Path, bid_id: str) -> str:
+def _extract_pdf_cached(
+    pdf_path: Path,
+    cache_dir: Path,
+    bid_id: str,
+    *,
+    alt_cache_dirs: tuple[Path, ...] = (),
+    on_progress: Any = None,
+) -> str:
     cache_dir.mkdir(parents=True, exist_ok=True)
-    cached = cache_dir / f"{bid_id}_{pdf_path.stem}.md"
-    if cached.is_file():
-        c_txt = cached.read_text(encoding="utf-8", errors="replace")
-        if _OCR_DONE_MARKER in c_txt:
-            return c_txt
-        if cached.stat().st_size > 200:
-            pages = re.split(r"<!--\s*Page\s+\d+\s*-->", c_txt)[1:] or [c_txt]
-            needs_reocr = any(
-                ("IREPS-CRIS" in p or "Signature Not" in p) and len(_IREPS_SIG_RE.sub("", p).strip()) < 50
-                for p in pages
-            )
-            if not needs_reocr and len(_IREPS_SIG_RE.sub("", c_txt).strip()) >= 50:
+    fname = f"{bid_id}_{pdf_path.stem}.md"
+    cached = cache_dir / fname
+    for cand in (cached, *(d / fname for d in alt_cache_dirs)):
+        if cand.is_file():
+            c_txt = cand.read_text(encoding="utf-8", errors="replace")
+            if _OCR_DONE_MARKER in c_txt:
                 return c_txt
+            if cand.stat().st_size > 200:
+                pages = re.split(r"<!--\s*Page\s+\d+\s*-->", c_txt)[1:] or [c_txt]
+                needs_reocr = any(
+                    ("IREPS-CRIS" in p or "Signature Not" in p) and len(_IREPS_SIG_RE.sub("", p).strip()) < 50
+                    for p in pages
+                )
+                if not needs_reocr and len(_IREPS_SIG_RE.sub("", c_txt).strip()) >= 50:
+                    return c_txt
 
     doc = pymupdf.open(pdf_path)
-    parts: list[str] = []
+    n_pages = len(doc)
+    page_texts: dict[int, str] = {}
+    ocr_indices: list[int] = []
     try:
         for i, page in enumerate(doc):
             t = (page.get_text("text") or "").strip()
             t_clean = _IREPS_SIG_RE.sub("", t).strip()
             if len(t_clean) < 50:
-                pix = page.get_pixmap(dpi=200)
-                img = Image.frombytes("RGBA" if pix.alpha else "RGB", [pix.width, pix.height], pix.samples)
-                t = (pytesseract.image_to_string(img) or "").strip()
-            parts.append(f"<!-- Page {i + 1} -->\n{t}")
+                ocr_indices.append(i)
+            else:
+                page_texts[i] = t
+        if ocr_indices:
+            os.environ.setdefault("OMP_THREAD_LIMIT", "1")
+            workers = min(6, max(1, (os.cpu_count() or 2) - 1), len(ocr_indices))
+            if on_progress and len(ocr_indices) >= 5:
+                on_progress(f"OCR {pdf_path.name} ({len(ocr_indices)}/{n_pages} scanned pages, {workers}w)...")
+            if workers == 1:
+                for idx in ocr_indices:
+                    pix = doc[idx].get_pixmap(dpi=200)
+                    img = Image.frombytes("RGBA" if pix.alpha else "RGB", [pix.width, pix.height], pix.samples)
+                    page_texts[idx] = (pytesseract.image_to_string(img) or "").strip()
+            else:
+                batch_size = workers * 2
+                with ThreadPoolExecutor(max_workers=workers) as pool:
+                    for start in range(0, len(ocr_indices), batch_size):
+                        if on_progress and len(ocr_indices) >= 12 and start > 0:
+                            on_progress(f"OCR {pdf_path.name} ({start}/{len(ocr_indices)} scanned pages)...")
+                        batch = ocr_indices[start : start + batch_size]
+                        imgs: list[tuple[int, Image.Image]] = []
+                        for idx in batch:
+                            pix = doc[idx].get_pixmap(dpi=200)
+                            img = Image.frombytes("RGBA" if pix.alpha else "RGB", [pix.width, pix.height], pix.samples)
+                            imgs.append((idx, img))
+                        for idx, txt in zip(batch, pool.map(lambda pair: (pytesseract.image_to_string(pair[1]) or "").strip(), imgs), strict=True):
+                            page_texts[idx] = txt
     finally:
         doc.close()
+    parts = [f"<!-- Page {i + 1} -->\n{page_texts.get(i, '')}" for i in range(n_pages)]
     text = "\n\n".join(parts) + f"\n{_OCR_DONE_MARKER}\n"
     cached.write_text(text, encoding="utf-8")
     return text
@@ -532,6 +569,7 @@ def _evaluate_special_eligibility(
     tech_md: str,
     fin_md: str = "",
     docs_map: dict[str, dict[str, str]] | None = None,
+    on_progress: Any = None,
 ) -> dict[str, Any]:
     """Deterministically evaluate NIT Section 4 Special Eligibility Criteria across all bidders."""
     findings: list[str] = []
@@ -725,8 +763,11 @@ def _evaluate_special_eligibility(
             pdfs = sorted(bdir.glob("*.pdf")) if bdir.is_dir() else []
             dealer_key = re.sub(r"\s*\(\d+\)\s*$", "", dealer_name).split("-")[0].strip().lower() if dealer_name else ""
             auth_hits: list[tuple[str, bool, str]] = []  # (filename, is_valid_auth, detail)
+            if on_progress and pdfs:
+                on_progress(f"Scanning OEM auth docs for {firm} ({len(pdfs)} PDFs)...")
+            alt_caches = (root / "_extracted_bidder",)
             for p in pdfs:
-                txt = _extract_pdf_cached(p, cache_dir, bid_id)
+                txt = _extract_pdf_cached(p, cache_dir, bid_id, alt_cache_dirs=alt_caches, on_progress=on_progress)
                 low = txt.lower()
                 has_auth = bool(
                     re.search(

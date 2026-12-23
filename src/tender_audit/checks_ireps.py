@@ -1273,6 +1273,9 @@ def _check_nit_and_eligibility(
     nit_text: str,
     fin_text: str,
     parsed_ireps: ParsedIreps | None = None,
+    docs_map: dict[str, dict[str, str]] | None = None,
+    elig_res: dict[str, Any] | None = None,
+    on_progress: Any = None,
 ) -> list[str]:
     """Check NIT attachments vs _common_docs, diff NIT clauses, and enforce sacrosanct eligibility."""
     out: list[str] = []
@@ -1650,9 +1653,15 @@ def _check_nit_and_eligibility(
                 )
 
     if tech_md:
-        from .checks_bidder_docs import _extract_bidder_docs_map
-        _dmap = _extract_bidder_docs_map(root, fin_text, nit_text)
-        elig_res = _evaluate_special_eligibility(root, nit_text, tech_md, fin_text, docs_map=_dmap)
+        if elig_res is None:
+            if docs_map is None:
+                from .checks_bidder_docs import _extract_bidder_docs_map
+                _dmap = _extract_bidder_docs_map(root, fin_text, nit_text, on_progress=on_progress)
+            else:
+                _dmap = docs_map
+            elig_res = _evaluate_special_eligibility(
+                root, nit_text, tech_md, fin_text, docs_map=_dmap, on_progress=on_progress
+            )
         elig_findings = elig_res["findings"]
         if elig_findings:
             out.append(
@@ -1846,25 +1855,6 @@ def _check_pvc_vs_earlier_tender(root: Path, nit_text: str, tech_md: str, eo_tex
         except (OSError, json.JSONDecodeError, ValueError, TypeError) as exc:
             logger.warning("Failed to read zonal_pos_cache in %s: %s", root, exc)
 
-    zp_cache = root / "_extracted" / "zonal_pos_cache.json"
-    if zp_cache.is_file():
-        try:
-            zp_data = json.loads(zp_cache.read_text(encoding="utf-8"))
-            for zk, zv in zp_data.items():
-                if not isinstance(zv, str):
-                    continue
-                for m_pvc in re.finditer(r"PVC\s*[:|=]\s*(NOT\s*APPLICABLE|APPLICABLE)", zv, re.I):
-                    val = re.sub(r"\s+", " ", m_pvc.group(1)).strip().upper()
-                    if val == "NOT APPLICABLE":
-                        prev_na_hits.append(f"ZonalPO F/{zk}")
-                    else:
-                        prev_app_hits.append(f"ZonalPO F/{zk}")
-                if not prev_app_hits and re.search(r"Price\s*Variation\s*Clause\b", zv, re.I):
-                    if any(k in zv.lower() for k in ("p.o.no", "purchase order", "history sheet")):
-                        prev_app_hits.append(f"ZonalPO F/{zk}")
-        except (OSError, json.JSONDecodeError, ValueError, TypeError) as exc:
-            logger.warning("Failed to read %s: %s", zp_cache, exc)
-
     if prev_app_hits and prev_na_hits:
         prev_status = "Mixed (some POs Applicable, some Not Applicable)"
         prev_ref = f"Applicable at {', '.join(prev_app_hits[:3])}; Not Applicable at {', '.join(prev_na_hits[:3])}"
@@ -2038,7 +2028,6 @@ def _check_supplier_class_and_local_content(
 
     # 3. Evaluate each bidder against MII Class-I / Local Content rules (cross-checking uploaded PDFs)
     docs_map = _extract_bidder_docs_map(root, fin_text, nit_text)
-    attached_for_devs = _scan_attached_commercial_deviations(root) if (root and fin_text) else {}
     all_firms = sorted(set(lc_decl_complied) | set(lc_pct_map))
     if all_firms:
         deviations: list[str] = []

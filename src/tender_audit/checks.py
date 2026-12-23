@@ -313,11 +313,22 @@ def _tabulate_section_lines(
     return out
 
 
-def _build_eligibility_subcriteria_section(root: Path, nit_text: str, tech_md: str, fin_text: str = "") -> list[str]:
-    from tender_audit.checks_bidder_docs import _extract_bidder_docs_map
-    from tender_audit.checks_common import _evaluate_special_eligibility
-
-    res = _evaluate_special_eligibility(root, nit_text, tech_md, fin_text, docs_map=_extract_bidder_docs_map(root, fin_text, nit_text))
+def _build_eligibility_subcriteria_section(
+    root: Path,
+    nit_text: str,
+    tech_md: str,
+    fin_text: str = "",
+    docs_map: dict[str, dict[str, str]] | None = None,
+    elig_res: dict[str, Any] | None = None,
+) -> list[str]:
+    if elig_res is not None:
+        res = elig_res
+    else:
+        from tender_audit.checks_common import _evaluate_special_eligibility
+        if docs_map is None:
+            from tender_audit.checks_bidder_docs import _extract_bidder_docs_map
+            docs_map = _extract_bidder_docs_map(root, fin_text, nit_text)
+        res = _evaluate_special_eligibility(root, nit_text, tech_md, fin_text, docs_map=docs_map)
     rows = res.get("sub_criteria_rows") or []
     ext = res.get("extracted_requirements") or {}
     if not rows:
@@ -550,8 +561,15 @@ def _build_verified_facts_impl(root: Path, on_progress: Callable[[str], None] | 
     tc_label = tc_path.name if tc_path is not None else "01_TC_Minutes_Page.md"
     eo_label = eo_path.name if eo_path is not None else "eoffice_file_text.md"
     sec3_raw: list[str] = [*corrigendum_lines]
+    from tender_audit.checks_common import _evaluate_special_eligibility
+    _emit("Evaluating special eligibility & OEM authorization...")
+    elig_res = (
+        _evaluate_special_eligibility(root, nit_text, tech_md, fin_text, docs_map=docs_map, on_progress=on_progress)
+        if tech_md
+        else None
+    )
     check_steps: list[tuple[str, str, Callable[[], list[str]]]] = [
-        ("NIT & eligibility", f"{nit_label}, {fin_label}", lambda: _check_nit_and_eligibility(root, nit_text, fin_text, parsed_ireps=parsed_ireps)),
+        ("NIT & eligibility", f"{nit_label}, {fin_label}", lambda: _check_nit_and_eligibility(root, nit_text, fin_text, parsed_ireps=parsed_ireps, docs_map=docs_map, elig_res=elig_res, on_progress=on_progress)),
         ("eligibility mode & performance", f"{nit_label}, {tech_label}, {fin_label}", lambda: _check_eligibility_mode_and_performance(root, nit_text, tech_md, fin_text)),
         ("supplier class & local content", f"{nit_label}, {tech_label}, {fin_label}", lambda: _check_supplier_class_and_local_content(nit_text, tech_md, root=root, fin_text=fin_text)),
         ("EMD & bid securing declaration", f"{nit_label}, {tech_label}, {fin_label}, bidder_docs/", lambda: _check_emd_and_bid_securing_declaration(root, nit_text, tech_md, fin_text, docs_map=docs_map)),
@@ -629,7 +647,7 @@ def _build_verified_facts_impl(root: Path, on_progress: Callable[[str], None] | 
         f"## 3. {nit_hdr_link} Baseline Diff, Sacrosanct Eligibility, Payment Terms & Additional NIT Checks",
         *_tabulate_section_lines(sec3_raw, root),
         "",
-        *_build_eligibility_subcriteria_section(root, nit_text, tech_md, fin_text),
+        *_build_eligibility_subcriteria_section(root, nit_text, tech_md, fin_text, docs_map=docs_map, elig_res=elig_res),
         "",
         "## 4. Rate Justification (Vetted Estimate, History Sheet & Comparable Zonal POs)",
         *_build_rate_justification_section(root, fin_text, nit_text, eo_text, tech_md=tech_md),

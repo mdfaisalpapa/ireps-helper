@@ -2013,25 +2013,6 @@ def _check_quantity_review(root: Path, eo_text: str, nit_text: str, tc_text: str
     finally:
         doc.close()
 
-    zp_cache = root / "_extracted" / "zonal_pos_cache.json"
-    if zp_cache.is_file():
-        try:
-            zp_data = json.loads(zp_cache.read_text(encoding="utf-8"))
-            for zk, zv in zp_data.items():
-                if not isinstance(zv, str):
-                    continue
-                for m_pvc in re.finditer(r"PVC\s*[:|=]\s*(NOT\s*APPLICABLE|APPLICABLE)", zv, re.I):
-                    val = re.sub(r"\s+", " ", m_pvc.group(1)).strip().upper()
-                    if val == "NOT APPLICABLE":
-                        prev_na_hits.append(f"ZonalPO F/{zk}")
-                    else:
-                        prev_app_hits.append(f"ZonalPO F/{zk}")
-                if not prev_app_hits and re.search(r"Price\s*Variation\s*Clause\b", zv, re.I):
-                    if any(k in zv.lower() for k in ("p.o.no", "purchase order", "history sheet")):
-                        prev_app_hits.append(f"ZonalPO F/{zk}")
-        except (OSError, json.JSONDecodeError, ValueError, TypeError) as exc:
-            logger.warning("Failed to read zonal_pos_cache in %s: %s", root, exc)
-
     return out
 
 
@@ -2080,24 +2061,6 @@ def _extract_complete_eoffice_highlights(root: Path) -> list[str]:
     finally:
         doc.close()
 
-    zp_cache = root / "_extracted" / "zonal_pos_cache.json"
-    if zp_cache.is_file():
-        try:
-            zp_data = json.loads(zp_cache.read_text(encoding="utf-8"))
-            for zk, zv in zp_data.items():
-                if not isinstance(zv, str):
-                    continue
-                for m_pvc in re.finditer(r"PVC\s*[:|=]\s*(NOT\s*APPLICABLE|APPLICABLE)", zv, re.I):
-                    val = re.sub(r"\s+", " ", m_pvc.group(1)).strip().upper()
-                    if val == "NOT APPLICABLE":
-                        prev_na_hits.append(f"ZonalPO F/{zk}")
-                    else:
-                        prev_app_hits.append(f"ZonalPO F/{zk}")
-                if not prev_app_hits and re.search(r"Price\s*Variation\s*Clause\b", zv, re.I):
-                    if any(k in zv.lower() for k in ("p.o.no", "purchase order", "history sheet")):
-                        prev_app_hits.append(f"ZonalPO F/{zk}")
-        except (OSError, json.JSONDecodeError, ValueError, TypeError) as exc:
-            logger.warning("Failed to read zonal_pos_cache in %s: %s", root, exc)
     return out
 
 

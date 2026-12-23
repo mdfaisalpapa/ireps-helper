@@ -256,3 +256,55 @@ def test_markdown_fallback_and_write_parsed_ireps(tmp_path: Path) -> None:
     assert data["fin_source"] == "ireps_fin_tabulation.md"
     assert len(data["financial_quotes"]) == 1
     assert data["financial_quotes"][0]["bid_id"] == "998877"
+
+
+def test_extract_pdf_cached_reuses_alt_cache_dirs(tmp_path: Path) -> None:
+    from tender_audit.checks_common import _OCR_DONE_MARKER, _extract_pdf_cached
+
+    primary = tmp_path / "_extracted_bidder"
+    alt = tmp_path / "_extracted_alt"
+    alt.mkdir()
+    fake_pdf = tmp_path / "missing_alt.pdf"
+    (alt / "20924102_missing_alt.md").write_text(
+        f"<!-- Page 1 -->\nCached from alt\n{_OCR_DONE_MARKER}\n",
+        encoding="utf-8",
+    )
+
+    out = _extract_pdf_cached(fake_pdf, primary, "20924102", alt_cache_dirs=(alt,))
+    assert "Cached from alt" in out
+    assert _OCR_DONE_MARKER in out
+
+
+def test_extract_pdf_cached_reports_on_progress(tmp_path: Path, monkeypatch) -> None:
+    import pymupdf
+    import tender_audit.checks_common as cc
+
+    pdf_path = tmp_path / "scan5.pdf"
+    doc = pymupdf.open()
+    for _ in range(5):
+        doc.new_page(width=100, height=100)
+    doc.save(pdf_path)
+    doc.close()
+
+    monkeypatch.setattr(cc.pytesseract, "image_to_string", lambda _img: "OCR page text")
+    events: list[str] = []
+    out = cc._extract_pdf_cached(pdf_path, tmp_path / "_extracted", "20924103", on_progress=events.append)
+    assert cc._OCR_DONE_MARKER in out
+    assert any("OCR scan5.pdf (5/5 scanned pages" in e for e in events)
+
+
+def test_build_eligibility_subcriteria_section_uses_passed_elig_res(tmp_path: Path, monkeypatch) -> None:
+    import tender_audit.checks as checks
+    import tender_audit.checks_common as cc
+
+    def _boom(*_a, **_kw):
+        raise AssertionError("_evaluate_special_eligibility should not be called when elig_res is provided")
+
+    monkeypatch.setattr(cc, "_evaluate_special_eligibility", _boom)
+    out = checks._build_eligibility_subcriteria_section(
+        tmp_path,
+        "",
+        "",
+        elig_res={"clauses": [], "bidders": [], "matrix": []},
+    )
+    assert isinstance(out, list)
