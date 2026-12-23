@@ -130,6 +130,7 @@ def _extract_folder_impl(
     root: Path,
     force: bool = False,
     on_progress: Callable[[str], None] | None = None,
+    only_files: set[str] | None = None,
 ) -> list[Path]:
     extracted_dir = root / "_extracted"
     extracted_dir.mkdir(parents=True, exist_ok=True)
@@ -140,10 +141,12 @@ def _extract_folder_impl(
     )
     ignored_boilerplate = [p.name for p in all_pdfs if p.name in IGNORED_BOILERPLATE_PDFS]
     pdf_files = [p for p in all_pdfs if p.name not in IGNORED_BOILERPLATE_PDFS]
+    if only_files is not None:
+        pdf_files = [p for p in pdf_files if p.name in only_files]
 
     common_dir = _find_common_docs_dir(root)
     is_common_root = bool(common_dir and root == common_dir)
-    common_refreshed = False
+    common_refreshed: set[str] = set()
     outputs: list[Path] = []
     extracted_records: list[dict[str, object]] = []
     cached_files: list[str] = []
@@ -161,9 +164,20 @@ def _extract_folder_impl(
             canonical_pdf = _resolve_common_canonical_pdf(pdf_path, common_dir)
             if canonical_pdf is not None:
                 common_extracted = common_dir / "_extracted" / f"{canonical_pdf.stem}.md"
-                if (force and not common_refreshed) or not common_extracted.is_file() or common_extracted.stat().st_mtime < canonical_pdf.stat().st_mtime:
-                    extract_folder(common_dir, force=force)
-                    common_refreshed = True
+                canonical_key = canonical_pdf.name.lower()
+                if (
+                    (force and canonical_key not in common_refreshed)
+                    or not common_extracted.is_file()
+                    or common_extracted.stat().st_mtime < canonical_pdf.stat().st_mtime
+                ):
+                    with attach_tender_log(common_dir):
+                        _extract_folder_impl(
+                            common_dir,
+                            force=force,
+                            on_progress=on_progress,
+                            only_files={canonical_pdf.name},
+                        )
+                    common_refreshed.add(canonical_key)
                 if common_extracted.is_file():
                     content = common_extracted.read_text(encoding="utf-8")
                     header = f"<!-- Shared from _common_docs/{canonical_pdf.name} -->\n"
@@ -262,6 +276,7 @@ def _extract_folder_impl(
         "ignored_boilerplate": ignored_boilerplate,
         "failed": failed_records,
     }
-    (extracted_dir / SUMMARY_FILENAME).write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+    if only_files is None:
+        (extracted_dir / SUMMARY_FILENAME).write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
 
     return outputs

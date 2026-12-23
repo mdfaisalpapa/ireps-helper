@@ -68,6 +68,38 @@ class TestCommonDocsDeduplication(unittest.TestCase):
             self.assertEqual(summary["counts"]["reused_common_docs"], 2)
             self.assertEqual(summary["counts"]["failed"], 0)
 
+    def test_common_docs_refresh_only_extracts_matched_canonical_pdf(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            common_dir = base / "_common_docs"
+            common_dir.mkdir()
+            _make_text_pdf(
+                common_dir / "Annexure-E.pdf",
+                "Annexure E Integrity Pact declaration text exceeding fifty characters for extraction.",
+            )
+            # Unreferenced corrupt PDF should never be touched when only Annexure-E is matched
+            (common_dir / "Unused_Heavy.pdf").write_bytes(b"not a valid pdf")
+            manifest = {
+                "version": 1,
+                "common_attachments": [
+                    {
+                        "canonical_file": "Annexure-E.pdf",
+                        "match_patterns": [r"^annexure[-\s]*e$"],
+                    }
+                ],
+            }
+            (common_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+            tender_dir = base / "03267777"
+            tender_dir.mkdir()
+            (tender_dir / "Annexure_E.pdf").write_bytes(b"%PDF-1.4 dummy")
+
+            outputs = parser.extract_folder(tender_dir, force=False)
+            self.assertEqual([p.name for p in outputs], ["Annexure_E.md"])
+            self.assertTrue((common_dir / "_extracted" / "Annexure-E.md").is_file())
+            self.assertFalse((common_dir / "_extracted" / "Unused_Heavy.md").exists())
+            self.assertFalse((common_dir / "_extracted" / parser.SUMMARY_FILENAME).exists())
+
     def test_extract_folder_records_boilerplate_cached_and_failed_pdfs(self):
         with tempfile.TemporaryDirectory() as td:
             tender_dir = Path(td) / "03268888"

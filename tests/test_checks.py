@@ -48,6 +48,78 @@ class TestUnitHelpers(unittest.TestCase):
             self.assertEqual(res["status"], "cv2_missing")
             self.assertFalse((cache_dir / "123456_dummy.qr.json").exists())
 
+    def test_decode_pdf_qr_url_prioritizes_udyam_and_skips_plain_text(self) -> None:
+        import pymupdf
+
+        gst_qr = "Legal Name: TEST\nGSTIN:27AEEPJ5919D1ZM"
+        nsic_url = "http://www.nsicspronline.com/appAdministrator/QRScan.aspx?c=1"
+        udyam_url = "https://udyamregistration.gov.in/verifyudyambarcode.aspx?verifyudrn=abc"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            pdf_path = Path(tmp) / "bundle.pdf"
+            doc = pymupdf.open()
+            for idx in range(8):
+                page = doc.new_page(width=200, height=200)
+                if idx == 7:
+                    page.draw_rect(page.rect, color=(0, 0, 1), fill=(0, 0, 1))
+                    page.insert_text((20, 40), "UDYAM REGISTRATION CERTIFICATE")
+                else:
+                    page.draw_rect(page.rect, color=(1, 0, 0), fill=(1, 0, 0))
+                    page.insert_text((20, 40), "GSTIN CERTIFICATE")
+            doc.save(pdf_path)
+            doc.close()
+
+            seen_blue: list[bool] = []
+
+            def _udyam_after_gst_and_nsic(img, _det):
+                if img.ndim == 3:
+                    seen_blue.append(bool(img[0, 0, 0] > img[0, 0, 2]))
+                seq = [gst_qr, nsic_url, udyam_url]
+                idx = getattr(_udyam_after_gst_and_nsic, "n", 0)
+                _udyam_after_gst_and_nsic.n = idx + 1
+                return seq[idx] if idx < len(seq) else ""
+
+            with mock.patch("tender_audit.checks_bidder_docs._try_decode_qr_image", side_effect=_udyam_after_gst_and_nsic):
+                res = checks._decode_pdf_qr_url(pdf_path, max_pages=1)
+            self.assertEqual(res, udyam_url)
+            self.assertTrue(seen_blue and seen_blue[0])
+
+            seq_fallback = iter([gst_qr, nsic_url])
+            with mock.patch("tender_audit.checks_bidder_docs._try_decode_qr_image", side_effect=lambda _i, _d: next(seq_fallback, "")):
+                self.assertEqual(checks._decode_pdf_qr_url(pdf_path, max_pages=1), nsic_url)
+
+            with mock.patch("tender_audit.checks_bidder_docs._try_decode_qr_image", return_value=gst_qr):
+                self.assertEqual(checks._decode_pdf_qr_url(pdf_path, max_pages=1), "")
+
+    def test_verify_udyam_qr_cached_redecodes_legacy_non_url_non_official(self) -> None:
+        import json
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_dir = Path(tmp) / "cache"
+            cache_dir.mkdir()
+            pdf_path = Path(tmp) / "bundle.pdf"
+            pdf_path.write_bytes(b"%PDF-1.4\n")
+
+            qcache = cache_dir / "20750047_bundle.qr.json"
+            qcache.write_text(
+                json.dumps({"status": "non_official", "host": "unknown", "qr_url": "GSTIN:27AEEPJ5919D1ZM"}),
+                encoding="utf-8",
+            )
+            with mock.patch("tender_audit.checks_bidder_docs._decode_pdf_qr_url", return_value="") as m_dec:
+                res = checks._verify_udyam_qr_cached(pdf_path, cache_dir, "20750047")
+            self.assertEqual(m_dec.call_count, 1)
+            self.assertEqual(res["status"], "no_qr")
+
+            nsic_url = "http://www.nsicspronline.com/appAdministrator/QRScan.aspx?c=1"
+            qcache.write_text(
+                json.dumps({"status": "non_official", "host": "www.nsicspronline.com", "qr_url": nsic_url}),
+                encoding="utf-8",
+            )
+            with mock.patch("tender_audit.checks_bidder_docs._decode_pdf_qr_url") as m_dec2:
+                res2 = checks._verify_udyam_qr_cached(pdf_path, cache_dir, "20750047")
+            m_dec2.assert_not_called()
+            self.assertEqual(res2["status"], "non_official")
+
     def test_pvc_updation_math(self) -> None:
         ok_tc = (
             "P1 = (82.30/100) X [20 + (46 X 28126/23783) + (14 X 105.9/107.3) + (10 X 153.2/149.9) + (10 X 105.2/111)] "

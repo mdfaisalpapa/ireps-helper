@@ -1042,21 +1042,58 @@ def _check_tech_deviations(root: Path) -> list[str]:
 
 
 def _decode_pdf_qr_url(pdf_path: Path, max_pages: int = 6) -> str:
-    """Multi-stage QR decoder: embedded images, 250 DPI full page, and corner/half crops with Otsu/adaptive threshold."""
+    """Multi-stage QR decoder: prioritize UDYAM/MSME/NSIC pages, prefer official Udyam URLs over non-URL QRs."""
     try:
         import cv2
         import numpy as np
     except ImportError:
         return "__CV2_MISSING__"
+
+    def _qr_kind(val: str) -> str:
+        try:
+            p = urlparse(val)
+        except ValueError:
+            return "other"
+        scheme = p.scheme.lower()
+        host = (p.hostname or "").lower()
+        if (
+            scheme == "https"
+            and host in _OFFICIAL_UDYAM_HOSTS
+            and p.path.lower().startswith("/verifyudyambarcode.aspx")
+        ):
+            return "udyam"
+        if scheme in ("http", "https") and host:
+            return "url"
+        return "other"
+
+    first_url = ""
+
+    def _accept(val: str) -> str:
+        nonlocal first_url
+        if not val:
+            return ""
+        kind = _qr_kind(val)
+        if kind == "udyam":
+            return val
+        if kind == "url" and not first_url:
+            first_url = val
+        return ""
+
     det = cv2.QRCodeDetector()
     doc = pymupdf.open(pdf_path)
     try:
-        pages = list(doc[:max_pages])
-        # Prefer pages containing UDYAM / MSME / NSIC text first
-        prio = [p for p in pages if any(k in (p.get_text("text") or "").upper() for k in ("UDYAM", "MSME", "NSIC"))]
-        ordered_pages = prio + [p for p in pages if p not in prio]
+        scan_limit = min(len(doc), 50)
+        # Prioritize pages containing UDYAM / MSME / NSIC text before applying max_pages
+        prio_idx = [
+            i
+            for i in range(scan_limit)
+            if any(k in (doc[i].get_text("text") or "").upper() for k in ("UDYAM", "MSME", "NSIC"))
+        ]
+        prio_set = set(prio_idx)
+        ordered_idx = (prio_idx + [i for i in range(scan_limit) if i not in prio_set])[:max_pages]
 
-        for page in ordered_pages:
+        for page_idx in ordered_idx:
+            page = doc[page_idx]
             # Pass A: Embedded images (composite 4-channel RGBA onto white)
             for im in page.get_images(full=True):
                 raw = doc.extract_image(im[0])["image"]
@@ -1067,12 +1104,12 @@ def _decode_pdf_qr_url(pdf_path: Path, max_pages: int = 6) -> str:
                     alpha = arr[:, :, 3:4] / 255.0
                     arr = (arr[:, :, :3] * alpha + 255.0 * (1.0 - alpha)).astype(np.uint8)
                 v = _try_decode_qr_image(arr, det)
-                if v:
+                if _accept(v):
                     return v
                 gray_im = cv2.cvtColor(arr, cv2.COLOR_BGR2GRAY) if arr.ndim == 3 else arr
                 _, otsu_im = cv2.threshold(gray_im, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
                 v = _try_decode_qr_image(otsu_im, det)
-                if v:
+                if _accept(v):
                     return v
 
             # Pass B: 250 DPI page render (raw, Otsu, adaptive)
@@ -1084,7 +1121,7 @@ def _decode_pdf_qr_url(pdf_path: Path, max_pages: int = 6) -> str:
             adap = cv2.adaptiveThreshold(gray, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY, 31, 10)
             for img in (bgr, otsu, adap):
                 v = _try_decode_qr_image(img, det)
-                if v:
+                if _accept(v):
                     return v
 
             # Pass C: Halves & 45%x45% corners (raw, Otsu, adaptive, + 2x corner upscale)
@@ -1098,16 +1135,16 @@ def _decode_pdf_qr_url(pdf_path: Path, max_pages: int = 6) -> str:
                 ca = cv2.adaptiveThreshold(cg, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY, 31, 10)
                 for img in (crop, co, ca):
                     v = _try_decode_qr_image(img, det)
-                    if v:
+                    if _accept(v):
                         return v
             for crop in corners:
                 up2 = cv2.resize(crop, (0, 0), fx=2, fy=2, interpolation=cv2.INTER_CUBIC)
                 v = _try_decode_qr_image(up2, det)
-                if v:
+                if _accept(v):
                     return v
     finally:
         doc.close()
-    return ""
+    return first_url
 
 
 def _extract_bidder_docs_map(
@@ -1929,8 +1966,12 @@ def _verify_udyam_qr_cached(
     if qcache.is_file():
         try:
             data = json.loads(qcache.read_text(encoding="utf-8"))
-            if data.get("status") in ("verified", "mismatch", "non_official", "not_found") or (
-                data.get("status") == "no_qr" and data.get("decoder_v") == 2
+            st = data.get("status")
+            qr_cached_url = str(data.get("qr_url", "")).strip().lower()
+            if (
+                st in ("verified", "mismatch", "not_found")
+                or (st == "non_official" and qr_cached_url.startswith(("http://", "https://")))
+                or (st == "no_qr" and data.get("decoder_v") == 2)
             ):
                 if data.get("status") in ("verified", "mismatch") and pdf_udyam_no and data.get("udyam_no"):
                     data["status"] = (
