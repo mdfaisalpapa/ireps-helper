@@ -171,7 +171,12 @@ def main() -> int:
     current = collect_snapshot(args.tenders_dir, from_existing=args.from_existing, only=args.tender, quiet=args.quiet)
     if args.record:
         args.baseline.parent.mkdir(parents=True, exist_ok=True)
-        args.baseline.write_text(json.dumps(current, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        merged = current
+        if args.tender and args.baseline.is_file():
+            existing = json.loads(args.baseline.read_text(encoding="utf-8"))
+            if isinstance(existing, dict):
+                merged = {**existing, **current}
+        args.baseline.write_text(json.dumps(merged, indent=2, sort_keys=True) + "\n", encoding="utf-8")
         print(f"Recorded baseline for {len(current)} tender(s) -> {args.baseline}")
         for name, info in current.items():
             print(

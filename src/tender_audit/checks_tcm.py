@@ -708,7 +708,7 @@ def _check_tcm_accuracy_vs_sources(
     tcm_ip_ok = bool(re.search(r"distinct\s+ip\s+address|ip\s+address", tc_text, re.I))
     tcm_vid_ok = bool(re.search(r"same\s+vendor\s+id|vendor\s+id.*?uvam", tc_text, re.I))
     if tcm_ip_ok or tcm_vid_ok:
-        ip_issues = [l for l in _check_bid_rigging(root, fin_text, tech_md) if "IP Address" in l and "⚠️" in l]
+        ip_issues = [line for line in _check_bid_rigging(root, fin_text, tech_md) if "IP Address" in line and "⚠️" in line]
         uv_det = _resolve_uvam_details_by_bid_id(root, fin_text, nit_text)
         vid_issues = [
             f"`{b}` ({d.get('ireps_vid')} vs {d.get('uvam_vid') or 'Not in UVAM'})"

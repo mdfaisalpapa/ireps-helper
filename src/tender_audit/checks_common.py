@@ -665,7 +665,7 @@ def _evaluate_special_eligibility(
                     make_by_bid[m_mr.group(1)].append(mk)
 
     dealer_po_by_bid: dict[str, str] = {}
-    for raw_firm, bid_id, raw_dealer in re.findall(
+    for _raw_firm, bid_id, raw_dealer in re.findall(
         r"\|\s*([^|\n]+\[(\d+)\])\s*\|\s*([^|\n]+?)\s*/\s*Our\s+Authorized\s+Dealer",
         tech_md,
         re.I,
@@ -909,7 +909,7 @@ def _extract_para0500_and_part2_specs(attached_docs: dict[str, dict[str, str]]) 
     """Extract Para 0500 (Clauses 0501-0504), Clause 0501(e) Reference Clause, and Part-II specs."""
     part1_text = ""
     part2_text = ""
-    for fname, info in attached_docs.items():
+    for _fname, info in attached_docs.items():
         desc_l = info["desc"].lower()
         txt = info["text"]
         if "part-i" in desc_l and "part-ii" not in desc_l:

@@ -12,8 +12,9 @@
 - `tests/test_checks.py`, `tests/test_ireps_po.py`
 
 ## 3. Working vs. Pending
-- **Working**: All 54 `unittest` tests pass (`Ran 54 tests in 1.370s — OK`), including corroboration, uncorroborated `/24` `INFO` downgrade, and `/24` subnet corroborated by shared doc email.
-- **Pending**: Populating `lan_server/` distribution artifacts if bundling for offline/LAN deployment.
+- **Working**: `uv run pytest -q` passes **94 tests** (including `ParsedIreps` HTML-first parser, group bid carry-forward, `_OCR_DONE_MARKER`, `alt_cache_dirs` reuse, `on_progress`, and `elig_res` pass-through); `uv run ruff check --select F821,F841,E9 src scripts tests` passes with 0 errors.
+- **Smoke harness**: `scripts/smoke_tenders.py` supports `-q/--quiet`, per-step elapsed timings, and `--record --tender` merging into `.bridge/tender_smoke_baseline.json`. All 5 baseline tenders (`03267016`, `03267024`, `03267025`, `11261008B`, `16265019`) match baseline.
+- **Pending**: Caching/recording `~/tenders/03267017/`, deduplicating the local-content block in `checks_bidder_docs.py`, cleaning remaining `ruff` warnings (193 `F401`, 10 non-`F401`), and populating `lan_server/` if bundling for offline/LAN deployment.
 
 ## 4. Exact Next Step
-Run `.venv/bin/python -m unittest discover -s tests -v` or `.venv/bin/tender-audit check ~/tenders/<TENDER_ID>` for any new tender.
+Run `uv run pytest -q` and `uv run python scripts/smoke_tenders.py -q --check --tender <TENDER_ID>` (or `uv run tender-audit check ~/tenders/<TENDER_ID>` for any new tender).

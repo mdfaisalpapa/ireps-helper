@@ -2089,9 +2089,9 @@ def _check_supplier_class_and_local_content(
     # 4. If MSE Reserved = Yes, check for non-MSE bidders in ireps_tech_tabulation.md
     if mse_restricted:
         non_mse = [
-            re.sub(r"\s+", " ", l).strip()[:90]
-            for l in lines
-            if re.search(r"\[\d+\]", l) and any(k in l.lower() for k in ("others (non-mse)", "medium or large industry"))
+            re.sub(r"\s+", " ", line).strip()[:90]
+            for line in lines
+            if re.search(r"\[\d+\]", line) and any(k in line.lower() for k in ("others (non-mse)", "medium or large industry"))
         ]
         if non_mse:
             out.append(f"- **MSE-Reserved Tender Check**: **⚠️ {len(non_mse)} Non-MSE bidder(s) participated in MSE-Reserved tender**" + _format_multi_items(non_mse, indent="  ", limit=5))

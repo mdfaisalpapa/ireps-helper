@@ -270,7 +270,7 @@ def _tabulate_section_lines(
             val = re.sub(r"\bSec(?:tion)?\.\s*3\b", "Sec. 1", val)
             grouped.append((lbl, val, []))
         elif raw.startswith("  -") and grouped:
-            sub = raw.lstrip(" - ").strip()
+            sub = raw.lstrip(" -").strip()
             sub = re.sub(r"\bSec(?:tion)?\.\s*3\b", "Sec. 1", sub)
             grouped[-1][2].append(sub)
         elif grouped:

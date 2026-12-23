@@ -903,7 +903,7 @@ def _check_tech_deviations(root: Path) -> list[str]:
     out: list[str] = []
 
     # 1. Non-compliance ('No') rows
-    no_rows = [re.sub(r"\s+", " ", l).strip()[:140] for l in tech_md.splitlines() if "| no |" in l.lower()]
+    no_rows = [re.sub(r"\s+", " ", line).strip()[:140] for line in tech_md.splitlines() if "| no |" in line.lower()]
     out.append(f"- **Non-Compliance ('No') Rows**: `{len(no_rows)}` found" + (" **⚠️ REVIEW**" if no_rows else ""))
     for r in no_rows[:6]:
         out.append(f"  - `{r}`")
@@ -1558,7 +1558,7 @@ def _parse_tech_tab_summary(tech_md: str) -> dict[str, Any]:
     if not tech_md:
         return empty
 
-    no_rows = [re.sub(r"\s+", " ", l).strip()[:140] for l in tech_md.splitlines() if "| no |" in l.lower()]
+    no_rows = [re.sub(r"\s+", " ", line).strip()[:140] for line in tech_md.splitlines() if "| no |" in line.lower()]
 
     firm_devs: dict[str, list[str]] = defaultdict(list)
     dev_idx = tech_md.find("| Deviations")

@@ -1039,8 +1039,6 @@ def _corroborate_flagged_bidder_docs(
     if not flagged_pairs or not ext_dir.is_dir():
         return [], set()
 
-    import difflib
-
     flagged_firms = {f for pair in flagged_pairs for f in pair}
     # Map bid_id -> firm label for flagged firms only
     flagged_ids: dict[str, str] = {}
@@ -1205,7 +1203,7 @@ def _corroborate_flagged_bidder_docs(
                     continue
                 # Require common prefix >= 10 chars and high similarity
                 cprefix = 0
-                for c1, c2 in zip(n1, n2):
+                for c1, c2 in zip(n1, n2, strict=False):
                     if c1 == c2:
                         cprefix += 1
                     else:
@@ -2156,7 +2154,7 @@ def _notings_qty_fallback(root: Path, has_corr_pdf: bool = False) -> list[str]:
         if ("open line requirement" in low_b or "construction requirement" in low_b or "npq" in low_b or "net procurement quantity" in low_b) and re.search(r"total\s*[-:=]?\s*[\d,]+", low_b):
             m_tot = re.search(r"total\s*[-:=]?\s*([\d,]+)\s*(?:nos?|numbers?)?", blk, re.I)
             tot_v = _parse_num(m_tot.group(1)) if m_tot else 0.0
-            parts_b = [re.sub(r"\s+", " ", l).strip() for l in blk.splitlines() if any(k in l.lower() for k in ("requirement", "total", "consignee"))]
+            parts_b = [re.sub(r"\s+", " ", line).strip() for line in blk.splitlines() if any(k in line.lower() for k in ("requirement", "total", "consignee"))]
             lnk = f"[Note #{n_no} (p.{n_pg})](eoffice_notings.pdf#page={n_pg})" if (root / "eoffice_notings.pdf").is_file() else f"`Note #{n_no}` (p.{n_pg})"
             match_s = ""
             if nit_tot_q and tot_v:
