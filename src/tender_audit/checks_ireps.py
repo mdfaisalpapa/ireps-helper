@@ -489,30 +489,88 @@ def _check_brand_offered(nit_text: str, tech_md: str) -> list[str]:
 
     after = tech_md.split("| Make Brand", 1)[1]
     block = re.split(r"\n\s*\|\s*(?:PO to be placed|GST Jurisdictional|Industry and Ownership)\b", after, maxsplit=1, flags=re.I)[0]
-    brands: list[tuple[str, str]] = []
-    blank_brands: list[str] = []
+    bidder_brands: dict[str, list[str]] = {}
+    bidder_short: dict[str, str] = {}
+    blank_by_bidder: dict[str, list[str]] = {}
     mismatches: list[str] = []
-    for line in block.splitlines():
-        m_row = re.match(r"^\|\s*([^|\n]+?\[\d+\])\s*\|\s*([^\n|]+?)\s*$", line.strip())
+    seen_mismatches: set[tuple[str, str]] = set()
+    service_items: list[str] = []
+    current_item = ""
+    current_kind = ""
+    goods_items_seen: set[str] = set()
+
+    for raw_line in block.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        m_single_hdr = re.match(r"^\|\s*([A-Za-z0-9/_-]+)\s*\((Goods|Service)\)\s*\|?$", line, re.I)
+        if m_single_hdr:
+            current_item = m_single_hdr.group(1).strip()
+            current_kind = m_single_hdr.group(2).strip().lower()
+            if current_kind == "service" and current_item not in service_items:
+                service_items.append(current_item)
+            elif current_kind == "goods":
+                goods_items_seen.add(current_item)
+            continue
+        m_kind_cont = re.match(r"^\((Goods|Service)\)\s*\|?$", line, re.I)
+        if m_kind_cont:
+            current_kind = m_kind_cont.group(1).strip().lower()
+            if current_kind == "service" and current_item and current_item not in service_items:
+                service_items.append(current_item)
+            elif current_kind == "goods" and current_item:
+                goods_items_seen.add(current_item)
+            continue
+        m_item_start = re.match(r"^\|\s*([A-Za-z0-9/_-]{4,})\s*$", line)
+        if m_item_start and "bidder" not in line.lower() and "itemcode" not in line.lower():
+            current_item = m_item_start.group(1).strip()
+            current_kind = ""
+            continue
+
+        m_row = re.match(r"^\|\s*([^|\n]+?\[\d+\])\s*\|\s*([^\n|]*?)\s*(?:\|)?\s*$", line)
         if not m_row:
+            continue
+        if current_kind == "service":
             continue
         firm = re.sub(r"\s+", " ", m_row.group(1)).strip()
         br = m_row.group(2).strip()
-        brands.append((firm.split("[")[0].split("-")[0].strip(), br))
+        short = firm.split("[")[0].split("-")[0].strip()
+        bidder_short[firm] = short
+        vals = bidder_brands.setdefault(firm, [])
         if br.upper() in ("", "NIL", "N/A", "NA", "-"):
-            blank_brands.append(f"`{firm}`")
-        elif nit_brand and br.upper() != "SELF":
-            if br.lower() not in nit_brand.lower():
-                mismatches.append(f"`{firm}` offered `{br}` (NIT specifies `{nit_brand}`)")
+            item_list = blank_by_bidder.setdefault(firm, [])
+            if current_item and current_item not in item_list:
+                item_list.append(current_item)
+        else:
+            if br not in vals:
+                vals.append(br)
+            if nit_brand and br.upper() != "SELF" and br.lower() not in nit_brand.lower():
+                key = (firm, br.lower())
+                if key not in seen_mismatches:
+                    seen_mismatches.add(key)
+                    mismatches.append(f"`{firm}` offered `{br}` (NIT specifies `{nit_brand}`)")
 
-    brand_str = ", ".join(f"{f}=`{b}`" for f, b in brands)
+    svc_note = f" (excluded `{len(service_items)}` Service item(s))" if service_items else ""
+    if not bidder_brands and service_items:
+        out.append(f"- **Make / Brand Offered**: **N/A** — All `{len(service_items)}` item(s) in `Make Brand` table are Service items")
+        return out
+
+    brand_str = ", ".join(
+        f"{bidder_short[firm]}=`{' / '.join(vals) if vals else '-'}`"
+        for firm, vals in bidder_brands.items()
+    )
     if mismatches:
-        out.append(f"- **Make / Brand Offered (vs. NIT `{nit_brand}`)**: **⚠️ {len(mismatches)} MISMATCH(ES)**" + _format_multi_items(mismatches, indent="  "))
-    elif blank_brands:
-        out.append(f"- **Make / Brand Offered**: **⚠️ {len(blank_brands)} bidder(s) left Make/Brand blank**: {', '.join(blank_brands)}")
+        out.append(f"- **Make / Brand Offered (vs. NIT `{nit_brand}`)**: **⚠️ {len(mismatches)} MISMATCH(ES)**{svc_note}" + _format_multi_items(mismatches, indent="  "))
+    elif blank_by_bidder:
+        blank_labels = []
+        for firm, items in blank_by_bidder.items():
+            if items and len(goods_items_seen) > 1:
+                blank_labels.append(f"`{firm}` ({', '.join(f'`{it}`' for it in items)})")
+            else:
+                blank_labels.append(f"`{firm}`")
+        out.append(f"- **Make / Brand Offered**: **⚠️ {len(blank_by_bidder)} bidder(s) left Make/Brand blank**{svc_note}: {', '.join(blank_labels)}")
     else:
         hdr = f"NIT=`{nit_brand}`" if nit_brand else "NIT=Generic/Spec (not brand-restricted)"
-        out.append(f"- **Make / Brand Offered (`{hdr}`)**: **PASS — All `{len(brands)}` bidders declared Make/Brand**: {brand_str}")
+        out.append(f"- **Make / Brand Offered (`{hdr}`)**: **PASS — All `{len(bidder_brands)}` bidders declared Make/Brand**{svc_note}: {brand_str}")
     return out
 
 

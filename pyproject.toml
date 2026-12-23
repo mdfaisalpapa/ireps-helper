@@ -1,7 +1,7 @@
 [project]
 name = "tender-audit"
 version = "0.1.0"
-description = "Add your description here"
+description = "Deterministic Python + Ollama helper for Indian Railways IREPS & eOffice tender evaluation"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
@@ -29,3 +29,15 @@ cv = [
     "opencv-python-headless>=4.9.0",
     "zxing-cpp>=2.2.0",
 ]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3.0",
+    "ruff>=0.9.0",
+]
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "B"]
+
+[tool.ruff.lint.flake8-bugbear]
+extend-immutable-calls = ["typer.Argument", "typer.Option"]

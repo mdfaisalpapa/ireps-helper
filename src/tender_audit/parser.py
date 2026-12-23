@@ -17,6 +17,7 @@ from PIL import Image
 
 MIN_TEXT_CHARS = 50
 OCR_DPI = 200
+SUMMARY_FILENAME = "_extraction_summary.json"
 IGNORED_BOILERPLATE_PDFS = {
     "AboutUs.pdf",
     "Copyright.pdf",
@@ -118,24 +119,27 @@ def extract_folder(
     extracted_dir = root / "_extracted"
     extracted_dir.mkdir(parents=True, exist_ok=True)
 
-    pdf_files = sorted(
-        (
-            p
-            for p in root.iterdir()
-            if p.is_file() and p.suffix.lower() == ".pdf" and p.name not in IGNORED_BOILERPLATE_PDFS
-        ),
+    all_pdfs = sorted(
+        (p for p in root.iterdir() if p.is_file() and p.suffix.lower() == ".pdf"),
         key=lambda p: p.name.lower(),
     )
+    ignored_boilerplate = [p.name for p in all_pdfs if p.name in IGNORED_BOILERPLATE_PDFS]
+    pdf_files = [p for p in all_pdfs if p.name not in IGNORED_BOILERPLATE_PDFS]
 
     common_dir = _find_common_docs_dir(root)
     is_common_root = bool(common_dir and root == common_dir)
     common_refreshed = False
     outputs: list[Path] = []
+    extracted_records: list[dict[str, object]] = []
+    cached_files: list[str] = []
+    reused_common_records: list[dict[str, str]] = []
+    failed_records: list[dict[str, str]] = []
     total = len(pdf_files)
     for i, pdf_path in enumerate(pdf_files, 1):
         out_path = extracted_dir / f"{pdf_path.stem}.md"
         if not force and out_path.is_file() and out_path.stat().st_mtime >= pdf_path.stat().st_mtime:
             outputs.append(out_path)
+            cached_files.append(pdf_path.name)
             continue
 
         if common_dir and not is_common_root:
@@ -154,6 +158,7 @@ def extract_folder(
                     ts_skip = datetime.now().strftime("%H:%M:%S")
                     print(f"[{ts_skip}] [extract {i}/{total}] Reused _common_docs/{canonical_pdf.name} for {pdf_path.name}", flush=True)
                     outputs.append(out_path)
+                    reused_common_records.append({"file": pdf_path.name, "canonical_file": canonical_pdf.name})
                     continue
 
         ts = datetime.now().strftime("%H:%M:%S")
@@ -161,7 +166,16 @@ def extract_folder(
         if on_progress:
             on_progress(msg)
         print(f"[{ts}] {msg}", flush=True)
-        doc = pymupdf.open(pdf_path)
+        try:
+            doc = pymupdf.open(pdf_path)
+        except (RuntimeError, OSError, ValueError) as exc:
+            ts_err = datetime.now().strftime("%H:%M:%S")
+            err_msg = f"[parser] FAILED {pdf_path.name}: {exc}"
+            if on_progress:
+                on_progress(err_msg)
+            print(f"[{ts_err}] {err_msg}", flush=True)
+            failed_records.append({"file": pdf_path.name, "error": str(exc)})
+            continue
         ocr_pages = 0
         try:
             sections: list[str] = [""] * len(doc)
@@ -196,6 +210,14 @@ def extract_folder(
                         if ocr_txt:
                             ocr_pages += 1
                         sections[p_idx] = f"<!-- Page {p_idx + 1} -->\n{ocr_txt}"
+        except (RuntimeError, OSError, ValueError) as exc:
+            ts_err = datetime.now().strftime("%H:%M:%S")
+            err_msg = f"[parser] FAILED {pdf_path.name}: {exc}"
+            if on_progress:
+                on_progress(err_msg)
+            print(f"[{ts_err}] {err_msg}", flush=True)
+            failed_records.append({"file": pdf_path.name, "error": str(exc)})
+            continue
         finally:
             doc.close()
 
@@ -203,5 +225,27 @@ def extract_folder(
         ts_done = datetime.now().strftime("%H:%M:%S")
         print(f"[{ts_done}] [parser] {pdf_path.name}: {len(sections)} page(s), {ocr_pages} OCR page(s)", flush=True)
         outputs.append(out_path)
+        extracted_records.append(
+            {"file": pdf_path.name, "output": out_path.name, "pages": len(sections), "ocr_pages": ocr_pages}
+        )
+
+    summary = {
+        "folder": str(root),
+        "generated_at": datetime.now().isoformat(timespec="seconds"),
+        "total_pdfs_found": len(all_pdfs),
+        "counts": {
+            "extracted": len(extracted_records),
+            "cached": len(cached_files),
+            "reused_common_docs": len(reused_common_records),
+            "ignored_boilerplate": len(ignored_boilerplate),
+            "failed": len(failed_records),
+        },
+        "extracted": extracted_records,
+        "cached": cached_files,
+        "reused_common_docs": reused_common_records,
+        "ignored_boilerplate": ignored_boilerplate,
+        "failed": failed_records,
+    }
+    (extracted_dir / SUMMARY_FILENAME).write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
 
     return outputs

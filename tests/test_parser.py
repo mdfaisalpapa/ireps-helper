@@ -61,6 +61,43 @@ class TestCommonDocsDeduplication(unittest.TestCase):
             self.assertTrue(ann_md.startswith("<!-- Shared from _common_docs/Annexure-E.pdf -->"))
             self.assertIn("Annexure E Integrity Pact", ann_md)
 
+            summary_path = tender_dir / "_extracted" / parser.SUMMARY_FILENAME
+            self.assertTrue(summary_path.is_file())
+            summary = json.loads(summary_path.read_text(encoding="utf-8"))
+            self.assertEqual(summary["total_pdfs_found"], 2)
+            self.assertEqual(summary["counts"]["reused_common_docs"], 2)
+            self.assertEqual(summary["counts"]["failed"], 0)
 
-if __name__ == "__main__":
+    def test_extract_folder_records_boilerplate_cached_and_failed_pdfs(self):
+        with tempfile.TemporaryDirectory() as td:
+            tender_dir = Path(td) / "03268888"
+            tender_dir.mkdir()
+            _make_text_pdf(
+                tender_dir / "valid_doc.pdf",
+                "Valid tender document text exceeding fifty characters for extraction test.",
+            )
+            (tender_dir / "AboutUs.pdf").write_bytes(b"%PDF-1.4 boilerplate")
+            (tender_dir / "corrupt_doc.pdf").write_bytes(b"not a valid pdf file")
+
+            outputs = parser.extract_folder(tender_dir, force=True)
+            self.assertEqual([p.name for p in outputs], ["valid_doc.md"])
+
+            summary_path = tender_dir / "_extracted" / parser.SUMMARY_FILENAME
+            summary = json.loads(summary_path.read_text(encoding="utf-8"))
+            self.assertEqual(summary["total_pdfs_found"], 3)
+            self.assertEqual(
+                summary["counts"],
+                {"extracted": 1, "cached": 0, "reused_common_docs": 0, "ignored_boilerplate": 1, "failed": 1},
+            )
+            self.assertEqual(summary["ignored_boilerplate"], ["AboutUs.pdf"])
+            self.assertEqual(summary["failed"][0]["file"], "corrupt_doc.pdf")
+
+            # Second pass without force should mark valid_doc.pdf as cached
+            parser.extract_folder(tender_dir, force=False)
+            summary2 = json.loads(summary_path.read_text(encoding="utf-8"))
+            self.assertEqual(summary2["counts"]["cached"], 1)
+            self.assertEqual(summary2["counts"]["extracted"], 0)
+
+
+if __name__ == "__main__": 
     unittest.main()

@@ -1349,6 +1349,55 @@ class TestIntegrationTenders(unittest.TestCase):
         related = "Performance certificate for supply and commissioning of Underfloor Wheel Lathe."
         self.assertEqual(_check_perf_item_relevance(related, nit_text, tech_md), [])
 
+    def test_brand_offered_skips_service_items_and_deduplicates_bidders(self) -> None:
+        from tender_audit.checks_ireps import _check_brand_offered
+
+        tech_md = """
+| Make Brand |
+
+| ItemCode / Group |
+| Bidder's Name | Make Brand
+| 6528NS01
+	(Goods) |
+| HYT ENGINEERING COMPANY PVT LTD-PUNE [21066090] | OEM
+| VIVENTE PRESTIGE GLOBAL LLP-CHENNAI [21065612] | approved make
+| 652802930017
+	(Goods) |
+| HYT ENGINEERING COMPANY PVT LTD-PUNE [21066090] | Self
+| VIVENTE PRESTIGE GLOBAL LLP-CHENNAI [21065612] | approved make
+| 823120420010
+	(Service) |
+| HYT ENGINEERING COMPANY PVT LTD-PUNE [21066090] | -
+| VIVENTE PRESTIGE GLOBAL LLP-CHENNAI [21065612] | -
+| 823503050010
+	(Service) |
+| HYT ENGINEERING COMPANY PVT LTD-PUNE [21066090] | -
+| VIVENTE PRESTIGE GLOBAL LLP-CHENNAI [21065612] | -
+| PO to be placed on |
+"""
+        out = _check_brand_offered("", tech_md)
+        self.assertEqual(len(out), 1)
+        self.assertIn("PASS — All `2` bidders declared Make/Brand", out[0])
+        self.assertIn("excluded `2` Service item(s)", out[0])
+        self.assertNotIn("left Make/Brand blank", out[0])
+
+        # Multi-item Goods blank should count distinct bidders, not raw row count
+        tech_blank = """
+| Make Brand |
+| 6528NS01 (Goods) |
+| ALPHA LTD [1001] | -
+| BETA LTD [1002] | Self
+| 6528NS03 (Goods) |
+| ALPHA LTD [1001] | -
+| BETA LTD [1002] | Self
+"""
+        out_blank = _check_brand_offered("", tech_blank)
+        self.assertEqual(len(out_blank), 1)
+        self.assertIn("⚠️ 1 bidder(s) left Make/Brand blank", out_blank[0])
+        self.assertEqual(out_blank[0].count("ALPHA LTD [1001]"), 1)
+        self.assertIn("6528NS01", out_blank[0])
+        self.assertIn("6528NS03", out_blank[0])
+
     def test_build_verified_facts_emits_on_progress_messages(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

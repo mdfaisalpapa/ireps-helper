@@ -153,7 +153,19 @@ def extract_cmd(
     )
     for path in outputs:
         console.print(f"[green]Extracted:[/green] {path}")
-    console.print(f"Extracted {len(outputs)} file(s).")
+    summary_path = Path(folder).expanduser().resolve() / "_extracted" / parser.SUMMARY_FILENAME
+    if summary_path.is_file():
+        import json as _json
+        counts = _json.loads(summary_path.read_text(encoding="utf-8")).get("counts", {})
+        console.print(
+            f"Extraction summary ({counts.get('extracted', 0)} extracted, "
+            f"{counts.get('cached', 0)} cached, "
+            f"{counts.get('reused_common_docs', 0)} reused from _common_docs, "
+            f"{counts.get('ignored_boilerplate', 0)} boilerplate ignored, "
+            f"{counts.get('failed', 0)} failed) -> {summary_path}"
+        )
+    else:
+        console.print(f"Extracted {len(outputs)} file(s).")
 
 
 @app.command("check")
