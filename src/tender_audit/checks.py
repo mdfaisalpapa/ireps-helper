@@ -18,6 +18,8 @@ import pymupdf
 import pytesseract
 from PIL import Image
 
+from tender_audit.logging_utils import attach_tender_log
+
 
 from tender_audit.checks_common import (
     _BIDDER_DOC_KEYWORDS,
@@ -468,6 +470,11 @@ def _build_eligibility_subcriteria_section(root: Path, nit_text: str, tech_md: s
 
 def build_verified_facts(root: Path, on_progress: Callable[[str], None] | None = None) -> Path:
     """Run Source-First deterministic Python checks (IREPS + eOffice) and cross-verify TCM."""
+    with attach_tender_log(Path(root).expanduser().resolve()):
+        return _build_verified_facts_impl(root, on_progress=on_progress)
+
+
+def _build_verified_facts_impl(root: Path, on_progress: Callable[[str], None] | None = None) -> Path:
     def _emit(msg: str) -> None:
         if on_progress is not None:
             on_progress(msg)

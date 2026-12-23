@@ -20,6 +20,9 @@ import pytesseract
 from PIL import Image
 
 from tender_audit.checks_common import _format_multi_items
+from tender_audit.logging_utils import get_logger
+
+logger = get_logger(__name__)
 
 
 def _compute_sr_security_deposit(contract_value: float) -> dict[str, Any]:
@@ -185,7 +188,8 @@ def _resolve_entry_via_ireps(
     for pv_url in poview_urls:
         try:
             pv = ireps_po.fetch_poview(pv_url)
-        except Exception:
+        except (OSError, urllib.error.URLError, ValueError, RuntimeError) as exc:
+            logger.warning("Failed to fetch poview %s: %s", pv_url, exc)
             continue
         pv_po = (pv.get("po_no") or "").strip()
         pv_rly = pv.get("rly_code") or rly_hint
@@ -297,7 +301,8 @@ def _analyse_zonal_po_references(
     if cache_path.is_file():
         try:
             cache = json.loads(cache_path.read_text(encoding="utf-8"))
-        except Exception:
+        except (OSError, json.JSONDecodeError) as exc:
+            logger.warning("Failed to read zonal_pos_cache %s: %s", cache_path, exc)
             cache = {}
 
     plain_nit = _clean_nit_text(nit_text).replace("**", "") if nit_text else ""
@@ -640,7 +645,8 @@ def _build_rate_justification_section(
     if cache_path.is_file():
         try:
             cache = json.loads(cache_path.read_text(encoding="utf-8"))
-        except Exception:
+        except (OSError, json.JSONDecodeError) as exc:
+            logger.warning("Failed to read zonal_pos_cache %s: %s", cache_path, exc)
             cache = {}
 
     has_cover = 1
@@ -1229,7 +1235,8 @@ def _corroborate_flagged_bidder_docs(
                     try:
                         with pymupdf.open(pdf_path) as doc:
                             meta = doc.metadata or {}
-                    except Exception:
+                    except (OSError, RuntimeError, ValueError) as exc:
+                        logger.warning("Failed to inspect PDF metadata for %s: %s", pdf_path, exc)
                         continue
                     cdate = str(meta.get("creationDate") or "")
                     m_dt = re.search(r"D:(\d{14})", cdate)
@@ -2022,8 +2029,8 @@ def _check_quantity_review(root: Path, eo_text: str, nit_text: str, tc_text: str
                 if not prev_app_hits and re.search(r"Price\s*Variation\s*Clause\b", zv, re.I):
                     if any(k in zv.lower() for k in ("p.o.no", "purchase order", "history sheet")):
                         prev_app_hits.append(f"ZonalPO F/{zk}")
-        except Exception:
-            pass
+        except (OSError, json.JSONDecodeError, ValueError, TypeError) as exc:
+            logger.warning("Failed to read zonal_pos_cache in %s: %s", root, exc)
 
     return out
 
@@ -2089,8 +2096,8 @@ def _extract_complete_eoffice_highlights(root: Path) -> list[str]:
                 if not prev_app_hits and re.search(r"Price\s*Variation\s*Clause\b", zv, re.I):
                     if any(k in zv.lower() for k in ("p.o.no", "purchase order", "history sheet")):
                         prev_app_hits.append(f"ZonalPO F/{zk}")
-        except Exception:
-            pass
+        except (OSError, json.JSONDecodeError, ValueError, TypeError) as exc:
+            logger.warning("Failed to read zonal_pos_cache in %s: %s", root, exc)
     return out
 
 

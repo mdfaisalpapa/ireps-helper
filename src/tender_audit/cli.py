@@ -15,6 +15,10 @@ from rich.table import Table
 
 from tender_audit import auditor, cdp, checks, draft_tcm, parser
 
+from tender_audit.logging_utils import get_logger
+
+logger = get_logger(__name__)
+
 app = typer.Typer(
     name="tender-audit",
     help="Read-only tender document inspection, PDF/OCR extraction, and local Ollama audit CLI.",
@@ -261,8 +265,8 @@ def _check_service_status() -> tuple[str, str]:
         r = httpx.get("http://127.0.0.1:9222/json/version", timeout=1.5)
         if r.is_success:
             cdp_status = "[green]Connected (127.0.0.1:9222)[/green]"
-    except Exception:
-        pass
+    except httpx.HTTPError as exc:
+        logger.debug("CDP status probe failed: %s", exc)
 
     ollama_status = "[red]Not reachable (127.0.0.1:11434)[/red]"
     try:
@@ -270,8 +274,8 @@ def _check_service_status() -> tuple[str, str]:
         if r.is_success:
             ver = r.json().get("version", "ok")
             ollama_status = f"[green]Active (v{ver})[/green]"
-    except Exception:
-        pass
+    except (httpx.HTTPError, ValueError) as exc:
+        logger.debug("Ollama status probe failed: %s", exc)
     return cdp_status, ollama_status
 
 

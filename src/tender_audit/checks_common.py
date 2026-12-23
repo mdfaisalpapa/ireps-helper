@@ -850,7 +850,8 @@ def _load_nit_attached_docs_text(root: Path, plain_nit: str) -> dict[str, dict[s
                 doc = pymupdf.open(str(root / fname))
                 txt = "\n".join(pg.get_text("text") for pg in doc)
                 doc.close()
-            except Exception:
+            except (OSError, RuntimeError, ValueError) as exc:
+                _logger.warning("Failed to extract PDF %s: %s", root / fname, exc)
                 txt = ""
         if txt:
             attached[fname] = {"desc": desc, "text": txt}
@@ -978,8 +979,8 @@ def _bidder_doc_corpus(root: Path, bid_id: str) -> tuple[list[str], str]:
                     doc.close()
                     if txt.strip():
                         chunks.append(txt[:6000])
-                except Exception:
-                    pass
+                except (OSError, RuntimeError, ValueError, IndexError) as exc:
+                    _logger.warning("Failed to read PDF %s: %s", p, exc)
     return names, "\n".join(chunks)
 
 

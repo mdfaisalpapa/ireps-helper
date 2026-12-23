@@ -20,6 +20,9 @@ import pytesseract
 from PIL import Image
 
 from tender_audit.checks_common import _evaluate_special_eligibility, _format_multi_items, detect_tender_profile
+from tender_audit.logging_utils import get_logger
+
+logger = get_logger(__name__)
 
 
 def _parse_warranty_months(text: str) -> int | None:
@@ -1804,8 +1807,8 @@ def _check_pvc_vs_earlier_tender(root: Path, nit_text: str, tech_md: str, eo_tex
                 if not prev_app_hits and re.search(r"Price\s*Variation\s*Clause\b", zv, re.I):
                     if any(k in zv.lower() for k in ("p.o.no", "purchase order", "history sheet")):
                         prev_app_hits.append(f"ZonalPO F/{zk}")
-        except Exception:
-            pass
+        except (OSError, json.JSONDecodeError, ValueError, TypeError) as exc:
+            logger.warning("Failed to read zonal_pos_cache in %s: %s", root, exc)
 
     zp_cache = root / "_extracted" / "zonal_pos_cache.json"
     if zp_cache.is_file():
@@ -1823,8 +1826,8 @@ def _check_pvc_vs_earlier_tender(root: Path, nit_text: str, tech_md: str, eo_tex
                 if not prev_app_hits and re.search(r"Price\s*Variation\s*Clause\b", zv, re.I):
                     if any(k in zv.lower() for k in ("p.o.no", "purchase order", "history sheet")):
                         prev_app_hits.append(f"ZonalPO F/{zk}")
-        except Exception:
-            pass
+        except (OSError, json.JSONDecodeError, ValueError, TypeError) as exc:
+            logger.warning("Failed to read %s: %s", zp_cache, exc)
 
     if prev_app_hits and prev_na_hits:
         prev_status = "Mixed (some POs Applicable, some Not Applicable)"

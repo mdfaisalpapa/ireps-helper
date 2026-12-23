@@ -14,6 +14,10 @@ from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from tender_audit.logging_utils import get_logger
+
+logger = get_logger(__name__)
+
 _USER_AGENT = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
 _BASE_URL = "https://www.ireps.gov.in/ireps/etender/pdfdocs/MMIS/PO"
 
@@ -231,7 +235,8 @@ def download_po_pdf(
                 if meta_path.is_file():
                     try:
                         meta = json.loads(meta_path.read_text(encoding="utf-8"))
-                    except Exception:
+                    except (OSError, json.JSONDecodeError) as exc:
+                        logger.warning("Failed to read PO meta %s: %s", meta_path, exc)
                         meta = {}
                 return {
                     "status": "cached",
@@ -427,8 +432,8 @@ def extract_pdf_text_with_ocr(pdf_path: str | Path, max_pages: int = 5) -> tuple
         ocr_txt = "\n".join(part for part in ocr_parts if part).strip()
         if ocr_txt:
             return ocr_txt, "rapidocr"
-    except Exception:
-        pass
+    except (ImportError, RuntimeError, OSError, ValueError) as exc:
+        logger.debug("RapidOCR fallback unavailable/failed: %s", exc)
 
     # 2. Fallback to pytesseract + Pillow
     try:
@@ -445,8 +450,8 @@ def extract_pdf_text_with_ocr(pdf_path: str | Path, max_pages: int = 5) -> tuple
         tess_txt = "\n".join(tess_parts).strip()
         if tess_txt:
             return tess_txt, "tesseract"
-    except Exception:
-        pass
+    except (ImportError, RuntimeError, OSError, ValueError) as exc:
+        logger.debug("Tesseract fallback unavailable/failed: %s", exc)
 
     return native_txt, "none"
 
@@ -519,7 +524,8 @@ def download_ma_pdf(
             if meta_path.is_file():
                 try:
                     m_obj = json.loads(meta_path.read_text(encoding="utf-8"))
-                except Exception:
+                except (OSError, json.JSONDecodeError) as exc:
+                    logger.warning("Failed to read MA meta %s: %s", meta_path, exc)
                     m_obj = {}
                 m_obj["ocr_method"] = method
                 meta_path.write_text(json.dumps(m_obj, indent=2), encoding="utf-8")
@@ -535,7 +541,8 @@ def download_ma_pdf(
                 if meta_path.is_file():
                     try:
                         meta = json.loads(meta_path.read_text(encoding="utf-8"))
-                    except Exception:
+                    except (OSError, json.JSONDecodeError) as exc:
+                        logger.warning("Failed to read cached MA meta %s: %s", meta_path, exc)
                         meta = {}
                 out_cached: dict[str, Any] = {
                     "status": "cached",

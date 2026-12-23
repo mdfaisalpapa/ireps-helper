@@ -15,6 +15,10 @@ import pymupdf4llm
 import pytesseract
 from PIL import Image
 
+from tender_audit.logging_utils import attach_tender_log, get_logger
+
+logger = get_logger(__name__)
+
 MIN_TEXT_CHARS = 50
 OCR_DPI = 200
 SUMMARY_FILENAME = "_extraction_summary.json"
@@ -50,7 +54,8 @@ def _resolve_common_canonical_pdf(pdf_path: Path, common_dir: Path) -> Path | No
         return None
     try:
         data = json.loads(manifest_path.read_text(encoding="utf-8"))
-    except Exception:
+    except (OSError, json.JSONDecodeError) as exc:
+        logger.warning("Failed to read common manifest %s: %s", manifest_path, exc)
         return None
     entries = data.get("common_attachments", [])
     stem_norm = re.sub(r"[\s_-]+", " ", pdf_path.stem).strip().lower()
@@ -84,7 +89,8 @@ def _extract_page_markdown(doc: pymupdf.Document, page_index: int) -> tuple[str,
     used_ocr = False
     try:
         text = pymupdf4llm.to_markdown(doc, pages=[page_index]) or ""
-    except Exception:
+    except (RuntimeError, ValueError, TypeError, AttributeError) as exc:
+        logger.warning("pymupdf4llm failed on page %d: %s", page_index + 1, exc)
         text = ""
 
     if len(_strip_ireps_sig(text)) < MIN_TEXT_CHARS:
@@ -116,6 +122,15 @@ def extract_folder(
     if not root.is_dir():
         raise FileNotFoundError(f"Folder not found: {root}")
 
+    with attach_tender_log(root):
+        return _extract_folder_impl(root, force=force, on_progress=on_progress)
+
+
+def _extract_folder_impl(
+    root: Path,
+    force: bool = False,
+    on_progress: Callable[[str], None] | None = None,
+) -> list[Path]:
     extracted_dir = root / "_extracted"
     extracted_dir.mkdir(parents=True, exist_ok=True)
 
@@ -184,7 +199,8 @@ def extract_folder(
                 text = ""
                 try:
                     text = pymupdf4llm.to_markdown(doc, pages=[idx]) or ""
-                except Exception:
+                except (RuntimeError, ValueError, TypeError, AttributeError) as exc:
+                    logger.warning("pymupdf4llm failed on %s page %d: %s", pdf_path.name, idx + 1, exc)
                     text = ""
                 if len(_strip_ireps_sig(text)) < MIN_TEXT_CHARS:
                     plain = doc[idx].get_text("text") or ""

@@ -13,10 +13,15 @@ from datetime import datetime
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
+from urllib.error import URLError
 from urllib.parse import unquote, urljoin, urlparse
 from urllib.request import urlopen
 
-from playwright.sync_api import Browser, Page, sync_playwright
+from playwright.sync_api import Browser, Error as PlaywrightError, Page, sync_playwright
+
+from tender_audit.logging_utils import attach_tender_log, get_logger
+
+logger = get_logger(__name__)
 
 CDP_URL = "http://127.0.0.1:9222"
 
@@ -48,7 +53,8 @@ def _common_nit_attachments_to_skip(md_text: str, target_dir: Path) -> set[str]:
         return set()
     try:
         manifest = json.loads((common_dir / "manifest.json").read_text(encoding="utf-8"))
-    except Exception:
+    except (OSError, json.JSONDecodeError) as exc:
+        logger.warning("Failed to read common manifest in %s: %s", common_dir, exc)
         return set()
     entries = manifest.get("common_attachments", [])
     skip_files: set[str] = set()
@@ -106,7 +112,8 @@ def _cdp_alive(port: int = 9222) -> bool:
     try:
         with urlopen(f"http://127.0.0.1:{port}/json/version", timeout=1.5) as resp:
             return resp.status == 200
-    except Exception:
+    except (OSError, URLError, ValueError) as exc:
+        logger.debug("CDP alive probe failed on port %d: %s", port, exc)
         return False
 
 
@@ -168,8 +175,8 @@ def _open_missing_portals(port: int, urls: tuple[str, ...]) -> list[str]:
                     pg = ctx.new_page()
                     pg.goto(u, wait_until="domcontentloaded", timeout=15000)
                     opened.append(u)
-    except Exception:
-        pass
+    except PlaywrightError as exc:
+        logger.warning("Failed to open default tabs via CDP %s: %s", cdp_url, exc)
     return opened
 
 
@@ -246,7 +253,8 @@ def list_tabs(cdp_url: str = CDP_URL) -> list[dict[str, Any]]:
         for idx, page in enumerate(_iter_pages(browser)):
             try:
                 title = page.title()
-            except Exception:
+            except PlaywrightError as exc:
+                logger.debug("Failed to read tab title at index %d: %s", idx, exc)
                 title = ""
             tabs.append({"index": idx, "title": title, "url": page.url})
         return tabs
@@ -278,8 +286,8 @@ def detect_open_tenders(cdp_url: str = CDP_URL) -> dict[str, Any]:
                     m = re.search(r"Tender\s*No[\s:]+([A-Za-z0-9-]+)", txt, re.I)
                     if m:
                         tno = m.group(1).strip()
-                except Exception:
-                    pass
+                except PlaywrightError as exc:
+                    logger.debug("Failed to probe IREPS tab %d: %s", idx, exc)
                 ireps_candidates.append((idx, is_tcm, tno))
             elif "eoffice" in url.lower() and info["eoffice_index"] is None:
                 info["eoffice_index"] = idx
@@ -293,8 +301,8 @@ def detect_open_tenders(cdp_url: str = CDP_URL) -> dict[str, Any]:
                     if m_subj:
                         info["eoffice_subject"] = m_subj.group(1).strip()[:140]
                     eo_head = txt
-                except Exception:
-                    pass
+                except PlaywrightError as exc:
+                    logger.debug("Failed to probe eOffice tab %d: %s", idx, exc)
 
     def _matches_eo(cand_tno: str | None) -> bool:
         if not cand_tno or not eo_head:
@@ -330,7 +338,8 @@ def _scan_page_candidates(page: Page) -> list[dict[str, str]]:
         frame_url = frame.url or page.url
         try:
             items = frame.evaluate(_FRAME_SCAN_JS)
-        except Exception:
+        except PlaywrightError as exc:
+            logger.debug("Frame scan failed on %s: %s", frame_url, exc)
             continue
         for item in items:
             raw_url = item.get("rawUrl", "")
@@ -387,6 +396,15 @@ def download_links(
     """Fetch direct http/https document URLs from a tab using authenticated context cookies."""
     target_dir = Path(out_dir).expanduser().resolve()
     target_dir.mkdir(parents=True, exist_ok=True)
+    with attach_tender_log(target_dir):
+        return _download_links_impl(tab_index, target_dir, cdp_url=cdp_url)
+
+
+def _download_links_impl(
+    tab_index: int,
+    target_dir: Path,
+    cdp_url: str = CDP_URL,
+) -> list[Path]:
     saved: list[Path] = []
 
     with sync_playwright() as pw:
@@ -714,6 +732,15 @@ def capture_ireps_tab(
     """Strictly read-only capture of IREPS TC Minutes page text and onclick-linked PDFs/views."""
     target_dir = Path(out_dir).expanduser().resolve()
     target_dir.mkdir(parents=True, exist_ok=True)
+    with attach_tender_log(target_dir):
+        return _capture_ireps_tab_impl(tab_index, target_dir, cdp_url=cdp_url)
+
+
+def _capture_ireps_tab_impl(
+    tab_index: int,
+    target_dir: Path,
+    cdp_url: str = CDP_URL,
+) -> list[Path]:
     saved: list[Path] = []
 
     with sync_playwright() as pw:
@@ -733,7 +760,8 @@ def capture_ireps_tab(
         for frame in page.frames:
             try:
                 onclick_items = frame.evaluate(_ONCLICK_SCAN_JS)
-            except Exception:
+            except PlaywrightError as exc:
+                logger.debug("Onclick scan failed on frame %s: %s", frame.url, exc)
                 continue
             for item in onclick_items:
                 onclick = item.get("onclick", "")
@@ -834,8 +862,8 @@ def extract_uvam_item_id(tender_dir: str | Path) -> str:
                 if m:
                     val = m.group(1)
                     return val[:7] if len(val) >= 9 else val
-        except Exception:
-            pass
+        except (OSError, RuntimeError, ValueError) as exc:
+            logger.warning("Failed to extract UVAM Item ID from %s: %s", pdf_path, exc)
     return ""
 
 
@@ -897,10 +925,11 @@ def capture_uvam_directory(
     resolved_id = item_id.strip() or extract_uvam_item_id(target_dir)
     if not resolved_id:
         raise ValueError(f"Could not find UVAM Item ID in {target_dir}; pass --item-id explicitly.")
-    with sync_playwright() as pw:
-        browser = pw.chromium.connect_over_cdp(cdp_url)
-        page = _get_page_by_index(browser, tab_index)
-        return _capture_uvam_with_context(page, target_dir, resolved_id)
+    with attach_tender_log(target_dir):
+        with sync_playwright() as pw:
+            browser = pw.chromium.connect_over_cdp(cdp_url)
+            page = _get_page_by_index(browser, tab_index)
+            return _capture_uvam_with_context(page, target_dir, resolved_id)
 
 
 def capture_eoffice_tab(
@@ -911,6 +940,15 @@ def capture_eoffice_tab(
     """Strictly read-only capture of eOffice 'test' frame text and embedded viewer iframe."""
     target_dir = Path(out_dir).expanduser().resolve()
     target_dir.mkdir(parents=True, exist_ok=True)
+    with attach_tender_log(target_dir):
+        return _capture_eoffice_tab_impl(tab_index, target_dir, cdp_url=cdp_url)
+
+
+def _capture_eoffice_tab_impl(
+    tab_index: int,
+    target_dir: Path,
+    cdp_url: str = CDP_URL,
+) -> list[Path]:
     saved: list[Path] = []
 
     with sync_playwright() as pw:
@@ -920,7 +958,8 @@ def capture_eoffice_tab(
         test_frame = next((f for f in page.frames if f.name == "test"), page.main_frame)
         try:
             frame_text = test_frame.evaluate("() => (document.body && document.body.innerText) ? document.body.innerText.trim() : ''")
-        except Exception:
+        except PlaywrightError as exc:
+            logger.warning("Failed to evaluate eOffice test frame text: %s", exc)
             frame_text = ""
 
         text_path = target_dir / "eoffice_file_text.md"
@@ -932,7 +971,8 @@ def capture_eoffice_tab(
 
         try:
             iframes = test_frame.evaluate(_IFRAME_SRC_JS)
-        except Exception:
+        except PlaywrightError as exc:
+            logger.warning("Failed to evaluate eOffice iframes: %s", exc)
             iframes = []
 
         seen_urls: set[str] = set()
@@ -974,8 +1014,8 @@ def capture_eoffice_tab(
             if close_btn.count() > 0:
                 try:
                     close_btn.first.click(timeout=3000)
-                except Exception:
-                    pass
+                except PlaywrightError as exc:
+                    logger.debug("Failed to click eOffice modal close button: %s", exc)
             try:
                 modal.wait_for(state="hidden", timeout=10000)
             except Exception:
@@ -992,8 +1032,8 @@ def capture_eoffice_tab(
             try:
                 with text_path.open("a", encoding="utf-8") as fh:
                     fh.write(f"\n> {msg}\n")
-            except Exception:
-                pass
+            except OSError as exc:
+                logger.warning("Failed to append eOffice warning to %s: %s", text_path, exc)
 
         def _download_eoffice_modal_pdf(
             dest: Path,

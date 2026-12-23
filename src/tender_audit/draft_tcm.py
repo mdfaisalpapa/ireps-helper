@@ -12,11 +12,13 @@ from tender_audit.checks import (
     _clean_nit_text,
     _find_common_docs_dir,
     _find_file,
-    _parse_num,
     _read,
     _resolve_uvam_status_by_bid_id,
     build_verified_facts,
 )
+from tender_audit.logging_utils import attach_tender_log, get_logger
+
+logger = get_logger(__name__)
 
 
 def _kb_path(root: Path) -> Path:
@@ -30,14 +32,19 @@ def _load_kb(root: Path) -> dict:
     if p.is_file():
         try:
             return json.loads(p.read_text(encoding="utf-8"))
-        except Exception:
-            pass
+        except (OSError, json.JSONDecodeError) as exc:
+            logger.warning("Failed to load TCM knowledge base %s: %s", p, exc)
     return {"version": 1, "tenders": {}, "lessons_learned": []}
 
 
 def generate_draft_tcm(root: Path) -> Path:
     """Generate an Ideal Streamlined TC Minutes draft (DRAFT_TCM.md & .html) from source docs."""
     root = Path(root).expanduser().resolve()
+    with attach_tender_log(root):
+        return _generate_draft_tcm_impl(root)
+
+
+def _generate_draft_tcm_impl(root: Path) -> Path:
     facts_path = build_verified_facts(root)
     facts_text = _read(facts_path)
 
@@ -65,7 +72,8 @@ def generate_draft_tcm(root: Path) -> Path:
     if vf_json.is_file():
         try:
             facts_data = json.loads(vf_json.read_text(encoding="utf-8"))
-        except Exception:
+        except (OSError, json.JSONDecodeError) as exc:
+            logger.warning("Failed to load %s: %s", vf_json, exc)
             facts_data = {}
 
     # Pull pre-verified lines from verified_facts.json or VERIFIED_FACTS.md
@@ -260,6 +268,11 @@ def generate_draft_tcm(root: Path) -> Path:
 def learn_from_tcm(root: Path) -> Path:
     """Extract precedents, rationales, and recurring audit flags from finalized TCM into tcm_knowledge_base.json."""
     root = Path(root).expanduser().resolve()
+    with attach_tender_log(root):
+        return _learn_from_tcm_impl(root)
+
+
+def _learn_from_tcm_impl(root: Path) -> Path:
     tc_text = _read(_find_file(root, ["01_TC_Minutes_Page.md"]))
     if not tc_text or len(tc_text.strip()) < 300:
         raise FileNotFoundError(f"Finalized/populated 01_TC_Minutes_Page.md not found in {root}")
