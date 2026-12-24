@@ -516,6 +516,59 @@ class TestUnitHelpers(unittest.TestCase):
             self.assertIn("Pre-Decided Splitting (`Part B Para 5.0 / 5.2.2`)", res)
             self.assertIn("60:40 (Para 5.2.2)", res)
 
+    def test_split_share_handles_restriction_and_cascade(self) -> None:
+        from tender_audit import checks_tcm
+
+        fin = "".join(
+            f"| F{i} / (L{i}) / [100{i}] | 100 | Basic Rate- Rs.76.00,\nGST- Extra 18.00% | {tur} |\n"
+            for i, tur in ((1, "90.5650"), (2, "90.7420"), (3, "93.2200"))
+        )
+
+        def split_line(quantities: list[str], note: str = "") -> str:
+            rows = "".join(f"| F [BidId : 100{i}] | L{i} | Accept | {q} |\n" for i, q in enumerate(quantities, 1))
+            with tempfile.TemporaryDirectory() as td:
+                out = checks_tcm._check_sr_tender_condition_rules(
+                    Path(td), tc_text=f"7.0\n{rows}{note}", fin_text=fin, tech_md="", nit_text="Split Clause applies"
+                )
+            return next(line for line in out if "Pre-Decided Splitting" in line)
+
+        note = (
+            "Though this firm is eligible for 8,96,240 numbers of NPQ, it is considered only for 50% "
+            "of this quantity i.e. 4,48,120 numbers only."
+        )
+        restricted = split_line(["4,48,120", "8,66,366", "5,77,514"], note)
+        self.assertIn("REVIEW", restricted)
+        self.assertNotIn("VIOLATION", restricted)
+        self.assertIn("VIOLATION", split_line(["4,48,120", "8,66,366", "5,77,514"]))
+        self.assertIn("PASS", split_line(["8,96,240", "5,97,494", "3,98,266"]))
+        self.assertIn("VIOLATION", split_line(["30", "70"]))
+        # A later pair can break the band even when L1:L2 is fine, with or without a restriction
+        self.assertIn("VIOLATION", split_line(["8,96,240", "3,98,266", "5,97,494"]))
+        self.assertIn("VIOLATION", split_line(["4,48,120", "5,77,514", "8,66,366"], note))
+        # The performance cut may fall on any firm, not only the lowest
+        second_cut = "Firm is eligible for 5,97,494 numbers, considered only for 50% of this i.e. 2,98,747 numbers."
+        self.assertIn("REVIEW", split_line(["11,03,074", "2,98,747", "4,90,179"], second_cut))
+        self.assertIn("VIOLATION", split_line(["11,03,074", "2,98,747", "4,90,179"]))
+
+    def test_folio_check_separates_unconfirmed_from_errors(self) -> None:
+        import pymupdf
+        from tender_audit import checks_tcm
+
+        with tempfile.TemporaryDirectory() as td:
+            pdf = Path(td) / "eoffice_correspondence.pdf"
+            doc = pymupdf.open()
+            for _ in range(10):
+                doc.new_page()
+            doc.save(pdf)
+            doc.close()
+            toc = "E R1 BANK SOLVENCY STATEMENT 01/12/26 10:00 AM 3-4"
+            with mock.patch("tender_audit.checks_tcm._find_eoffice_correspondence_pdf", return_value=pdf):
+                unsure = "\n".join(checks_tcm._verify_tcm_folio_references(Path(td), "Freight figure F/3", toc))
+                wrong = "\n".join(checks_tcm._verify_tcm_folio_references(Path(td), "Freight figure F/9", toc))
+        self.assertIn("Not auto-confirmed", unsure)
+        self.assertNotIn("⚠️", unsure)
+        self.assertIn("⚠️ 1 ISSUE", wrong)
+
     def test_parse_warranty_months_and_compliance(self) -> None:
         from tender_audit import checks_ireps
 
@@ -717,6 +770,29 @@ class TestUnitHelpers(unittest.TestCase):
             self.assertIn("Rs.118", row[1])
             self.assertIn("06220007203074.pdf", row[2])
             self.assertTrue(bullets and "Rs.118" in bullets[0])
+
+    def test_pvc_po_rate_pairing(self) -> None:
+        from tender_audit import checks_tcm
+
+        def eq(p0: str) -> str:
+            return f"P1 = ({p0} / 100) x [50 + (50 x 100 / 100)]\n"
+
+        tc = (
+            "LPR SR PO No. 03265469202523\n" + eq("78.25")
+            + "1) PO.NO. 26265053102754\n" + eq("82.30")
+            + "2) PO.NO. 26265053102755 - the updated Basic rate would also be the same\n"
+            + "3) SCR PO 60260000105137\n" + eq("78.89")
+        )
+        rates = {"03265469202523": 78.25, "26265053102754": 82.30, "26265053102755": 78.80, "60260000105137": 78.89}
+        with (
+            tempfile.TemporaryDirectory() as td,
+            mock.patch("tender_audit.ireps_po.download_po_pdf", side_effect=lambda po, **_: {"status": "cached", "path": po}),
+            mock.patch("tender_audit.ireps_po.parse_po_pdf_rates", side_effect=lambda po: {"basic_rate": rates[po]}),
+        ):
+            res = "\n".join(checks_tcm._check_tcm_pvc_updation_math(tc, "", tender_dir=Path(td)))
+        self.assertIn("4/4", res)
+        self.assertEqual(res.count("PDF Basic"), 1)
+        self.assertIn("PO `26265053102755`: PDF Basic `78.8`", res)
 
     def test_tcm_pvc_ma_rate_and_pvc_amendment_check(self) -> None:
         from tender_audit import checks_tcm

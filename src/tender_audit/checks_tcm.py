@@ -41,6 +41,47 @@ from tender_audit.checks_eoffice import (
 _logger = logging.getLogger(__name__)
 
 
+def _documented_half_restriction(tc_text: str, awarded_qty: float) -> float:
+    """Eligible qty if the TCM records that `awarded_qty` is a 50% restriction of it, else 0."""
+    for m in re.finditer(
+        r"eligible\s+for\s+([\d,]+)\s*numbers.{0,160}?only\s+for\s+50\s*%.{0,80}?i\.?\s*e\.?\s*([\d,]+)\s*numbers",
+        tc_text.replace("*", ""),
+        re.I | re.S,
+    ):
+        eligible, restricted = _parse_num(m.group(1)), _parse_num(m.group(2))
+        if abs(restricted - awarded_qty) <= 2.0 and abs(eligible * 0.5 - restricted) <= 2.0:
+            return eligible
+    return 0.0
+
+
+def _split_chain_status(tc_text: str, bid_turs: list[tuple[str, float]], rec_by_bid: dict[str, float]) -> str:
+    """Part B Para 5.2.2: each adjacent pair of awarded firms splits by the band for their own rate difference."""
+    chain = [bid_turs[0]] + [(b, r) for b, r in bid_turs[1:] if rec_by_bid.get(b, 0.0) > 0]
+    qtys = [rec_by_bid.get(b, 0.0) for b, _ in chain]
+    total = sum(rec_by_bid.values())
+    cut, eligible = next(((k, e) for k, q in enumerate(qtys) if (e := _documented_half_restriction(tc_text, q))), (-1, 0.0))
+    if eligible and total > qtys[cut]:
+        # Compare the quantities as they stood before the cut was redistributed to the other firms
+        scale = (total - eligible) / (total - qtys[cut])
+        qtys = [eligible if k == cut else q * scale for k, q in enumerate(qtys)]
+    for i in range(len(chain) - 1):
+        rule = _compute_sr_splitting_rule(chain[i][1], chain[i + 1][1])
+        pair_qty = qtys[i] + qtys[i + 1]
+        share = round(qtys[i] / pair_qty * 100.0, 1) if pair_qty > 0 else 0.0
+        if share < rule["min_l1_pct"] - 0.1:
+            label = "VIOLATION" if rule["allow_split"] else "REVIEW"
+            return (
+                f"**⚠️ {label}** (BidId `{chain[i][0]}` has `{share}%` of its pair with `{chain[i + 1][0]}`; "
+                f"Para `5.2.2` minimum is `{rule['min_l1_pct']}%` at `{rule['diff_pct']:.2f}%` rate difference)"
+            )
+    if eligible:
+        return (
+            f"**⚠️ REVIEW** (pair ratios meet Para `5.2.2` before a documented 50% restriction on BidId `{chain[cut][0]}`, "
+            f"eligible `{eligible:,.0f}` nos. Verify the justification)"
+        )
+    return "**PASS**"
+
+
 def _compute_sr_splitting_rule(l1_rate: float, l2_rate: float) -> dict[str, Any]:
     """Compute statutory Southern Railway Pre-Decided Splitting band per Part B Para 5.2.2."""
     diff_pct = round((l2_rate - l1_rate) / l1_rate * 100.0, 2) if l1_rate > 0 else 0.0
@@ -444,7 +485,7 @@ def _check_sr_tender_condition_rules(
             bid_turs = app_turs
     bid_turs.sort(key=lambda x: x[1])
     if len(bid_turs) >= 2:
-        (l1_bid_s, l1_tur_s), (_l2_bid_s, l2_tur_s) = bid_turs[0], bid_turs[1]
+        (_, l1_tur_s), (_, l2_tur_s) = bid_turs[0], bid_turs[1]
         sp_rule = _compute_sr_splitting_rule(l1_tur_s, l2_tur_s)
         nit_lbl = "Pre-decided splitting ENABLED" if has_nit_split else "Not stipulated in NIT (Para 5.1)"
         rec_by_bid: dict[str, float] = {}
@@ -456,13 +497,12 @@ def _check_sr_tender_condition_rules(
         status_s = "**PASS**"
         if tot_rec_s > 0:
             n_rec_firms = sum(1 for v in rec_by_bid.values() if v > 0)
-            l1_share = round(rec_by_bid.get(l1_bid_s, 0.0) / tot_rec_s * 100.0, 1)
             if n_rec_firms > 1 and not has_nit_split:
                 status_s = "**⚠️ REVIEW** (No NIT split clause — requires L1 capacity justification per Para `5.1`)"
             elif n_rec_firms > 1 and sp_rule["diff_pct"] > 15.0:
                 status_s = "**⚠️ REVIEW** (L1–L2 diff > 15% — splitting requires TC merits justification per Para `5.2.2`)"
-            elif n_rec_firms > 1 and l1_share < sp_rule["min_l1_pct"]:
-                status_s = f"**⚠️ VIOLATION** (L1 share `{l1_share}%` < statutory min `{sp_rule['min_l1_pct']}%` per Para `5.2.2`)"
+            elif n_rec_firms > 1:
+                status_s = _split_chain_status(tc_text, bid_turs, rec_by_bid)
             elif n_rec_firms == 1 and has_nit_split and sp_rule["diff_pct"] <= 15.0:
                 status_s = "**INFO** (100% on L1 — ensure non-splitting reason is recorded per Para `5.5`)"
         out.append(
@@ -837,6 +877,7 @@ def _verify_tcm_folio_references(root: Path, tc_text: str, eo_text: str) -> list
     matched_refs = 0
     out_of_range: list[str] = []
     irrelevant: list[str] = []
+    unconfirmed: list[tuple[str, str]] = []
     stale_notes: list[str] = []
 
     stop_words = {
@@ -935,10 +976,10 @@ def _verify_tcm_folio_references(root: Path, tc_text: str, eo_text: str) -> list
                     continue
 
             if not is_relevant:
-                irrelevant.append(
-                    f"[{f_lbl}]({corr_pdf.name}#page={f1 + has_cov}) — TCM cites for `{ctx.split(':')[0].strip()[:45]}`, "
-                    f"but eOffice TOC labels it `{matched_toc[0][2]}`"
-                )
+                # A missed keyword match is not evidence of a wrong citation, so keep it apart from errors
+                link = f"[{f_lbl}]({corr_pdf.name}#page={f1 + has_cov})"
+                near = " ".join(ln[max(0, m.start() - 60) : m.start()].split())
+                unconfirmed.append((link, f"{link} cited after `{near}`; eOffice TOC labels it `{matched_toc[0][2]}`"))
                 continue
 
             matched_refs += 1
@@ -966,8 +1007,10 @@ def _verify_tcm_folio_references(root: Path, tc_text: str, eo_text: str) -> list
         return []
 
     issues = len(out_of_range) + len(irrelevant)
-    status = f"**⚠️ {issues} ISSUE(S)**" if issues else "**PASS**"
+    status = f"**⚠️ {issues} ISSUE(S)**" if issues else "**ℹ️ CHECK BY HAND**" if unconfirmed else "**PASS**"
     parts = [f"{status} — `{matched_refs}/{total_refs}` `F/...` citations verified against eOffice TOC & page count"]
+    if unconfirmed:
+        parts[0] += f", `{len(unconfirmed)}` not auto-confirmed"
     out_lines = [f"- **TCM Folio Linkages & Relevance**: {parts[0]}"]
     if out_of_range:
         for it in out_of_range:
@@ -975,11 +1018,40 @@ def _verify_tcm_folio_references(root: Path, tc_text: str, eo_text: str) -> list
     if irrelevant:
         for it in irrelevant[:5]:
             out_lines.append(f"  - ⚠️ Relevance / Date Mismatch: {it.lstrip()}")
+    if unconfirmed:
+        for _, detail in unconfirmed[:5]:
+            out_lines.append(f"  - ℹ️ Not auto-confirmed: {detail}")
+        if len(unconfirmed) > 5:
+            out_lines.append(f"  - ℹ️ Also check: {', '.join(link for link, _ in unconfirmed[5:])}")
     if stale_notes:
         for it in stale_notes:
             out_lines.append(f"  - ℹ️ Newer History Sheet Available: {it.lstrip()}")
     return out_lines
 
+
+
+def _pair_pos_with_p0(norm: str, matches: list[re.Match[str]]) -> list[tuple[float, list[tuple[str, str, bool]]]]:
+    """Pair each PO with its P0: the equation that follows it, or the previous one if the TCM reuses that rate.
+
+    Returns (p0, [(po_no, context, reused), ...]) groups.
+    """
+    same_rate = re.compile(r"updated\s+basic\s+rate\s+(?:would|will)\s+(?:also\s+)?be\s+(?:the\s+)?same", re.I)
+    groups: list[tuple[float, list[tuple[str, str, bool]]]] = []
+    prev_end, prev_p0 = 0, None
+    for m in [*matches, None]:
+        end = m.start() if m else len(norm)
+        hits = list(re.compile(r"\b\d{14}\b").finditer(norm, prev_end, end))
+        for i, hit in enumerate(hits):
+            seg_end = hits[i + 1].start() if i + 1 < len(hits) else end
+            if prev_p0 is not None and same_rate.search(norm, hit.end(), seg_end):
+                ctx = norm[max(prev_end, hit.start() - 300) : seg_end]
+                groups.append((prev_p0, [(hit.group(0), ctx, True)]))
+            elif m is not None and i == len(hits) - 1 and end - hit.start() <= 2500:
+                ctx = norm[max(prev_end, m.start() - 2500) : m.start() + 300]
+                groups.append((float(m.group(1)), [(hit.group(0), ctx, False)]))
+        if m is not None:
+            prev_end, prev_p0 = m.end(), float(m.group(1))
+    return groups
 
 
 def _check_tcm_pvc_updation_math(tc_text: str, fin_text: str, tender_dir: Path | None = None) -> list[str]:
@@ -1061,15 +1133,8 @@ def _check_tcm_pvc_updation_math(tc_text: str, fin_text: str, tender_dir: Path |
         from tender_audit import ireps_po
 
         seen_pos: set[str] = set()
-        prev_end = 0
-        for m in matches:
-            p0 = float(m.group(1))
-            ctx_pre = norm[max(prev_end, m.start() - 2500) : m.start() + 300]
-            prev_end = m.end()
-            po_nos = list(dict.fromkeys(re.findall(r"\b(\d{14})\b", ctx_pre)))
-            if not po_nos:
-                continue
-            for po_no in po_nos:
+        for p0, paired in _pair_pos_with_p0(norm, matches):
+            for po_no, ctx_pre, reused in paired:
                 if po_no in seen_pos:
                     continue
                 seen_pos.add(po_no)
@@ -1086,6 +1151,7 @@ def _check_tcm_pvc_updation_math(tc_text: str, fin_text: str, tender_dir: Path |
                         if parsed_po.get("basic_rate") is not None and abs(parsed_po["basic_rate"] - p0) > 0.02:
                             mismatches.append(
                                 f"PO `{po_no}`: PDF Basic `{parsed_po['basic_rate']}` (Fr `{parsed_po.get('freight')}`, AIC `{parsed_po.get('all_in_rate')}`) != TCM P0 `{p0}`"
+                                + (" (TCM reuses the previous PO's updated rate)" if reused else "")
                             )
                         if parsed_po.get("tender_no") and parsed_po.get("tender_open_date"):
                             po_open_dates[parsed_po["tender_no"]] = parsed_po["tender_open_date"]
