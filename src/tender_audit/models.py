@@ -23,6 +23,7 @@ class FinancialQuote:
     tur: float | None = None
     group_value: float | None = None
     is_group: bool = False
+    group_name: str = ""
 
 
 @dataclass

@@ -40,6 +40,7 @@ RLY_CODE_MAP: dict[str, str] = {
     "SECR": "14",
     "SWR": "15",
     "WCR": "16",
+    "MR": "17",
     "ICF": "18",
     "RCF": "19",
     "CLW": "20",
@@ -200,7 +201,11 @@ def candidate_po_urls(
         if norm_c:
             codes.append(norm_c)
     if not codes:
-        codes = ["06", "04", "07", "01", "02", "03", "05", "08", "09", "10", "11", "12", "13", "14", "15", "16"]
+        codes = [
+            "06", "04", "07", "01", "02", "03", "05", "08", "09", "10",
+            "11", "12", "13", "14", "15", "16", "17", "18", "19", "20",
+            "21", "22", "23", "24", "25", "26",
+        ]
 
     out: list[tuple[int, str, str]] = []
     for y in years:
@@ -223,6 +228,18 @@ def download_po_pdf(
 ) -> dict[str, Any]:
     """Download an IREPS PO PDF with local caching, atomic write, and %PDF validation."""
     po_clean = po_no.strip()
+    if not re.fullmatch(r"\d{10,18}", po_clean):
+        return {
+            "status": "not_found",
+            "po_no": po_clean,
+            "path": "",
+            "url": "",
+            "year": None,
+            "rly_code": "",
+            "size_bytes": 0,
+            "sha256": "",
+            "error": f"Invalid PO number format: {po_clean!r}",
+        }
     cdir = Path(cache_dir).expanduser().resolve()
     cdir.mkdir(parents=True, exist_ok=True)
     pdf_path = cdir / f"{po_clean}.pdf"
@@ -364,11 +381,13 @@ def parse_po_pdf_text(text: str) -> dict[str, Any]:
     if m_fr:
         out["freight"] = float(m_fr.group(1).replace(",", "")) if m_fr.group(1) else 0.0
 
-    m_gst = re.search(r"GST\s*@?\s*(\d{1,2}(?:\.\d+)?)\s*%?", text, re.I)
+    m_gst = re.search(r"\bGST\s*(?:@|:)?\s*(\d{1,2}(?:\.\d+)?)\s*%", text, re.I)
+    if not m_gst:
+        m_gst = re.search(r"\bGST\s*(?:@|:)\s*(\d{1,2}(?:\.\d+)?)\b", text, re.I)
     if m_gst:
         out["gst_pct"] = float(m_gst.group(1))
 
-    m_qty = re.search(r"(?:Item\s*Qty|Total\s*Qty|Quantity)\s*[:.]?\s*([\d,]+(?:\.\d+)?)\s*Nos?", text, re.I)
+    m_qty = re.search(r"(?:Item\s*Qty|Total\s*Qty|Quantity)\s*[:.]?\s*([\d,]+(?:\.\d+)?)\s*(?:Nos?|SET|KGS?|MT|MTR|PAIRS?|EACH|LTR)\b", text, re.I)
     if m_qty:
         out["qty"] = float(m_qty.group(1).replace(",", ""))
 
@@ -505,6 +524,19 @@ def download_ma_pdf(
     """Download an IREPS Modification Advice PDF with caching, %PDF validation, and OCR fallback."""
     po_clean = po_no.strip()
     ma_clean = _normalize_ma_id(ma_id)
+    if not re.fullmatch(r"\d{10,18}", po_clean) or not re.fullmatch(r"[A-Za-z0-9]{1,12}", ma_clean):
+        return {
+            "status": "not_found",
+            "po_no": po_clean,
+            "ma_id": ma_clean,
+            "path": "",
+            "url": "",
+            "year": None,
+            "rly_code": "",
+            "size_bytes": 0,
+            "sha256": "",
+            "error": f"Invalid PO/MA format: {po_clean!r} / {ma_clean!r}",
+        }
     stem = f"{po_clean}_{ma_clean}"
     cdir = Path(cache_dir).expanduser().resolve()
     cdir.mkdir(parents=True, exist_ok=True)
@@ -708,6 +740,11 @@ def parse_poview_html(html_text: str, base_url: str = "https://www.ireps.gov.in"
         first_ma_no = out["mas"][0].get("ma_no", "")
         if "_" in first_ma_no:
             out["po_no"] = first_ma_no.split("_", 1)[0]
+    if out["po_no"]:
+        for m_item in out["mas"]:
+            if not m_item.get("ma_no") or "_" not in str(m_item["ma_no"]):
+                if m_item.get("ma_id"):
+                    m_item["ma_no"] = f"{out['po_no']}_{m_item['ma_id']}"
 
     return out
 

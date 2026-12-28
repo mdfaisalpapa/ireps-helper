@@ -26,11 +26,14 @@ _ITEM_HEADER_RE = re.compile(r"([A-Za-z0-9_-]+)\s*\((Goods|Service)\)", re.I)
 _BID_HEADER_RE = re.compile(r"Bid\s*ID/\s*Date/Time-\s*\[(\d+)\]", re.I)
 _GROUP_VALUE_RE = re.compile(r"All\s+Inclusive\s+Value\s*\(Group\).*?([\d,]+(?:\.\d+)?)", re.I)
 _GROUP_RANK_RE = re.compile(r"\(\s*(L\d+)\s*\)", re.I)
-_STD_BIDDER_CELL_RE = re.compile(r"^(.+?)\s*/\s*\(\s*(L\d+)\s*\)\s*/\s*\[(\d+)\]")
+_GROUP_NAME_RE = re.compile(r"Group\s*:\s*([A-Za-z0-9_-]+)", re.I)
+_STD_BIDDER_CELL_RE = re.compile(r"^(.+?)\s*/\s*\(\s*(L\d+(?:/L\d+)*)\s*\)\s*/\s*\[(\d+)\]")
 _STD_RATE_CELL_RE = re.compile(
     r"Basic\s*Rate-\s*Rs\.?\s*([\d,.]+).*?Uncond\.\s*Discount-\s*([\d,.]+)%.*?"
-    r"Packing\s*Charges-\s*Rs\.?\s*([\d,.]+).*?Forwarding-\s*Rs\.?\s*([\d,.]+).*?"
-    r"Freight-\s*Rs\.?\s*([\d,.]+).*?GST-\s*(?:Extra\s*)?([\d,.]+)%",
+    r"(?:Packing\s*Charges-\s*Rs\.?\s*([\d,.]+).*?)?"
+    r"(?:Forwarding-\s*Rs\.?\s*([\d,.]+).*?)?"
+    r"(?:Freight-\s*Rs\.?\s*([\d,.]+).*?)?"
+    r"GST-\s*(?:Extra\s*)?([\d,.]+)%",
     re.I | re.S,
 )
 
@@ -120,10 +123,17 @@ def _parse_fin_tables(tables: list[list[list[str]]]) -> tuple[bool, list[Financi
 
     cur_bid_id = ""
     cur_bidder_name = ""
+    cur_group_name = ""
+    seen_group_keys: set[tuple[str, str, float | None]] = set()
     for tbl in tables:
         matched_header = False
         for idx, row in enumerate(tbl):
             for c_idx, cell in enumerate(row):
+                m_grp = _GROUP_NAME_RE.search(cell)
+                if m_grp:
+                    cur_group_name = m_grp.group(1).strip()
+                    cur_bid_id = ""
+                    cur_bidder_name = ""
                 m_hdr = _BID_HEADER_RE.search(cell)
                 if m_hdr:
                     cur_bid_id = m_hdr.group(1).strip()
@@ -136,27 +146,34 @@ def _parse_fin_tables(tables: list[list[list[str]]]) -> tuple[bool, list[Financi
                     joined_row = " ".join(row)
                     m_val = _GROUP_VALUE_RE.search(joined_row)
                     m_rnk = _GROUP_RANK_RE.search(joined_row)
-                    quotes.append(
-                        FinancialQuote(
-                            bid_id=cur_bid_id,
-                            bidder_name=cur_bidder_name,
-                            rank=m_rnk.group(1).upper() if m_rnk else "",
-                            qty=None,
-                            basic_rate=None,
-                            discount_pct=None,
-                            packing=None,
-                            forwarding=None,
-                            freight=None,
-                            gst_pct=None,
-                            tur=None,
-                            group_value=_to_float(m_val.group(1)) if m_val else None,
-                            is_group=True,
+                    gval = _to_float(m_val.group(1)) if m_val else None
+                    gkey = (cur_bid_id, cur_group_name, gval)
+                    if gkey not in seen_group_keys:
+                        seen_group_keys.add(gkey)
+                        quotes.append(
+                            FinancialQuote(
+                                bid_id=cur_bid_id,
+                                bidder_name=cur_bidder_name,
+                                rank=m_rnk.group(1).upper() if m_rnk else "",
+                                qty=None,
+                                basic_rate=None,
+                                discount_pct=None,
+                                packing=None,
+                                forwarding=None,
+                                freight=None,
+                                gst_pct=None,
+                                tur=None,
+                                group_value=gval,
+                                is_group=True,
+                                group_name=cur_group_name,
+                            )
                         )
-                    )
+                    cur_bid_id = ""
+                    cur_bidder_name = ""
                 else:
                     col_map = _map_fin_columns(row)
                     for data_row in tbl[idx + 1 :]:
-                        q = _row_to_quote(data_row, col_map, is_group=True)
+                        q = _row_to_quote(data_row, col_map, is_group=True, group_name=cur_group_name)
                         if q is not None:
                             quotes.append(q)
                     matched_header = True
@@ -165,7 +182,7 @@ def _parse_fin_tables(tables: list[list[list[str]]]) -> tuple[bool, list[Financi
             if any("basic rate" in c for c in low_cells) and any("rank" in c for c in low_cells):
                 col_map = _map_fin_columns(row)
                 for data_row in tbl[idx + 1 :]:
-                    q = _row_to_quote(data_row, col_map, is_group=False)
+                    q = _row_to_quote(data_row, col_map, is_group=False, group_name=cur_group_name)
                     if q is not None:
                         quotes.append(q)
                 matched_header = True
@@ -187,13 +204,14 @@ def _parse_fin_tables(tables: list[list[list[str]]]) -> tuple[bool, list[Financi
                         qty=_to_float(row[1]),
                         basic_rate=_to_float(m_rate.group(1)),
                         discount_pct=_to_float(m_rate.group(2)),
-                        packing=_to_float(m_rate.group(3)),
-                        forwarding=_to_float(m_rate.group(4)),
-                        freight=_to_float(m_rate.group(5)),
+                        packing=_to_float(m_rate.group(3)) if m_rate.group(3) else 0.0,
+                        forwarding=_to_float(m_rate.group(4)) if m_rate.group(4) else 0.0,
+                        freight=_to_float(m_rate.group(5)) if m_rate.group(5) else 0.0,
                         gst_pct=_to_float(m_rate.group(6)),
                         tur=_to_float(row[3]),
                         group_value=_to_float(row[4]) if len(row) > 4 else None,
                         is_group=False,
+                        group_name=cur_group_name,
                     )
                 )
 
@@ -230,7 +248,7 @@ def _map_fin_columns(header: list[str]) -> dict[str, int]:
     return col_map
 
 
-def _row_to_quote(row: list[str], col_map: dict[str, int], is_group: bool) -> FinancialQuote | None:
+def _row_to_quote(row: list[str], col_map: dict[str, int], is_group: bool, group_name: str = "") -> FinancialQuote | None:
     if len(row) < 3:
         return None
     bidder_idx = col_map.get("bidder", 0)
@@ -261,6 +279,7 @@ def _row_to_quote(row: list[str], col_map: dict[str, int], is_group: bool) -> Fi
         tur=_to_float(_get("tur")),
         group_value=_to_float(_get("group_value")),
         is_group=is_group,
+        group_name=group_name,
     )
 
 
@@ -304,8 +323,12 @@ def _parse_tech_tables(
                 )
             continue
 
-        if len(hdr) == 2 and _BID_ID_RE.match(hdr[0].strip()):
-            for row in tbl:
+        if len(hdr) == 2 and (
+            _BID_ID_RE.match(hdr[0].strip())
+            or ("bidder" in hdr[0].lower() and any(k in hdr[1].lower() for k in ("brand", "make")))
+        ):
+            start_row = 0 if _BID_ID_RE.match(hdr[0].strip()) else 1
+            for row in tbl[start_row:]:
                 if len(row) != 2:
                     continue
                 b_name, bid_id = _split_bidder_and_id(row[0])
@@ -333,6 +356,9 @@ def _parse_fin_markdown(md_text: str) -> tuple[bool, list[FinancialQuote]]:
     quotes: list[FinancialQuote] = []
     header: list[str] | None = None
     col_map: dict[str, int] = {}
+    cur_group = ""
+    cur_bid_id = ""
+    cur_bidder = ""
 
     for line in md_text.splitlines():
         if "|" not in line:
@@ -340,13 +366,65 @@ def _parse_fin_markdown(md_text: str) -> tuple[bool, list[FinancialQuote]]:
         cells = [c.strip() for c in line.strip().strip("|").split("|")]
         if all(set(c) <= {"-", ":"} for c in cells if c):
             continue
-        low = " ".join(cells).lower()
+        joined_line = " ".join(cells)
+        m_grp = _GROUP_NAME_RE.search(joined_line)
+        if m_grp:
+            cur_group = m_grp.group(1).strip()
+            cur_bid_id = ""
+            cur_bidder = ""
+        m_bh = _BID_HEADER_RE.search(joined_line)
+        if m_bh:
+            cur_bid_id = m_bh.group(1).strip()
+            for ci, c in enumerate(cells):
+                if _BID_HEADER_RE.search(c) and ci > 0 and cells[ci - 1].strip():
+                    cur_bidder = cells[ci - 1].strip()
+                    break
+        low = joined_line.lower()
+        if ("all inclusive value (group)" in low or "all inclusive value(group)" in low) and cur_bid_id:
+            m_val = _GROUP_VALUE_RE.search(joined_line)
+            m_rnk = _GROUP_RANK_RE.search(joined_line)
+            quotes.append(
+                FinancialQuote(
+                    bid_id=cur_bid_id,
+                    bidder_name=cur_bidder,
+                    rank=m_rnk.group(1).upper() if m_rnk else "",
+                    group_value=_to_float(m_val.group(1)) if m_val else None,
+                    is_group=True,
+                    group_name=cur_group,
+                )
+            )
+            cur_bid_id = ""
+            cur_bidder = ""
+            continue
         if ("basic rate" in low or "all inclusive value" in low) and "rank" in low:
             header = cells
             col_map = _map_fin_columns(header)
             continue
+        if len(cells) >= 4:
+            m_bid = _STD_BIDDER_CELL_RE.search(cells[0])
+            m_rate = _STD_RATE_CELL_RE.search(cells[2])
+            if m_bid and m_rate:
+                quotes.append(
+                    FinancialQuote(
+                        bid_id=m_bid.group(3),
+                        bidder_name=m_bid.group(1).strip(),
+                        rank=m_bid.group(2),
+                        qty=_to_float(cells[1]),
+                        basic_rate=_to_float(m_rate.group(1)),
+                        discount_pct=_to_float(m_rate.group(2)),
+                        packing=_to_float(m_rate.group(3)) if m_rate.group(3) else 0.0,
+                        forwarding=_to_float(m_rate.group(4)) if m_rate.group(4) else 0.0,
+                        freight=_to_float(m_rate.group(5)) if m_rate.group(5) else 0.0,
+                        gst_pct=_to_float(m_rate.group(6)),
+                        tur=_to_float(cells[3]),
+                        group_value=_to_float(cells[4]) if len(cells) > 4 else None,
+                        is_group=False,
+                        group_name=cur_group,
+                    )
+                )
+                continue
         if header is not None:
-            q = _row_to_quote(cells, col_map, is_group=is_group)
+            q = _row_to_quote(cells, col_map, is_group=is_group, group_name=cur_group)
             if q is not None:
                 quotes.append(q)
 
@@ -356,15 +434,48 @@ def _parse_fin_markdown(md_text: str) -> tuple[bool, list[FinancialQuote]]:
 def _parse_tech_markdown(md_text: str) -> tuple[list[BrandDeclaration], list[DigitalCertificate]]:
     brands: list[BrandDeclaration] = []
     dscs: list[DigitalCertificate] = []
+    seen_brands: set[tuple[str, str, str]] = set()
     in_dsc = False
+    in_brand = False
+    cur_item_code = ""
+    cur_item_type = "Unknown"
     for line in md_text.splitlines():
         if "|" not in line:
             continue
         cells = [c.strip() for c in line.strip().strip("|").split("|")]
         if all(set(c) <= {"-", ":"} for c in cells if c):
             continue
+        joined = " ".join(cells)
+        m_item = _ITEM_HEADER_RE.search(joined)
+        if m_item:
+            cur_item_code = m_item.group(1).strip()
+            cur_item_type = "Goods" if m_item.group(2).strip().lower() == "goods" else "Service"
+        if len(cells) >= 1 and "make brand" in cells[0].lower():
+            in_brand = True
+            in_dsc = False
+            continue
+        if in_brand and re.match(r"^(?:po to be placed|gst jurisdictional|industry and ownership|deviations|special eligibility|digital certificates)\b", cells[0].lower()):
+            in_brand = False
         if len(cells) >= 5 and "bidder" in cells[0].lower() and "certificate details" in cells[2].lower():
             in_dsc = True
+            in_brand = False
+            continue
+        if in_brand and len(cells) >= 2:
+            b_name, bid_id = _split_bidder_and_id(cells[0])
+            if bid_id:
+                brand_val = cells[1].strip()
+                key = (bid_id, cur_item_code, brand_val)
+                if key not in seen_brands:
+                    seen_brands.add(key)
+                    brands.append(
+                        BrandDeclaration(
+                            bid_id=bid_id,
+                            bidder_name=b_name,
+                            item_code=cur_item_code,
+                            item_type=cur_item_type,
+                            brand=brand_val,
+                        )
+                    )
             continue
         if in_dsc and len(cells) >= 5:
             m_vc = _VENDOR_CODE_RE.match(cells[0])

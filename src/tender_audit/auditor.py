@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import html
 import json
 import re
 from datetime import datetime
@@ -113,7 +114,7 @@ def generate_case_history(
             cur_pg = int(m_pg.group(1))
             continue
         m_note = re.match(
-            r"^#{0,3}\s*\*{0,2}(?:\d{2}/\d{2}/\d{4}\s+\d{1,2}:\d{2}\s+[AP]M\s+)?Note\s+No\.?\s*#(\d+)\*{0,2}(.*)$",
+            r"^#{0,3}\s*\*{0,2}(?:\d{2}/\d{2}/\d{4}\s+\d{1,2}:\d{2}\s+[AP]M\s+)?Note\s+(?:No\.?\s*)?#?(\d+)\*{0,2}(.*)$",
             ln.strip(),
             re.I,
         )
@@ -142,8 +143,10 @@ def generate_case_history(
     ]
     digest = "\n".join(digest_lines)
     if len(digest) > 8000:
-        # Keep first 18 + last 20 notes if long so CPU prefill stays fast
-        digest = "\n".join(digest_lines[:18] + ["..."] + digest_lines[-20:])
+        # Keep first 18 + last 20 notes if long so CPU prefill stays fast, explicitly noting the omission
+        omitted = max(0, len(digest_lines) - 38)
+        omission_marker = f"... ({omitted} intermediate note(s) omitted for context budget) ..." if omitted else "..."
+        digest = "\n".join(digest_lines[:18] + [omission_marker] + digest_lines[-20:])
 
     prompt = (
         "Based ONLY on the eOffice Notings digest below, write a concise chronological "
@@ -171,7 +174,10 @@ def generate_case_history(
             resp = client.post(f"{ollama_url}/api/chat", json=payload)
             if resp.status_code == 404 and model != DEFAULT_MODEL:
                 payload["model"] = DEFAULT_MODEL
-                payload["think"] = False
+                if "qwen3" in DEFAULT_MODEL.lower():
+                    payload["think"] = False
+                else:
+                    payload.pop("think", None)
                 resp = client.post(f"{ollama_url}/api/chat", json=payload)
             resp.raise_for_status()
             content = ((resp.json().get("message") or {}).get("content") or "").strip()
@@ -229,7 +235,7 @@ def render_markdown_html(md_text: str, title: str = "Tender Audit Report") -> st
     rendered = re.sub(r"<tr>(?=(?:(?!</tr>).)*\[Top-3\])", '<tr class="row-top3">', rendered, flags=re.S)
     rendered = re.sub(r"<tr>(?=(?:(?!</tr>).)*\[Dev-Qual\])", '<tr class="row-dev-qual">', rendered, flags=re.S)
     rendered = re.sub(r"<tr>(?=(?:(?!</tr>).)*\[MSE-Pref\])", '<tr class="row-mse-pref">', rendered, flags=re.S)
-    return _HTML_TEMPLATE.format(title=title, body=rendered)
+    return _HTML_TEMPLATE.format(title=html.escape(title), body=rendered)
 
 
 def render_tcm_anchored_html(tc_text: str, title: str = "TC Minutes") -> str:

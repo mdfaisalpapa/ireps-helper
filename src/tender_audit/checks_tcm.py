@@ -36,9 +36,47 @@ from tender_audit.checks_bidder_docs import (
 
 from tender_audit.checks_eoffice import (
     _check_bid_rigging,
+    _extract_ma_ids_for_po,
 )
 
 _logger = logging.getLogger(__name__)
+
+
+def _find_sec7_idx(tc_text: str) -> int:
+    """Locate Section 7 start in ascending section order."""
+    for marker in ("7.0", "7.1", "7.2", "RECOMMENDATIONS"):
+        idx = tc_text.find(marker)
+        if idx >= 0:
+            return idx
+    return -1
+
+
+def _has_valid_date_token(text: str) -> bool:
+    """Return True if text contains a realistic DD.MM.YY(YY) or DDMMYY(YY) date token."""
+    for m in re.finditer(r"\b(\d{2})[./-](\d{2})[./-](\d{2}|\d{4})\b", text):
+        dd, mm = int(m.group(1)), int(m.group(2))
+        if 1 <= dd <= 31 and 1 <= mm <= 12:
+            return True
+    for m in re.finditer(r"\b(\d{2})(\d{2})(20\d{2}|\d{2})\b", text):
+        dd, mm = int(m.group(1)), int(m.group(2))
+        if 1 <= dd <= 31 and 1 <= mm <= 12:
+            return True
+    return False
+
+
+def _ma_amends_pvc(ma_txt: str) -> bool:
+    """Return True only when MA text appears to modify/delete/waive PVC (skip boilerplate)."""
+    for m_pvc_ma in re.finditer(r"\bPVC\b[^\n.]{0,80}", ma_txt, re.I):
+        seg = m_pvc_ma.group(0)
+        if re.search(r"(?:as\s+per\s+(?:original\s+)?po|remains?\s+unchanged|no\s+change|same\s+as\s+po)", seg, re.I):
+            continue
+        if re.search(
+            r"\b(?:not\s+applicable|deleted|withdrawn|waived|removed|amended\s+to|revised\s+to|changed\s+to|modified\s+to|new\s+pvc)\b",
+            seg,
+            re.I,
+        ):
+            return True
+    return False
 
 
 def _documented_half_restriction(tc_text: str, awarded_qty: float) -> float:
@@ -60,7 +98,7 @@ def _split_chain_status(tc_text: str, bid_turs: list[tuple[str, float]], rec_by_
     qtys = [rec_by_bid.get(b, 0.0) for b, _ in chain]
     total = sum(rec_by_bid.values())
     cut, eligible = next(((k, e) for k, q in enumerate(qtys) if (e := _documented_half_restriction(tc_text, q))), (-1, 0.0))
-    if eligible and total > qtys[cut]:
+    if eligible and total > qtys[cut] and eligible <= total:
         # Compare the quantities as they stood before the cut was redistributed to the other firms
         scale = (total - eligible) / (total - qtys[cut])
         qtys = [eligible if k == cut else q * scale for k, q in enumerate(qtys)]
@@ -84,12 +122,13 @@ def _split_chain_status(tc_text: str, bid_turs: list[tuple[str, float]], rec_by_
 
 def _compute_sr_splitting_rule(l1_rate: float, l2_rate: float) -> dict[str, Any]:
     """Compute statutory Southern Railway Pre-Decided Splitting band per Part B Para 5.2.2."""
-    diff_pct = round((l2_rate - l1_rate) / l1_rate * 100.0, 2) if l1_rate > 0 else 0.0
-    if diff_pct <= 3.0:
+    raw_diff_pct = (l2_rate - l1_rate) / l1_rate * 100.0 if l1_rate > 0 else 0.0
+    diff_pct = round(raw_diff_pct, 2)
+    if raw_diff_pct <= 3.0:
         return {"diff_pct": diff_pct, "min_l1_pct": 60.0, "max_l2_pct": 40.0, "allow_split": True, "ratio": "60:40 (Para 5.2.2)"}
-    if diff_pct <= 5.0:
+    if raw_diff_pct <= 5.0:
         return {"diff_pct": diff_pct, "min_l1_pct": 65.0, "max_l2_pct": 35.0, "allow_split": True, "ratio": "65:35 (Para 5.2.2)"}
-    if diff_pct <= 15.0:
+    if raw_diff_pct <= 15.0:
         return {"diff_pct": diff_pct, "min_l1_pct": 65.0, "max_l2_pct": 35.0, "allow_split": True, "ratio": ">=65% on L1 (Para 5.2.2)"}
     return {"diff_pct": diff_pct, "min_l1_pct": 100.0, "max_l2_pct": 0.0, "allow_split": False, "ratio": "No splitting normally (>15%, Para 5.2.2)"}
 
@@ -143,13 +182,15 @@ def _check_eoffice_performance_vs_eligibility(root: Path, nit_text: str, eo_text
     doc = pymupdf.open(complete_pdf)
     try:
         total_pages = len(doc)
+        if total_pages == 0:
+            return []
+        has_cover_offset = 1 if (total_pages > 1 and "File No." in (doc[0].get_text("text") or "")) else 0
         for ttl, p_s, p_e in perf_toc[:5]:
-            # Aggregate up to 3 non-empty content pages in [start_p, min(total_pages, p_e + 1)]
-            # eOffice TOC folio F/p_s corresponds to PDF page p_s + 1 (1-page TOC offset)
-            start_p = p_s + 1 if p_s + 1 <= total_pages else max(1, p_s)
+            # Aggregate up to 3 non-empty content pages in [start_p, min(total_pages, p_e + has_cover_offset)]
+            start_p = min(total_pages, max(1, p_s + has_cover_offset))
             matched_pages: list[str] = []
             used_p = start_p
-            for pno in range(start_p, min(total_pages, p_e + 1) + 1):
+            for pno in range(start_p, min(total_pages, max(start_p, p_e + has_cover_offset)) + 1):
                 raw_t = (doc[pno - 1].get_text("text") or "").strip()
                 # Strip standard eOffice footer before checking length
                 body_t = re.sub(r"File No\..*Generated from eOffice[^\n]*\n?\d*\s*$", "", raw_t, flags=re.S | re.I).strip()
@@ -161,8 +202,8 @@ def _check_eoffice_performance_vs_eligibility(root: Path, nit_text: str, eo_text
                         break
             matched_txt = "\n".join(matched_pages)
             if not matched_txt:
-                # OCR the first content page (p_s+1 if within range, else p_s) and cache it
-                ocr_p = min(total_pages, p_s + 1) if p_s < p_e + 2 else p_s
+                # OCR the first content page (clamped to [1, total_pages]) and cache it
+                ocr_p = min(total_pages, max(1, p_s + has_cover_offset))
                 cfile = cache_dir / f"eo_perf_p{ocr_p}.txt"
                 if cfile.is_file() and cfile.stat().st_size > 20:
                     matched_txt = cfile.read_text(encoding="utf-8", errors="replace")
@@ -225,11 +266,11 @@ def _check_mse_scst_women_benefits(root: Path, nit_text: str, tech_md: str, fin_
             if not cur_bid:
                 return
             blob = " ".join(cur_parts)
-            cols = [c.strip() for c in blob.split("|")]
+            cols = [c.strip() for c in blob.rstrip("| ").split("|")]
             name_col = cols[0] if cols else cur_bid
             b_type = cols[1] if len(cols) > 1 else "?"
             ind_type = cols[2] if len(cols) > 2 else "?"
-            is_mse = bool(re.search(r"\bMSE\b", ind_type, re.I) and "non-mse" not in ind_type.lower())
+            is_mse = bool(re.search(r"\bMSE\b", ind_type, re.I) and not re.search(r"\b(?:non|not)[-\s]*mse\b", ind_type, re.I))
             # Owned by SC/ST and Owned by Women are the last two columns
             scst_val = cols[3] if len(cols) > 3 else "?"
             women_val = cols[4] if len(cols) > 4 else "?"
@@ -268,14 +309,18 @@ def _check_mse_scst_women_benefits(root: Path, nit_text: str, tech_md: str, fin_
             for ufile in ufiles_by_name.values():
                 utxt = _read(ufile)
                 if re.search(r"Type of Enterprise\s*\|\s*MEDIUM", utxt, re.I) and info["is_mse"] == "Yes":
-                    info["note"] = "⚠️ Udyam says MEDIUM (not MSE)"
+                    msg = "⚠️ Udyam says MEDIUM (not MSE)"
+                    if msg not in info.get("note", ""):
+                        info["note"] = f"{info['note']}; {msg}" if info.get("note") else msg
                 if re.search(r"Gender\s*[:|]\s*Female", utxt, re.I) and info["women"] != "Yes":
-                    info["note"] = "⚠️ Udyam Gender=Female but Tabulation Women=No"
+                    msg = "⚠️ Udyam Gender=Female but Tabulation Women=No"
+                    if msg not in info.get("note", ""):
+                        info["note"] = f"{info['note']}; {msg}" if info.get("note") else msg
 
     # Map Ranks, TUR, and UVAM status
     rank_tur: dict[str, tuple[str, float]] = {}
-    for m in re.finditer(r"\|\s*[^|/]+?/\s*\(\s*(L\d+)\s*\)\s*/\s*\[(\d+)\][^|]*\|[^|]*\|[^|]*\|\s*([\d.]+)", fin_text):
-        rk, bid_id, tur = m.group(1), m.group(2), float(m.group(3))
+    for m in re.finditer(r"\|\s*[^|/]+?/\s*\(\s*(L\d+)\s*\)\s*/\s*\[(\d+)\][^|]*\|[^|]*\|[^|]*\|\s*([\d,]+(?:\.\d+)?)", fin_text):
+        rk, bid_id, tur = m.group(1), m.group(2), _parse_num(m.group(3))
         if bid_id not in rank_tur or tur < rank_tur[bid_id][1]:
             rank_tur[bid_id] = (rk, tur)
     uvam_status = _resolve_uvam_status_by_bid_id(root, fin_text)
@@ -288,7 +333,7 @@ def _check_mse_scst_women_benefits(root: Path, nit_text: str, tech_md: str, fin_
         f"- **MSE / SC-ST / Women-Owned Firms (Source: IREPS + Udyam)**: "
         f"`{len(mse_list)}/{len(mse_firms)}` MSE (`{len(scst_mse)}` SC/ST, `{len(women_mse)}` Women-MSE)"
     )
-    for bid in sorted(mse_list, key=lambda b: rank_tur.get(b, ("L99", 0))[1]):
+    for bid in sorted(mse_list, key=lambda b: rank_tur.get(b, ("L99", float("inf")))[1]):
         inf = mse_firms[bid]
         rk = rank_tur.get(bid, ("?", 0))[0]
         uv = uvam_status.get(bid, "?")
@@ -314,7 +359,11 @@ def _check_mse_scst_women_benefits(root: Path, nit_text: str, tech_md: str, fin_
     for bid in scst_mse:
         short_nm = mse_firms[bid]["name"].split("-")[0].strip()[:15]
         m_sec = re.search(rf"Offer of\s*M/s\.?\s*{re.escape(short_nm)}.*?(?=\n\s*\d+\.\d+|\Z)", tc_text, re.I | re.S)
-        if m_sec and not re.search(r"sc/st|sc\b|st\b", m_sec.group(0), re.I):
+        if m_sec and not re.search(
+            r"\b(?:sc\s*/\s*st|scheduled\s+caste|scheduled\s+tribe|sc\s*-\s*st)\b|\b(?:sc|st)\s*(?:mse|category|owned|enterprise|entrepreneur)\b",
+            m_sec.group(0),
+            re.I,
+        ):
             tcm_issues.append(f"`{short_nm}` (`{bid}`) is SC/ST-MSE in IREPS/Udyam but `SC/ST` not recorded in TCM")
     if mse_list and not re.search(r"mse|25%|purchase preference", tc_text, re.I):
         tcm_issues.append("MSE purchase preference (`25%` / `15%` margin) not discussed in TCM")
@@ -364,20 +413,26 @@ def _check_sr_tender_condition_rules(
     plain_nit = _clean_nit_text(nit_text).replace("**", "") if nit_text else ""
 
     # 1. Offer Validity Expiry Countdown (Part A Para 2.5)
-    m_close = re.search(r"Closing\s*Date/Time[^\d]*(\d{2}/\d{2}/\d{4})", fin_text or plain_nit, re.I)
+    m_close = re.search(r"Closing\s*Date/Time[^\d]*(\d{2}/\d{2}/\d{4})", fin_text, re.I) if fin_text else None
+    if not m_close and plain_nit:
+        m_close = re.search(r"Closing\s*Date/Time[^\d]*(\d{2}/\d{2}/\d{4})", plain_nit, re.I)
     m_val = re.search(r"Validity\s*of\s*Offer\s*\(\s*Days\)\s*\|\s*(\d+)", plain_nit, re.I)
     if m_close and m_val:
-        close_dt = datetime.strptime(m_close.group(1), "%d/%m/%Y")
-        val_days = int(m_val.group(1))
-        exp_dt = close_dt + timedelta(days=val_days)
-        days_left = (exp_dt.date() - datetime.now().date()).days
-        if days_left < 0:
-            v_flag = f"**⚠️ VALIDITY EXPIRED ({abs(days_left)} day(s) ago)**"
-        elif days_left <= 15:
-            v_flag = f"**⚠️ EXPIRING SOON ({days_left} day(s) left)**"
+        try:
+            close_dt = datetime.strptime(m_close.group(1), "%d/%m/%Y")
+        except ValueError:
+            out.append(f"- **Offer Validity (`Part A Para 2.5`)**: **⚠️ Invalid closing date `{m_close.group(1)}`**")
         else:
-            v_flag = f"**PASS** ({days_left} day(s) remaining)"
-        out.append(f"- **Offer Validity (`Part A Para 2.5`)**: Valid up to `{exp_dt.strftime('%d/%m/%Y')}` ({val_days}d from `{m_close.group(1)}`) -> {v_flag}")
+            val_days = int(m_val.group(1))
+            exp_dt = close_dt + timedelta(days=val_days)
+            days_left = (exp_dt.date() - datetime.now().date()).days
+            if days_left < 0:
+                v_flag = f"**⚠️ VALIDITY EXPIRED ({abs(days_left)} day(s) ago)**"
+            elif days_left <= 15:
+                v_flag = f"**⚠️ EXPIRING SOON ({days_left} day(s) left)**"
+            else:
+                v_flag = f"**PASS** ({days_left} day(s) remaining)"
+            out.append(f"- **Offer Validity (`Part A Para 2.5`)**: Valid up to `{exp_dt.strftime('%d/%m/%Y')}` ({val_days}d from `{m_close.group(1)}`) -> {v_flag}")
 
     # 2. GST % Consistency Across Bidders (Part A Para 14.0)
     if fin_text:
@@ -399,14 +454,16 @@ def _check_sr_tender_condition_rules(
         if src_txt:
             for ln in src_txt.splitlines():
                 if cond_re.search(ln) and "ignored for calculating" not in ln.lower() and "linkages to minimum order" not in ln.lower():
-                    cond_hits.append(f"{src_name}: `{re.sub(r'\\s+', ' ', ln).strip()[:100]}`")
+                    snippet = re.sub(r"\s+", " ", ln).strip()[:100]
+                    cond_hits.append(f"{src_name}: `{snippet}`")
     offers_dir = root / "bidder_offers"
     if offers_dir.is_dir():
         for op in sorted(offers_dir.glob("*_offer.md")):
             ot = _read(op)
             for ln in ot.splitlines():
                 if cond_re.search(ln) and "ignored" not in ln.lower():
-                    cond_hits.append(f"{op.name}: `{re.sub(r'\\s+', ' ', ln).strip()[:100]}`")
+                    snippet = re.sub(r"\s+", " ", ln).strip()[:100]
+                    cond_hits.append(f"{op.name}: `{snippet}`")
     if cond_hits:
         out.append(f"- **Conditional Discounts (`Part B Para 13.0(a)`)**: **⚠️ {len(cond_hits)} HIT(S)**" + _format_multi_items(cond_hits, indent="  ", limit=4))
     else:
@@ -435,7 +492,7 @@ def _check_sr_tender_condition_rules(
         for op in sorted(offers_dir.glob("*_offer.md")):
             bid_id = op.stem.split("_")[0]
             ot = _read(op)
-            if not re.search(r"\b[A-Z]{5}\d{4}[A-Z]\b|PAN", ot, re.I):
+            if not re.search(r"\b[A-Z]{5}\d{4}[A-Z]\b|\bPAN\b", ot, re.I):
                 missing_pan.append(bid_id)
             if not re.search(r"\b(NEFT|RTGS|IFSC|Bank\s*Account|Bank\s*Name)\b", ot, re.I):
                 missing_neft.append(bid_id)
@@ -446,7 +503,7 @@ def _check_sr_tender_condition_rules(
 
     # 7. Minimum 80% NPQ on Approved Vendors (Part B Para 3.2.3) & Splitting (Part B Para 5.0)
     uvam_status = _resolve_uvam_status_by_bid_id(root, fin_text)
-    sec7_idx = next((tc_text.find(k) for k in ("7.2", "7.1", "7.0", "RECOMMENDATIONS") if k in tc_text), -1)
+    sec7_idx = _find_sec7_idx(tc_text) if tc_text else -1
     if tc_text and sec7_idx >= 0 and uvam_status:
         sec7 = tc_text[sec7_idx:]
         app_qty = 0.0
@@ -489,8 +546,9 @@ def _check_sr_tender_condition_rules(
         sp_rule = _compute_sr_splitting_rule(l1_tur_s, l2_tur_s)
         nit_lbl = "Pre-decided splitting ENABLED" if has_nit_split else "Not stipulated in NIT (Para 5.1)"
         rec_by_bid: dict[str, float] = {}
-        if tc_text and "7.0" in tc_text:
-            sec7_s = tc_text.split("7.0", 1)[1]
+        sec7_s_idx = _find_sec7_idx(tc_text) if tc_text else -1
+        if sec7_s_idx >= 0:
+            sec7_s = tc_text[sec7_s_idx:]
             for bid_id_r, q_r in re.findall(r"\[BidId\s*:\s*(\d+)\]\s*(?:\t|\|)\s*L\d+\s*(?:\t|\|)\s*(?!Passover)[^\t|\n]+\s*(?:\t|\|)\s*([\d,.]+)", sec7_s, re.I):
                 rec_by_bid[bid_id_r] = rec_by_bid.get(bid_id_r, 0.0) + _parse_num(q_r)
         tot_rec_s = sum(rec_by_bid.values())
@@ -536,13 +594,15 @@ def _check_tcm_accuracy_vs_sources(
 
     # 2. LPR / Zonal PO % arithmetic in TCM ("AIR @ Rs. X ... AIR @ Rs. Y ... Higher/Lower by Z%")
     lpr_re = re.compile(
-        r"([A-Z. ]+Rly)\s+PO No\.\s*([^\n]+).*?AIR @ Rs\.\s*([\d,]+).*?AIR @ Rs\.?\s*([\d,]+).*?(Higher|Lower) by\s*([\d.]+)%",
-        re.S,
+        r"([A-Z. ]+Rly)\s+PO\s+No\.\s*([^\n]+?)[\s\S]{0,400}?AIR\s+@\s*Rs\.?\s*([\d,]+(?:\.\d+)?)[\s\S]{0,400}?AIR\s+@\s*Rs\.?\s*([\d,]+(?:\.\d+)?)[\s\S]{0,200}?(Higher|Lower)\s+by\s*([\d.]+)%",
+        re.I,
     )
     lpr_checks: list[str] = []
     for lm in lpr_re.finditer(tc_text):
         rly = lm.group(1).strip()
         po_air = _parse_num(lm.group(3))
+        if po_air <= 0:
+            continue
         new_air = _parse_num(lm.group(4))
         claimed = float(lm.group(6))
         calc = round(abs(new_air - po_air) / po_air * 100.0, 2)
@@ -554,8 +614,8 @@ def _check_tcm_accuracy_vs_sources(
 
     # 3. Bidder TUR / Basic / AIR amounts stated in TCM vs ireps_fin_tabulation.md
     fin_turs: dict[str, set[float]] = defaultdict(set)
-    for m in re.finditer(r"\|\s*[^|/]+?/\s*\(\s*L\d+\s*\)\s*/\s*\[(\d+)\][^|]*\|[^|]*\|[^|]*\|\s*([\d.]+)", fin_text):
-        fin_turs[m.group(1)].add(round(float(m.group(2)), 2))
+    for m in re.finditer(r"\|\s*[^|/]+?/\s*\(\s*L\d+\s*\)\s*/\s*\[(\d+)\][^|]*\|[^|]*\|[^|]*\|\s*([\d,]+(?:\.\d+)?)", fin_text):
+        fin_turs[m.group(1)].add(round(_parse_num(m.group(2)), 2))
 
     for m_off in re.finditer(r"\[BidId\s*:\s*(\d+)\](.*?)(?=\[BidId\s*:|\n\s*\d+\.\d+|\Z)", tc_text, re.S | re.I):
         bid_id = m_off.group(1)
@@ -582,7 +642,11 @@ def _check_tcm_accuracy_vs_sources(
                         if "udyam" in p.name.lower() and p.name not in ufiles_by_name:
                             ufiles_by_name[p.name] = p
                 for ufile in ufiles_by_name.values():
-                    if re.search(r"Gender\s*[:|]\s*Female", _read(ufile), re.I) and re.search(r"as\s+MSE\b(?!-Woman)", sec, re.I):
+                    if (
+                        re.search(r"Gender\s*[:|]\s*Female", _read(ufile), re.I)
+                        and re.search(r"\bas\s+MSE\b", sec, re.I)
+                        and not re.search(r"MSE\s*[-–(,/]?\s*wom[ae]n|wom[ae]n\s*[-–),/\s]*MSE", sec, re.I)
+                    ):
                         mismatches.append(f"`{firm_short}` (`{bid_id}`): Udyam Gender=Female, but TCM labels `MSE` without `Woman`")
 
     # 5. eOffice Computer No, Bids Count, Recommended Qty & UVAM Status vs TCM
@@ -598,10 +662,10 @@ def _check_tcm_accuracy_vs_sources(
     if m_efile and m_comp and m_efile.group(1) != m_comp.group(1):
         mismatches.append(f"eOffice Computer No: TCM=`{m_efile.group(1)}` vs eOffice=`{m_comp.group(1)}`")
 
-    # Check Section 7.1 / 7.2 recommended / negotiation quantities sum vs FinTab total qty
-    m_fin_qty = re.search(r"\|\s*\d+\s*/\s*Y\s*\|\s*([\d.]+)", fin_text)
-    fin_qty = float(m_fin_qty.group(1)) if m_fin_qty else None
-    sec7_idx = next((tc_text.find(k) for k in ("7.2", "7.1", "7.0", "RECOMMENDATIONS") if k in tc_text), -1)
+    # Check Section 7.0 / 7.1 / 7.2 recommended / negotiation quantities sum vs FinTab total qty
+    m_fin_qty = re.search(r"\|\s*[0-9A-Z]+\s*/\s*[YN]\s*\|\s*([\d,]+(?:\.\d+)?)", fin_text)
+    fin_qty = _parse_num(m_fin_qty.group(1)) if m_fin_qty else None
+    sec7_idx = _find_sec7_idx(tc_text)
     sec7 = tc_text[sec7_idx:] if sec7_idx >= 0 else ""
     if sec7 and fin_qty:
         rec_qtys = [
@@ -654,9 +718,8 @@ def _check_tcm_accuracy_vs_sources(
         eo_notings_txt = _read(_find_file(root, ["eoffice_notings.md"]))
         notings_pdf = root / "eoffice_notings.pdf"
         if not eo_notings_txt and notings_pdf.is_file():
-            nd = pymupdf.open(notings_pdf)
-            eo_notings_txt = "\n".join(p.get_text("text") or "" for p in nd)
-            nd.close()
+            with pymupdf.open(notings_pdf) as nd:
+                eo_notings_txt = "\n".join(p.get_text("text") or "" for p in nd)
         if eo_notings_txt:
             missing_notes = [f"Note #{n}" for n in approvals if not re.search(rf"Note\s*(?:No\.?)?\s*#?\s*{n}\b", eo_notings_txt, re.I)]
             if missing_notes:
@@ -724,7 +787,18 @@ def _check_tcm_accuracy_vs_sources(
         for bid_id, hits in sorted(att_devs.items()):
             cat, p_name, _, pg, _ = hits[0]
             kw = "ex-works" if cat == "for" else cat
-            if kw in tc_text.lower() or p_name.lower() in tc_text.lower():
+            if p_name.lower() in tc_text.lower():
+                is_discussed = True
+            elif kw == "ex-works":
+                is_discussed = bool(re.search(r"\bex[\s-]*works\b", tc_text, re.I))
+            else:
+                dev_ctx_re = re.compile(
+                    rf"\b(?:deviation|modified|conditi\w+|revised|exempt\w*|different|contrary|subject\s+to|not\s+accept\w*)[^\n.]{{0,60}}\b{re.escape(kw)}\b"
+                    rf"|\b{re.escape(kw)}\b[^\n.]{{0,60}}\b(?:deviation|not\s+accept\w*|withdrawn|deleted|revised|conditi\w*|applicable\s+extra|extra\s+at)\b",
+                    re.I,
+                )
+                is_discussed = bool(dev_ctx_re.search(tc_text))
+            if is_discussed:
                 discussed.append(f"`{bid_id}` ({kw.upper()} in `{p_name}`)")
             else:
                 undiscussed.append(f"`{bid_id}` ({kw.upper()} in `{p_name}` p.{pg})")
@@ -760,9 +834,9 @@ def _check_tcm_header_and_quantities(tc_text: str, fin_text: str) -> list[str]:
         out.append(f"- **Revised/Corrected Estimate Note**: `Rs. {m_cese_est.group(1)}` (`{m_cese_est.group(2)}`)")
 
     # Sum consignee quantities from Section 3.1 ("...[Qty: X.XX Numbers]")
-    qtys = [float(x) for x in re.findall(r"\[Qty:\s*([\d.]+)\s*Numbers\]", tc_text)]
-    m_fin_qty = re.search(r"\|\s*\d+\s*/\s*Y\s*\|\s*([\d.]+)", fin_text)
-    fin_qty = float(m_fin_qty.group(1)) if m_fin_qty else None
+    qtys = [_parse_num(x) for x in re.findall(r"\[Qty:\s*([\d,]+(?:\.\d+)?)\s*Numbers\]", tc_text)]
+    m_fin_qty = re.search(r"\|\s*[0-9A-Z]+\s*/\s*[YN]\s*\|\s*([\d,]+(?:\.\d+)?)", fin_text)
+    fin_qty = _parse_num(m_fin_qty.group(1)) if m_fin_qty else None
     if qtys:
         total_q = round(sum(qtys), 2)
         status = "MATCH" if (fin_qty is None or abs(total_q - fin_qty) < 0.01) else f"MISMATCH (FinTab={fin_qty})"
@@ -814,7 +888,7 @@ def _check_tcm_section8_draft_po(root: Path, tc_text: str, nit_text: str) -> lis
         blk = m_b.group(3)
         core_words = [w for w in re.findall(r"[A-Za-z0-9]{2,}", firm_hdr) if w.lower() not in ("m/s", "ms", "ltd", "pvt")][:2]
         firm_tok = r"\s+".join(re.escape(w) for w in core_words) if len(core_words) >= 2 else re.escape(bid_id)
-        if re.search(r"\[Non-Severable\]", blk, re.I) and re.search(r"severable\s+contract", blk, re.I):
+        if re.search(r"\[Non-Severable\]", blk, re.I) and re.search(r"(?<!non[-\s])(?<!non)\bseverable\s+contract", blk, re.I):
             issues.append(f"`{bid_id}`: Severable vs Non-Severable conflict (`[Non-Severable]` header vs `severable contract` in Delivery Schedule)")
         if re.search(r"Warranty\s*Period\b.{0,120}?Not\s*Specified", blk, re.I | re.S) and re.search(r"Warranty\s*Clause\b[^\n]*(?:300\s*GMT|months?|years?)", blk, re.I):
             issues.append(f"`{bid_id}`: Warranty Period=`Not Specified` conflicts with Warranty Clause")
@@ -834,13 +908,26 @@ def _check_tcm_section8_draft_po(root: Path, tc_text: str, nit_text: str) -> lis
             q_val = _parse_num(m_q.group(1))
             tot_s8_qty += q_val
             m_pv = re.search(r"Purchase\s*Value\s*[:|\t]?\s*Rs\.?\s*([\d,]+\.\d{2})", blk, re.I)
-            m_br = re.search(r"Basic\s*Rate-\s*Rs\.?([\d,.]+).*?Freight\s*Charges-\s*Rs\.?([\d,.]+)", blk, re.I | re.S)
-            m_gst_s8 = re.search(r"GST-\s*GST\s*Extra\s*([\d.]+)%", blk, re.I)
+            m_br = re.search(r"Basic\s*Rate-\s*Rs\.?\s*([\d,.]+)", blk, re.I)
             if m_pv and m_br:
-                pv_val = _parse_num(m_pv.group(1))
-                calc_pv = q_val * (_parse_num(m_br.group(1)) + _parse_num(m_br.group(2))) * (1.0 + (float(m_gst_s8.group(1)) if m_gst_s8 else 18.0) / 100.0)
-                if abs(calc_pv - pv_val) > max(5.0, 0.001 * pv_val):
-                    issues.append(f"`{bid_id}`: Purchase Value `{pv_val:,.2f}` != calc `{calc_pv:,.2f}`")
+                m_disc = re.search(r"(?:Uncond\.?\s*)?Discount-\s*([\d.]+)\s*%", blk, re.I)
+                m_pkg = re.search(r"Packing(?:\s*Charges)?-\s*Rs\.?\s*([\d,.]+)", blk, re.I)
+                m_fwd = re.search(r"Forwarding(?:\s*Charges)?-\s*Rs\.?\s*([\d,.]+)", blk, re.I)
+                m_fr = re.search(r"Freight(?:\s*Charges)?-\s*Rs\.?\s*([\d,.]+)", blk, re.I)
+                m_gst_s8 = re.search(r"GST-\s*(?:GST\s*)?Extra\s*([\d.]+)\s*%", blk, re.I)
+                if not m_gst_s8:
+                    m_gst_s8 = re.search(r"\bGST\s*(?:@|-|:)?\s*([\d.]+)\s*%", blk, re.I)
+                if m_gst_s8:
+                    pv_val = _parse_num(m_pv.group(1))
+                    basic_v = _parse_num(m_br.group(1))
+                    disc_v = float(m_disc.group(1)) if m_disc else 0.0
+                    pkg_v = _parse_num(m_pkg.group(1)) if m_pkg else 0.0
+                    fwd_v = _parse_num(m_fwd.group(1)) if m_fwd else 0.0
+                    fr_v = _parse_num(m_fr.group(1)) if m_fr else 0.0
+                    gst_v = float(m_gst_s8.group(1))
+                    calc_pv = q_val * (basic_v * (1.0 - disc_v / 100.0) + pkg_v + fwd_v + fr_v) * (1.0 + gst_v / 100.0)
+                    if abs(calc_pv - pv_val) > max(5.0, 0.001 * pv_val):
+                        issues.append(f"`{bid_id}`: Purchase Value `{pv_val:,.2f}` != calc `{calc_pv:,.2f}`")
 
     if issues:
         lines_out = [f"- **TCM Section 8.0 (Draft PO / LOA Terms)**: **⚠️ {len(issues)} DRAFTING RISK(S)** (checked `{len(blocks)}` vendor blocks, total Qty `{tot_s8_qty:,.0f}`)"]
@@ -872,7 +959,7 @@ def _verify_tcm_folio_references(root: Path, tc_text: str, eo_text: str) -> list
     if not toc:
         return []
 
-    seen: set[tuple[int, int]] = set()
+    seen: set[tuple[int, int, str]] = set()
     total_refs = 0
     matched_refs = 0
     out_of_range: list[str] = []
@@ -894,23 +981,30 @@ def _verify_tcm_folio_references(root: Path, tc_text: str, eo_text: str) -> list
         for m in re.finditer(r"\bF\s*/\s*(\d{1,5})(?:\s*-\s*(?:F\s*/\s*)?(\d{1,5}))?", ln):
             f1 = int(m.group(1))
             f2 = int(m.group(2)) if m.group(2) else f1
-            if (f1, f2) in seen:
+            ctx = re.sub(r"\s+", " ", ln).strip()
+            ctx_key = (cur_section_ctx or ctx[:60]).lower()[:60]
+            if (f1, f2, ctx_key) in seen:
                 continue
-            seen.add((f1, f2))
+            seen.add((f1, f2, ctx_key))
             total_refs += 1
             f_lbl = f"F/{f1}" if f1 == f2 else f"F/{f1}-{f2}"
-            ctx = re.sub(r"\s+", " ", ln).strip()
 
-            if f1 > n_pages or f2 > n_pages or f1 < 1:
+            if f1 < 1 or f2 < f1 or f1 > n_pages or f2 > n_pages:
                 clause_lbl = ctx.split("(")[0].strip()[:60]
-                out_of_range.append(
-                    f"`{f_lbl}` does not exist (file has `{n_pages}` pp.) — cited under `{clause_lbl}` (likely typo for `F/{str(f1)[:3]}`)"
-                )
+                if f2 < f1:
+                    out_of_range.append(
+                        f"`{f_lbl}` is an inverted page range — cited under `{clause_lbl}`"
+                    )
+                else:
+                    out_of_range.append(
+                        f"`{f_lbl}` does not exist (file has `{n_pages}` pp.) — cited under `{clause_lbl}` (likely typo for `F/{str(f1)[:3]}`)"
+                    )
                 continue
 
+            pg_clamped = min(n_pages, max(1, f1 + has_cov))
             matched_toc = [t for t in toc if t[0] <= f1 <= t[1] or (f1 <= t[0] <= f2)]
             if not matched_toc:
-                irrelevant.append(f"[{f_lbl}]({corr_pdf.name}#page={f1 + has_cov}) not found in eOffice TOC (cited under `{ctx[:55]}`)")
+                irrelevant.append(f"[{f_lbl}]({corr_pdf.name}#page={pg_clamped}) not found in eOffice TOC (cited under `{ctx[:55]}`)")
                 continue
 
             subj_all = " ".join(t[2] for t in matched_toc).lower()
@@ -962,22 +1056,22 @@ def _verify_tcm_folio_references(root: Path, tc_text: str, eo_text: str) -> list
                 if "m/s" in subj_all or "offer" in subj_all:
                     is_relevant = True
 
-            # Date check for explicit PO/indent dates if TOC carries a date token
+            # Date check for explicit PO/indent dates if TOC carries a real date token
             m_po_dt = re.search(r"dated\s*(\d{2})\.(\d{2})\.(\d{2,4})", ctx_low)
             if m_po_dt:
                 dd, mm, yy = m_po_dt.group(1), m_po_dt.group(2), m_po_dt.group(3)
                 d_tok = f"{dd}{mm}{yy[-2:]}"
                 d_dot2 = f"{dd}.{mm}.{yy[-2:]}"
                 d_dot4 = f"{dd}.{mm}.20{yy[-2:]}"
-                if re.search(r"\d{6}|\d{2}\.\d{2}\.\d{2,4}", subj_all) and not any(t in subj_all for t in (d_tok, d_dot2, d_dot4)):
+                if _has_valid_date_token(subj_all) and not any(t in subj_all for t in (d_tok, d_dot2, d_dot4)):
                     irrelevant.append(
-                        f"[{f_lbl}]({corr_pdf.name}#page={f1 + has_cov}) date mismatch: TCM states `{m_po_dt.group(0)}`, eOffice TOC states `{matched_toc[0][2]}`"
+                        f"[{f_lbl}]({corr_pdf.name}#page={pg_clamped}) date mismatch: TCM states `{m_po_dt.group(0)}`, eOffice TOC states `{matched_toc[0][2]}`"
                     )
                     continue
 
             if not is_relevant:
                 # A missed keyword match is not evidence of a wrong citation, so keep it apart from errors
-                link = f"[{f_lbl}]({corr_pdf.name}#page={f1 + has_cov})"
+                link = f"[{f_lbl}]({corr_pdf.name}#page={pg_clamped})"
                 near = " ".join(ln[max(0, m.start() - 60) : m.start()].split())
                 unconfirmed.append((link, f"{link} cited after `{near}`; eOffice TOC labels it `{matched_toc[0][2]}`"))
                 continue
@@ -998,9 +1092,10 @@ def _verify_tcm_folio_references(root: Path, tc_text: str, eo_text: str) -> list
                                 newer_hs.append((cand_d, m_n_dt, t))
                     if newer_hs:
                         _, m_n_dt, (ns, ne, nsubj, _) = max(newer_hs, key=lambda x: x[0])
+                        ns_pg = min(n_pages, max(1, ns + has_cov))
                         stale_notes.append(
-                            f"TCM cites older `{m_hs_dt.group(1)}.{m_hs_dt.group(2)}.{m_hs_dt.group(3)}` sheet ([{f_lbl}]({corr_pdf.name}#page={f1 + has_cov})); "
-                            f"updated `{m_n_dt.group(1)}.{m_n_dt.group(2)}.{m_n_dt.group(3)}` sheet is at [{nsubj} (F/{ns}-{ne})]({corr_pdf.name}#page={ns + has_cov})"
+                            f"TCM cites older `{m_hs_dt.group(1)}.{m_hs_dt.group(2)}.{m_hs_dt.group(3)}` sheet ([{f_lbl}]({corr_pdf.name}#page={pg_clamped})); "
+                            f"updated `{m_n_dt.group(1)}.{m_n_dt.group(2)}.{m_n_dt.group(3)}` sheet is at [{nsubj} (F/{ns}-{ne})]({corr_pdf.name}#page={ns_pg})"
                         )
 
     if not total_refs:
@@ -1096,22 +1191,24 @@ def _check_tcm_pvc_updation_math(tc_text: str, fin_text: str, tender_dir: Path |
 
     # Check comparison table % rows: Updated Basic/Freight/GST/AIC ... Lower/Higher by Rs. X i.e. Y% LOWER/HIGHER
     comp_rows = 0
-    comp_blk = norm[norm.upper().find("COMPARASION TABULATION") :] if "COMPARASION TABULATION" in norm.upper() else norm
-    m_pres = re.search(r"AIC\s*Rs\.?\s*([\d.]+)\s*(?:Lower|Higher)\s+by", comp_blk, re.I)
-    present_aic = float(m_pres.group(1)) if m_pres else 0.0
+    m_comp_hdr = re.search(r"COMPARI?AS?ION\s+TABULATION", norm, re.I)
+    comp_blk = norm[m_comp_hdr.start() :] if m_comp_hdr else norm
+    m_pres = re.search(r"AIC\s*Rs\.?\s*([\d,]+(?:\.\d+)?)\s*(?:Lower|Higher)\s+by", comp_blk, re.I)
+    present_aic = _parse_num(m_pres.group(1)) if m_pres else 0.0
     for m_c in re.finditer(
-        r"UPDD?ATED\s+BASIC\s+RATE\s*RS\.?\s*([\d.]+)\s+FREIGHT\s*(?:Rs\.?\s*([\d.]+)|NIL)\s+GST\s*([\d.]+)%\s+(?:AIC|ALL\s*IN\s*COST)\s*Rs\.?\s*([\d.]+).*?(Lower|Higher)\s+by\s*(?:Rs\.?)?\s*([\d.]+)\s*i\.e\.?\s*([\d.]+)\s*%\s*(LOWER|HIGHER)",
+        r"UPDD?ATED\s+BASIC\s+RATE\s*RS\.?\s*([\d,]+(?:\.\d+)?)\s+FREIGHT\s*(?:Rs\.?\s*([\d,]+(?:\.\d+)?)|NIL)\s+GST\s*([\d.]+)%\s+(?:AIC|ALL\s*IN\s*COST)\s*Rs\.?\s*([\d,]+(?:\.\d+)?).*?(Lower|Higher)\s+by\s*(?:Rs\.?)?\s*([\d,]+(?:\.\d+)?)\s*i\.e\.?\s*([\d,]+(?:\.\d+)?)\s*%\s*(LOWER|HIGHER)",
         comp_blk,
         re.I,
     ):
         comp_rows += 1
-        upd_basic = float(m_c.group(1))
-        freight = float(m_c.group(2)) if m_c.group(2) else 0.0
+        upd_basic = _parse_num(m_c.group(1))
+        freight = _parse_num(m_c.group(2)) if m_c.group(2) else 0.0
         gst = float(m_c.group(3))
-        upd_aic = float(m_c.group(4))
+        upd_aic = _parse_num(m_c.group(4))
         dir_lbl = m_c.group(5).upper()
-        stated_diff_rs = float(m_c.group(6))
-        stated_pct = float(m_c.group(7))
+        stated_diff_rs = _parse_num(m_c.group(6))
+        stated_pct = _parse_num(m_c.group(7))
+        dir_lbl2 = m_c.group(8).upper()
         calc_uaic = (upd_basic + freight) * (1.0 + gst / 100.0)
         if abs(calc_uaic - upd_aic) > 0.05:
             mismatches.append(f"PVC table Updated AIC: calc `{calc_uaic:.4f}` != stated `{upd_aic:.4f}`")
@@ -1123,8 +1220,8 @@ def _check_tcm_pvc_updation_math(tc_text: str, fin_text: str, tender_dir: Path |
             if abs(calc_pct - stated_pct) > 0.05:
                 mismatches.append(f"PVC table %: calc `{calc_pct:.2f}%` != stated `{stated_pct:.2f}%`")
             expected_dir = "LOWER" if present_aic < upd_aic else "HIGHER"
-            if dir_lbl != expected_dir:
-                mismatches.append(f"PVC table direction: `{dir_lbl}` != `{expected_dir}`")
+            if dir_lbl != dir_lbl2 or dir_lbl != expected_dir:
+                mismatches.append(f"PVC table direction: `{dir_lbl}`/`{dir_lbl2}` != `{expected_dir}`")
 
     po_checked = 0
     po_total = 0
@@ -1155,13 +1252,8 @@ def _check_tcm_pvc_updation_math(tc_text: str, fin_text: str, tender_dir: Path |
                             )
                         if parsed_po.get("tender_no") and parsed_po.get("tender_open_date"):
                             po_open_dates[parsed_po["tender_no"]] = parsed_po["tender_open_date"]
-                        # Check any Modification Advices cited in TCM context for this PO
-                        ma_ids = list(
-                            dict.fromkeys(
-                                re.findall(rf"{po_no}_(\d{{4,6}})\b", ctx_pre)
-                                + re.findall(r"\bM\.?A\.?\s*(?:No\.?|ID)?\s*[:.-]?\s*(?:\d{12,16}_)?(\d{4,6})\b", ctx_pre, re.I)
-                            )
-                        )
+                        # Check any Modification Advices cited in TCM context scoped to this PO
+                        ma_ids = _extract_ma_ids_for_po(ctx_pre, po_no)
                         for raw_ma in ma_ids:
                             ma_res = ireps_po.download_ma_pdf(
                                 po_no,
@@ -1180,7 +1272,7 @@ def _check_tcm_pvc_updation_math(tc_text: str, fin_text: str, tender_dir: Path |
                                         mismatches.append(
                                             f"PO `{po_no}` MA `{ma_res['ma_id']}`: amended rate `{ma_rate}` != TCM P0 `{p0}`"
                                         )
-                                if re.search(r"\bPVC\b.*?(?:not\s+applicable|deleted|withdrawn|applicable)", ma_txt, re.I):
+                                if _ma_amends_pvc(ma_txt):
                                     mismatches.append(
                                         f"PO `{po_no}` MA `{ma_res['ma_id']}` amends PVC terms (review PVC impact)"
                                     )
@@ -1200,7 +1292,7 @@ def _check_tcm_pvc_updation_math(tc_text: str, fin_text: str, tender_dir: Path |
             po_conf = f" (PO PDF confirms `{po_open_dates[tno]}`)" if tno in po_open_dates else ""
             mismatches.append(f"Ref tender `{tno}` cited with conflicting opening dates: {', '.join(sorted(dts))}{po_conf}")
 
-    if not checked:
+    if not checked and not mismatches:
         return []
     parts_lbl = [f"`{checked}` eqs"]
     if comp_rows:

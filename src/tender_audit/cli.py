@@ -104,23 +104,6 @@ def capture_eoffice_cmd(
     console.print(f"Captured {len(saved)} file(s).")
 
 
-def _has_eoffice_sources(folder: Path) -> bool:
-    """Return True if any eOffice document or extracted text exists in folder."""
-    if not folder.is_dir():
-        return False
-    for fname in (
-        "eoffice_file_text.md",
-        "eoffice_notings.md",
-        "eoffice_notings.pdf",
-        "eoffice_correspondence.pdf",
-        "eoffice_complete_file.pdf",
-    ):
-        p = folder / fname
-        if p.is_file() and p.stat().st_size > 0:
-            return True
-    return (folder / "_extracted" / "eoffice_notings.md").is_file()
-
-
 def _missing_required_files(folder: Path) -> list[str]:
     """Return human-readable list of required tender documents missing or empty in folder."""
     missing: list[str] = []
@@ -159,7 +142,11 @@ def extract_cmd(
     summary_path = Path(folder).expanduser().resolve() / "_extracted" / parser.SUMMARY_FILENAME
     if summary_path.is_file():
         import json as _json
-        counts = _json.loads(summary_path.read_text(encoding="utf-8")).get("counts", {})
+        try:
+            counts = _json.loads(summary_path.read_text(encoding="utf-8")).get("counts", {})
+        except (OSError, _json.JSONDecodeError) as exc:
+            logger.warning("Failed to read extraction summary %s: %s", summary_path, exc)
+            counts = {}
         console.print(
             f"Extraction summary ({counts.get('extracted', 0)} extracted, "
             f"{counts.get('cached', 0)} cached, "
@@ -189,7 +176,20 @@ def check_cmd(
         console.print(f"  [dim]{msg}[/dim]", highlight=False)
 
     extracted_dir = root / "_extracted"
-    if not extracted_dir.is_dir() or not any(extracted_dir.glob("*.md")):
+    non_ignored_pdfs = [
+        p for p in root.iterdir()
+        if p.is_file() and p.suffix.lower() == ".pdf" and p.name not in parser.IGNORED_BOILERPLATE_PDFS
+    ]
+    needs_extract = (
+        not extracted_dir.is_dir()
+        or not any(extracted_dir.glob("*.md"))
+        or any(
+            not (extracted_dir / f"{p.stem}.md").is_file()
+            or (extracted_dir / f"{p.stem}.md").stat().st_mtime < p.stat().st_mtime
+            for p in non_ignored_pdfs
+        )
+    )
+    if needs_extract:
         parser.extract_folder(root, on_progress=_emit_progress)
     _emit_progress("Running deterministic verification checks & building VERIFIED_FACTS.md...")
     facts_path = checks.build_verified_facts(root, on_progress=_emit_progress)
@@ -242,7 +242,7 @@ def audit_cmd(
 ) -> None:
     """Run a single-prefill streaming Ollama audit (or --python-only) and write AUDIT_REPORT.md / VERIFIED_FACTS.md."""
     if python_only:
-        check_cmd(folder)
+        check_cmd(folder, allow_incomplete=False)
         return
     report_path = auditor.audit_folder(
         folder,
@@ -420,7 +420,11 @@ def menu_cmd() -> None:
     """Interactive step-by-step guided menu for tender capture, extraction, and auditing."""
     tenders_root = Path.home() / "tenders"
     existing = (
-        sorted((p for p in tenders_root.iterdir() if p.is_dir()), key=lambda p: p.stat().st_mtime, reverse=True)
+        sorted(
+            (p for p in tenders_root.iterdir() if p.is_dir() and not p.name.startswith(("_", "."))),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
         if tenders_root.is_dir()
         else []
     )

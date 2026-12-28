@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import html as html_lib
 import json
 import os
 import platform
@@ -218,7 +219,10 @@ def launch_chrome_cdp(
     else:
         kwargs["start_new_session"] = True
 
-    subprocess.Popen(args, **kwargs)
+    try:
+        subprocess.Popen(args, **kwargs)
+    except OSError as exc:
+        return False, f"Failed to launch Chrome executable '{exe}': {exc}"
 
     for _ in range(12):
         time.sleep(0.5)
@@ -276,7 +280,8 @@ def detect_open_tenders(cdp_url: str = CDP_URL) -> dict[str, Any]:
         browser = pw.chromium.connect_over_cdp(cdp_url)
         for idx, page in enumerate(_iter_pages(browser)):
             url = page.url or ""
-            if "ireps.gov.in" in url:
+            host = (urlparse(url).hostname or "").lower()
+            if host == "ireps.gov.in" or host.endswith(".ireps.gov.in"):
                 is_tcm = "tcminutes" in url.lower()
                 tno: str | None = None
                 try:
@@ -308,7 +313,12 @@ def detect_open_tenders(cdp_url: str = CDP_URL) -> dict[str, Any]:
         if not cand_tno or not eo_head:
             return False
         base_tno = re.sub(r"[A-Za-z]+$", "", cand_tno)
-        return (cand_tno.lower() in eo_head.lower()) or (bool(base_tno) and base_tno in eo_head)
+        cand_pat = re.compile(rf"(?<![A-Za-z0-9]){re.escape(cand_tno)}(?![A-Za-z0-9])", re.I)
+        if cand_pat.search(eo_head):
+            return True
+        if base_tno and len(base_tno) >= 5:
+            return bool(re.search(rf"(?<![A-Za-z0-9]){re.escape(base_tno)}(?![A-Za-z0-9])", eo_head))
+        return False
 
     if ireps_candidates:
         # Prefer TC Minutes tab (especially matching open eOffice), then any IREPS tab matching eOffice
@@ -633,7 +643,7 @@ def _save_response(
                     re.finditer(r"(\/epsr\/(?:supply|works)\/(?:rfq\/)?viewCorrigendum\.do\?[^'\"\s>]+corrigendumId=\d+[^'\"\s>]*)", html_text, re.I),
                     1,
                 ):
-                    c_url = urljoin(_IREPS_BASE, m_c.group(1))
+                    c_url = urljoin(_IREPS_BASE, html_lib.unescape(m_c.group(1)))
                     if c_url not in seen_urls:
                         seen_urls.add(c_url)
                         _save_response(page, c_url, corr_dir, f"corrigendum_{idx_c:02d}", saved, seen_urls, recurse_html=True, overwrite=False)
@@ -650,7 +660,7 @@ def _save_response(
                             _save_response(page, c_url, corr_dir, f"corrigendum_{idx_c:02d}_{cid}", saved, seen_urls, recurse_html=True, overwrite=False)
             pattern = _TABULATION_LINK_RE if nested_dir is not None else _NESTED_PDF_RE
             for match in pattern.finditer(html_text):
-                nested_raw = match.group(1)
+                nested_raw = html_lib.unescape(match.group(1))
                 nested_fname = Path(unquote(urlparse(nested_raw).path)).name
                 if nested_fname in IGNORED_BOILERPLATE_PDFS or nested_fname in skip_common:
                     continue
@@ -691,17 +701,29 @@ def _save_response(
                         bid_dir.mkdir(parents=True, exist_ok=True)
                         dest = bid_dir / f"{doc_id}-{safe_fname}"
                         if dest.exists() and dest.stat().st_size > 0:
-                            continue
+                            if not safe_fname.lower().endswith(".pdf"):
+                                continue
+                            with dest.open("rb") as _fh:
+                                if _fh.read(4) == b"%PDF":
+                                    continue
                         doc_resp = page.context.request.get(doc_url)
                         if doc_resp.ok:
-                            dest.write_bytes(doc_resp.body())
+                            doc_body = doc_resp.body()
+                            if safe_fname.lower().endswith(".pdf") and not doc_body.startswith(b"%PDF"):
+                                if b"<title>Login-" in doc_body or b"Login-" in doc_body[:1000]:
+                                    raise RuntimeError(
+                                        f"IREPS session expired while downloading bidder doc {doc_url} (received HTML login page)"
+                                    )
+                                logger.warning("Skipping non-PDF payload for bidder doc %s (%d bytes)", doc_url, len(doc_body))
+                                continue
+                            dest.write_bytes(doc_body)
                             saved.append(dest)
                             if b_idx % 25 == 0:
                                 ts_p = datetime.now().strftime("%H:%M:%S")
                                 print(f"[{ts_p}] Bidder docs progress: {b_idx}/{total_calls} checked...", flush=True)
 
                 # Capture Interactive View (bidOfferSupply.do) for each bidder when on supplier list
-                offer_urls = sorted(set(_BID_OFFER_URL_RE.findall(html_text)))
+                offer_urls = sorted(set(html_lib.unescape(u) for u in _BID_OFFER_URL_RE.findall(html_text)))
                 if offer_urls:
                     nested_dir.mkdir(parents=True, exist_ok=True)
                     for o_rel in offer_urls:
@@ -771,7 +793,9 @@ def _capture_ireps_tab_impl(
                     rel_url = match.group(1)
                     if not _IREPS_ALLOW_RE.search(rel_url):
                         continue
-                    full_url = urljoin(_IREPS_BASE, rel_url)
+                    if _IREPS_MUTATING_RE.search(rel_url):
+                        continue
+                    full_url = urljoin(_IREPS_BASE, html_lib.unescape(rel_url))
                     if full_url not in seen_urls:
                         seen_urls.add(full_url)
                         urls_to_fetch.append((full_url, _safe_stem(full_url, f"ireps_doc_{len(urls_to_fetch) + 1}")))

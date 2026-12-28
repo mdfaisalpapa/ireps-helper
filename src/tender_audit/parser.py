@@ -6,6 +6,7 @@ import concurrent.futures
 import json
 import os
 import re
+import tempfile
 from datetime import datetime
 from collections.abc import Callable
 from pathlib import Path
@@ -83,33 +84,17 @@ def _strip_ireps_sig(text: str) -> str:
     return _IREPS_SIG_RE.sub("", text or "").strip()
 
 
-def _extract_page_markdown(doc: pymupdf.Document, page_index: int) -> tuple[str, bool]:
-    """Extract Markdown for a single 0-indexed page, falling back to plain text and OCR."""
-    text = ""
-    used_ocr = False
+def _atomic_write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
     try:
-        text = pymupdf4llm.to_markdown(doc, pages=[page_index]) or ""
-    except (RuntimeError, ValueError, TypeError, AttributeError) as exc:
-        logger.warning("pymupdf4llm failed on page %d: %s", page_index + 1, exc)
-        text = ""
-
-    if len(_strip_ireps_sig(text)) < MIN_TEXT_CHARS:
-        page = doc[page_index]
-        plain = page.get_text("text") or ""
-        if len(_strip_ireps_sig(plain)) >= len(_strip_ireps_sig(text)):
-            text = plain
-
-    if len(_strip_ireps_sig(text)) < MIN_TEXT_CHARS:
-        page = doc[page_index]
-        pix = page.get_pixmap(dpi=OCR_DPI)
-        mode = "RGBA" if pix.alpha else "RGB"
-        img = Image.frombytes(mode, [pix.width, pix.height], pix.samples)
-        ocr_text = pytesseract.image_to_string(img) or ""
-        if ocr_text.strip():
-            text = ocr_text
-            used_ocr = True
-
-    return text.strip(), used_ocr
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        os.replace(tmp_name, path)
+    except Exception:
+        if os.path.exists(tmp_name):
+            os.unlink(tmp_name)
+        raise
 
 
 def extract_folder(
@@ -155,7 +140,7 @@ def _extract_folder_impl(
     total = len(pdf_files)
     for i, pdf_path in enumerate(pdf_files, 1):
         out_path = extracted_dir / f"{pdf_path.stem}.md"
-        if not force and out_path.is_file() and out_path.stat().st_mtime >= pdf_path.stat().st_mtime:
+        if not force and out_path.is_file() and out_path.stat().st_size > 0 and out_path.stat().st_mtime >= pdf_path.stat().st_mtime:
             outputs.append(out_path)
             cached_files.append(pdf_path.name)
             continue
@@ -183,7 +168,7 @@ def _extract_folder_impl(
                     header = f"<!-- Shared from _common_docs/{canonical_pdf.name} -->\n"
                     if not content.startswith("<!-- Shared from _common_docs/"):
                         content = header + content
-                    out_path.write_text(content, encoding="utf-8")
+                    _atomic_write_text(out_path, content)
                     ts_skip = datetime.now().strftime("%H:%M:%S")
                     print(f"[{ts_skip}] [extract {i}/{total}] Reused _common_docs/{canonical_pdf.name} for {pdf_path.name}", flush=True)
                     outputs.append(out_path)
@@ -207,8 +192,10 @@ def _extract_folder_impl(
             continue
         ocr_pages = 0
         try:
+            import io
+
             sections: list[str] = [""] * len(doc)
-            ocr_tasks: list[tuple[int, Image.Image]] = []
+            ocr_tasks: list[tuple[int, bytes]] = []
             for idx in range(len(doc)):
                 text = ""
                 try:
@@ -221,17 +208,20 @@ def _extract_folder_impl(
                     if len(_strip_ireps_sig(plain)) >= len(_strip_ireps_sig(text)):
                         text = plain
                 if len(_strip_ireps_sig(text)) < MIN_TEXT_CHARS:
-                    pix = doc[idx].get_pixmap(dpi=OCR_DPI)
-                    mode = "RGBA" if pix.alpha else "RGB"
-                    img = Image.frombytes(mode, [pix.width, pix.height], pix.samples)
-                    ocr_tasks.append((idx, img))
+                    pix = doc[idx].get_pixmap(dpi=OCR_DPI, colorspace=pymupdf.csRGB, alpha=False)
+                    ocr_tasks.append((idx, pix.tobytes("png")))
                 else:
                     sections[idx] = f"<!-- Page {idx + 1} -->\n{text.strip()}"
 
             if ocr_tasks:
-                def _run_ocr(item: tuple[int, Image.Image]) -> tuple[int, str]:
-                    p_idx, p_img = item
-                    return p_idx, (pytesseract.image_to_string(p_img) or "").strip()
+                def _run_ocr(item: tuple[int, bytes], _pdf_name: str = pdf_path.name) -> tuple[int, str]:
+                    p_idx, png_bytes = item
+                    try:
+                        with Image.open(io.BytesIO(png_bytes)) as p_img:
+                            return p_idx, (pytesseract.image_to_string(p_img) or "").strip()
+                    except (pytesseract.TesseractError, OSError, RuntimeError, ValueError) as ocr_exc:
+                        logger.warning("OCR failed on %s page %d: %s", _pdf_name, p_idx + 1, ocr_exc)
+                        return p_idx, ""
 
                 os.environ.setdefault("OMP_THREAD_LIMIT", "1")
                 workers = min(4, os.cpu_count() or 2)
@@ -251,7 +241,7 @@ def _extract_folder_impl(
         finally:
             doc.close()
 
-        out_path.write_text("\n\n".join(sections) + "\n", encoding="utf-8")
+        _atomic_write_text(out_path, "\n\n".join(sections) + "\n")
         ts_done = datetime.now().strftime("%H:%M:%S")
         print(f"[{ts_done}] [parser] {pdf_path.name}: {len(sections)} page(s), {ocr_pages} OCR page(s)", flush=True)
         outputs.append(out_path)
@@ -277,6 +267,6 @@ def _extract_folder_impl(
         "failed": failed_records,
     }
     if only_files is None:
-        (extracted_dir / SUMMARY_FILENAME).write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+        _atomic_write_text(extracted_dir / SUMMARY_FILENAME, json.dumps(summary, indent=2) + "\n")
 
     return outputs

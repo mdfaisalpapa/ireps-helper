@@ -8,6 +8,7 @@ import logging
 import os
 import re
 import tempfile
+import threading
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
@@ -22,6 +23,34 @@ from PIL import Image
 _logger = logging.getLogger(__name__)
 _RUN_CACHE: dict[str, Any] = {}
 _RAPIDOCR_ENGINE: Any = None
+_RAPIDOCR_LOCK = threading.Lock()
+
+
+def _collapse_ws(s: str) -> str:
+    """Collapse internal whitespace runs to single spaces and strip."""
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    """Atomically write UTF-8 text via a temp file in the same directory and `os.replace`."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as fh:
+            tmp_path = Path(fh.name)
+            fh.write(text)
+        os.replace(tmp_path, path)
+    except BaseException:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+        raise
 
 
 def clear_run_cache() -> None:
@@ -46,18 +75,37 @@ def _scan_zonal_pos_pvc(root: Path, *, has_existing_app_hits: bool = False) -> t
     """Scan cached Zonal PO texts for PVC Applicable / Not Applicable references."""
     app_hits: list[str] = []
     na_hits: list[str] = []
+    na_set: set[str] = set()
+    app_set: set[str] = set()
     for zk, zv in _load_zonal_pos_cache(root).items():
         if not isinstance(zv, str):
             continue
-        for m_pvc in re.finditer(r"PVC\s*[:|=]\s*(NOT\s*APPLICABLE|APPLICABLE)", zv, re.I):
-            val = re.sub(r"\s+", " ", m_pvc.group(1)).strip().upper()
-            if val == "NOT APPLICABLE":
-                na_hits.append(f"ZonalPO F/{zk}")
+        label = f"ZonalPO F/{zk}"
+        found_na = False
+        found_app = False
+        for m_pvc in re.finditer(r"\bPVC\s*[:|=\-]\s*(NOT\s*APPLICABLE|N\s*/\s*A|NA|APPLICABLE)\b", zv, re.I):
+            val = _collapse_ws(m_pvc.group(1)).upper().replace(" ", "")
+            if val in ("NOTAPPLICABLE", "N/A", "NA"):
+                found_na = True
             else:
-                app_hits.append(f"ZonalPO F/{zk}")
-        if not (has_existing_app_hits or app_hits) and re.search(r"Price\s*Variation\s*Clause\b", zv, re.I):
-            if any(k in zv.lower() for k in ("p.o.no", "purchase order", "history sheet")):
-                app_hits.append(f"ZonalPO F/{zk}")
+                found_app = True
+        if found_na and label not in na_set:
+            na_set.add(label)
+            na_hits.append(label)
+        if found_app and not found_na and label not in app_set:
+            app_set.add(label)
+            app_hits.append(label)
+        if not (has_existing_app_hits or app_hits) and label not in na_set:
+            pvc_phrase_na = re.search(
+                r"Price\s*Variation\s*Clause\s*[:|=\-]?\s*(?:NOT\s*APPLICABLE|N\s*/\s*A|NA)\b",
+                zv,
+                re.I,
+            )
+            if not pvc_phrase_na and re.search(r"Price\s*Variation\s*Clause\b", zv, re.I):
+                if any(k in zv.lower() for k in ("p.o.no", "purchase order", "history sheet")):
+                    app_set.add(label)
+                    app_hits.append(label)
+    app_hits = [h for h in app_hits if h not in na_set]
     return app_hits, na_hits
 
 
@@ -82,7 +130,7 @@ _OFFICIAL_UDYAM_HOSTS = frozenset({"udyamregistration.gov.in", "www.udyamregistr
 
 
 _IREPS_SIG_RE = re.compile(
-    r"(?:page\s+\d+\s+of\s+\d+|Digitally\s+signed\s+by\b.*?Signature\s+Not\s+Verified|Reason:\s*IREPS-CRIS|Location:\s*New\s*Delhi)",
+    r"(?:page\s+\d+\s+of\s+\d+|Digitally\s+signed\s+by\b.{0,400}?Signature\s+Not\s+Verified|Reason:\s*IREPS-CRIS|Location:\s*New\s*Delhi)",
     re.IGNORECASE | re.DOTALL,
 )
 
@@ -107,30 +155,46 @@ def _fmt_rate(val: float) -> str:
 
 def _firm_name_matches(bidder_name: str, target_text: str, is_short_name: bool = False) -> bool:
     """Verify whether a certificate's enterprise name or body text belongs to the bidder."""
-    bt = _core_firm_tokens(bidder_name.split("-")[0])
-    if not bt:
+    candidates: list[list[str]] = []
+    full_bt = _core_firm_tokens(bidder_name)
+    if full_bt:
+        candidates.append(full_bt)
+    if "-" in bidder_name:
+        prefix, suffix = bidder_name.rsplit("-", 1)
+        suf_toks = _core_firm_tokens(suffix)
+        pref_bt = _core_firm_tokens(prefix)
+        # Only strip trailing single-word city/branch suffix (never truncate HI-TECH -> HI)
+        if len(suf_toks) == 1 and suf_toks[0].isalpha() and len("".join(pref_bt)) >= 4 and pref_bt != full_bt:
+            candidates.append(pref_bt)
+    if not candidates:
         return False
+
     if is_short_name:
         tt = _core_firm_tokens(target_text)
         if not tt:
             return False
-        ratio = difflib.SequenceMatcher(None, " ".join(bt), " ".join(tt)).ratio()
-        overlap = len(set(bt) & set(tt)) / len(set(bt))
-        return ratio >= 0.78 or overlap >= 0.8
+        for bt in candidates:
+            ratio = difflib.SequenceMatcher(None, " ".join(bt), " ".join(tt)).ratio()
+            overlap = len(set(bt) & set(tt)) / len(set(bt))
+            if ratio >= 0.78 or overlap >= 0.8:
+                return True
+        return False
+
     txt_norm = re.sub(r"[^A-Z0-9]+", " ", target_text.upper())
-    if "".join(bt) in txt_norm.replace(" ", ""):
-        return True
-    present = sum(1 for t in bt if re.search(rf"\b{re.escape(t)}\b", txt_norm))
-    if present / len(bt) >= 0.8:
-        return True
-    best = 0.0
-    for ln in target_text.splitlines():
-        lt = _core_firm_tokens(ln)
-        if lt:
-            r = difflib.SequenceMatcher(None, " ".join(bt), " ".join(lt)).ratio()
-            if r > best:
-                best = r
-    return best >= 0.78
+    txt_compact = txt_norm.replace(" ", "")
+    target_lines = [_core_firm_tokens(ln) for ln in target_text.splitlines()]
+    target_lines = [lt for lt in target_lines if lt]
+    for bt in candidates:
+        joined = "".join(bt)
+        if len(joined) >= 6 and joined in txt_compact:
+            return True
+        present = sum(1 for t in bt if re.search(rf"\b{re.escape(t)}\b", txt_norm))
+        if present / len(bt) >= 0.8:
+            return True
+        bt_str = " ".join(bt)
+        if any(difflib.SequenceMatcher(None, bt_str, " ".join(lt)).ratio() >= 0.78 for lt in target_lines):
+            return True
+    return False
 
 
 def _find_eoffice_correspondence_pdf(root: Path) -> Path | None:
@@ -190,7 +254,11 @@ def _extract_nit_clauses(clean_text: str) -> list[tuple[str, str, str]]:
             num = m_row.group(1)
             rest = m_row.group(2).replace("|", " ").strip()
             # Avoid false positives on standalone numbers/dates
-            if int(num) <= 30 and not re.match(r"^(of|numbers|nos|months|days|%)\b", rest, re.I):
+            if int(num) <= 99 and not re.match(
+                r"^(?:(?:of|numbers|nos|months|days|years?|weeks?|lakhs?|crores?|mm)\b|%(?=\s|$|[.,;:]))",
+                rest,
+                re.I,
+            ):
                 flush()
                 cur_no = num
                 cur_parts = [rest]
@@ -206,13 +274,23 @@ def _extract_nit_clauses(clean_text: str) -> list[tuple[str, str, str]]:
 def _clean_nit_text(nit_text: str) -> str:
     """Strip PDF page headers/footers and markdown table noise from extracted NIT text."""
     lines: list[str] = []
+    seen_tender_no = False
+    seen_closing = False
     for raw in nit_text.splitlines():
         s = raw.strip()
         if not s:
             lines.append("")
             continue
-        if re.match(r"^(<!--\s*Page\s+\d+\s*-->|Page\s+\d+\s+of\s+\d+|Run Date/Time:|STORES/SOUTHERN RLY TENDER DOCUMENT|\*\*Tender No:\*\*|\*\*Closing Date/Time:\*\*)", s, re.I):
+        if re.match(r"^(<!--\s*Page\s+\d+\s*-->|Page\s+\d+\s+of\s+\d+|Run Date/Time:|STORES/[A-Z\s]+RLY\s+TENDER\s+DOCUMENT)", s, re.I):
             continue
+        if re.match(r"^\*\*Tender No:\*\*", s, re.I):
+            if seen_tender_no:
+                continue
+            seen_tender_no = True
+        elif re.match(r"^\*\*Closing Date/Time:\*\*", s, re.I):
+            if seen_closing:
+                continue
+            seen_closing = True
         s = s.replace("<br>", " ").replace("~~", "")
         if re.match(r"^\|[-\s|]+\|$", s):
             continue
@@ -228,7 +306,10 @@ def _core_firm_tokens(s: str) -> list[str]:
 
 
 def _parse_num(s: str) -> float:
-    return float(s.replace(",", "").strip())
+    cleaned = s.replace(",", "").strip()
+    if not cleaned or cleaned.upper() in ("-", "N/A", "NA", "NIL", "NONE"):
+        return 0.0
+    return float(cleaned)
 
 
 def _format_multi_items(items: list[str], *, indent: str = "  ", limit: int | None = None) -> str:
@@ -237,7 +318,7 @@ def _format_multi_items(items: list[str], *, indent: str = "  ", limit: int | No
         return ""
     shown = items[:limit] if limit is not None else items
     if len(shown) == 1:
-        return shown[0]
+        return f" {shown[0]}"
     return "\n" + "\n".join(f"{indent}- {it}" for it in shown)
 
 
@@ -300,7 +381,6 @@ def _extract_pdf_cached(
                 return c_txt
 
     doc = pymupdf.open(pdf_path)
-    n_pages = len(doc)
     def _ocr_single(img: Image.Image) -> tuple[str, Exception | None]:
         try:
             return (pytesseract.image_to_string(img) or "").strip(), None
@@ -310,7 +390,9 @@ def _extract_pdf_cached(
     page_texts: dict[int, str] = {}
     ocr_indices: list[int] = []
     ocr_errors = 0
+    n_pages = 0
     try:
+        n_pages = len(doc)
         for i, page in enumerate(doc):
             t = (page.get_text("text") or "").strip()
             t_clean = _IREPS_SIG_RE.sub("", t).strip()
@@ -326,8 +408,8 @@ def _extract_pdf_cached(
             if workers == 1:
                 for idx in ocr_indices:
                     try:
-                        pix = doc[idx].get_pixmap(dpi=200)
-                        img = Image.frombytes("RGBA" if pix.alpha else "RGB", [pix.width, pix.height], pix.samples)
+                        pix = doc[idx].get_pixmap(dpi=200, colorspace=pymupdf.csRGB, alpha=False)
+                        img = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
                     except (OSError, RuntimeError, ValueError) as exc:
                         _logger.warning("Render failed for %s page %d: %s", pdf_path.name, idx + 1, exc)
                         page_texts[idx] = ""
@@ -348,8 +430,8 @@ def _extract_pdf_cached(
                         imgs: list[tuple[int, Image.Image]] = []
                         for idx in batch:
                             try:
-                                pix = doc[idx].get_pixmap(dpi=200)
-                                img = Image.frombytes("RGBA" if pix.alpha else "RGB", [pix.width, pix.height], pix.samples)
+                                pix = doc[idx].get_pixmap(dpi=200, colorspace=pymupdf.csRGB, alpha=False)
+                                img = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
                                 imgs.append((idx, img))
                             except (OSError, RuntimeError, ValueError) as exc:
                                 _logger.warning("Render failed for %s page %d: %s", pdf_path.name, idx + 1, exc)
@@ -366,23 +448,7 @@ def _extract_pdf_cached(
     parts = [f"<!-- Page {i + 1} -->\n{page_texts.get(i, '')}" for i in range(n_pages)]
     marker = f"\n{_OCR_DONE_MARKER}\n" if ocr_errors == 0 else "\n"
     text = "\n\n".join(parts) + marker
-    tmp_path: Path | None = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
-            dir=cache_dir,
-            prefix=f".{cached.name}.",
-            suffix=".tmp",
-            delete=False,
-        ) as fh:
-            tmp_path = Path(fh.name)
-            fh.write(text)
-        os.replace(tmp_path, cached)
-    except BaseException:
-        if tmp_path is not None:
-            tmp_path.unlink(missing_ok=True)
-        raise
+    _atomic_write_text(cached, text)
     return text
 
 
@@ -392,17 +458,26 @@ def _read(path: Path | None) -> str:
 
 def _extract_udin(txt: str) -> str | None:
     """Extract an 18-char ICAI/ICMAI UDIN (tolerating OCR spaces/noise) or 16-20 char fallback."""
+    def _valid_udin(cleaned: str) -> bool:
+        if not (16 <= len(cleaned) <= 20 and re.fullmatch(r"[0-9A-Z]+", cleaned)):
+            return False
+        if not cleaned[:2].isdigit():
+            return False
+        yr = int(cleaned[:2])
+        return 19 <= yr <= 35
+
     for pat in (
-        r"UDIN[: \t-]*([0-9]{2}[0-9A-Z]{6}(?:[ \t]*[0-9A-Z]){10})",
-        r"UDIN[: \t-]*([0-9A-Z]{16,20})",
+        r"\bUDIN\b[: \t-]*([0-9]{2}[0-9A-Z]{6}(?:[ \t]*[0-9A-Z]){10})(?![0-9A-Za-z])",
+        r"\bUDIN\b[: \t-]*([0-9A-Z]{16,20})(?![0-9A-Za-z])",
     ):
         for m in re.finditer(pat, txt, re.I):
             cleaned = re.sub(r"\s+", "", m.group(1)).upper()
-            if 16 <= len(cleaned) <= 20:
+            if _valid_udin(cleaned):
                 return cleaned
-    for m_noisy in re.finditer(r"UDIN[: \t-]*([^\n]{16,30})", txt, re.I):
-        cleaned = re.sub(r"[\s|]+", "", m_noisy.group(1)).upper()
-        if 16 <= len(cleaned) <= 20 and cleaned[:2].isdigit() and re.fullmatch(r"[0-9A-Z]+", cleaned):
+    for m_noisy in re.finditer(r"\bUDIN\b[: \t-]*([^\n(,;]{16,30})", txt, re.I):
+        raw_seg = re.split(r"\bDate\b", m_noisy.group(1), maxsplit=1, flags=re.I)[0]
+        cleaned = re.sub(r"[\s|]+", "", raw_seg).upper()
+        if _valid_udin(cleaned):
             return cleaned
     return None
 
@@ -460,9 +535,11 @@ def _ocr_pdf_rapidocr(pdf_path: Path, cache_dir: Path, bid_id: str, max_pages: i
     """Optional cached RapidOCR fallback for PDFs when Tesseract LC% disagrees with IREPS."""
     global _RAPIDOCR_ENGINE
     cache_dir.mkdir(parents=True, exist_ok=True)
-    cached = cache_dir / f"{bid_id}_{pdf_path.stem}.rapidocr.md"
+    cached = cache_dir / f"{bid_id}_{pdf_path.stem}.p{max_pages}.rapidocr.md"
+    pdf_mtime_ns = pdf_path.stat().st_mtime_ns if pdf_path.is_file() else None
     if cached.is_file() and cached.stat().st_size > 0:
-        return cached.read_text(encoding="utf-8", errors="replace")
+        if pdf_mtime_ns is None or cached.stat().st_mtime_ns >= pdf_mtime_ns:
+            return cached.read_text(encoding="utf-8", errors="replace")
 
     try:
         import numpy as np  # type: ignore
@@ -471,23 +548,24 @@ def _ocr_pdf_rapidocr(pdf_path: Path, cache_dir: Path, bid_id: str, max_pages: i
         return ""
 
     try:
-        if _RAPIDOCR_ENGINE is None:
-            _RAPIDOCR_ENGINE = RapidOCR()
+        with _RAPIDOCR_LOCK:
+            if _RAPIDOCR_ENGINE is None:
+                _RAPIDOCR_ENGINE = RapidOCR()
+            engine = _RAPIDOCR_ENGINE
         doc = pymupdf.open(pdf_path)
         pages_out: list[str] = []
         try:
             for i in range(min(max_pages, len(doc))):
-                pix = doc[i].get_pixmap(dpi=200)
-                ch = 4 if pix.alpha else 3
-                arr = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, ch)
-                res, _ = _RAPIDOCR_ENGINE(arr)
+                pix = doc[i].get_pixmap(dpi=200, colorspace=pymupdf.csRGB, alpha=False)
+                arr = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, 3)
+                res, _ = engine(arr)
                 lines = [item[1] for item in (res or []) if len(item) >= 2 and item[1]]
                 pages_out.append(f"<!-- Page {i + 1} -->\n" + "\n".join(lines))
         finally:
             doc.close()
         text = "\n\n".join(pages_out).strip()
         if text:
-            cached.write_text(text, encoding="utf-8")
+            _atomic_write_text(cached, text)
         return text
     except (OSError, RuntimeError, ValueError) as exc:
         _logger.debug("RapidOCR failed for %s: %s", pdf_path, exc)
@@ -593,11 +671,25 @@ def detect_tender_profile(
     }
 
 
+_DATE_TOKEN_RE = r"(?:\d{1,2}[./-]\d{1,2}[./-]\d{2,4}|\d{4}-\d{2}-\d{2}|\d{1,2}(?:st|nd|rd|th)?[\s./-]+[A-Za-z]{3,9},?[\s./-]+\d{2,4})"
+
+
 def _parse_date_flexible(raw: str) -> datetime | None:
-    s = re.sub(r"\s+", "", raw.strip())
+    s = _collapse_ws(raw or "")
+    if not s:
+        return None
+    s_compact = re.sub(r"\s+", "", s)
     for fmt in ("%d/%m/%Y", "%d-%m-%Y", "%d.%m.%Y", "%d/%m/%y", "%d-%m-%y", "%d.%m.%y", "%Y-%m-%d"):
         try:
-            return datetime.strptime(s, fmt)
+            return datetime.strptime(s_compact, fmt)
+        except ValueError:
+            continue
+    s_words = re.sub(r"(\d)(?:st|nd|rd|th)\b", r"\1", s, flags=re.I)
+    s_words = re.sub(r"[,./-]+", " ", s_words)
+    s_words = _collapse_ws(s_words)
+    for fmt in ("%d %b %Y", "%d %B %Y", "%d %b %y", "%d %B %y"):
+        try:
+            return datetime.strptime(s_words, fmt)
         except ValueError:
             continue
     return None
@@ -668,14 +760,14 @@ def _evaluate_special_eligibility(
     flat_nit = re.sub(r"\s+", " ", plain_nit)
 
     t_no_m = (
-        re.search(r"Tender\s*(?:No\.?|Number)\s*[:|]\s*([A-Z0-9]+)", tech_md, re.I)
-        or re.search(r"Tender\s*(?:No\.?|Number)\s*[:|]\s*([A-Z0-9]+)", flat_nit, re.I)
+        re.search(r"Tender\s*(?:No\.?|Number)\s*[:|]\s*([A-Z0-9/-]+)", tech_md, re.I)
+        or re.search(r"Tender\s*(?:No\.?|Number)\s*[:|]\s*([A-Z0-9/-]+)", flat_nit, re.I)
     )
     tender_no = t_no_m.group(1) if t_no_m else ""
 
     closing_dt: datetime | None = None
     m_close = re.search(
-        r"(?:Closing\s*Date\s*/?\s*Time|Tender\s*Closing\s*Date\s*Time)\s*\|\s*(\d{1,2}[./-]\d{1,2}[./-]\d{2,4})",
+        rf"(?:Closing\s*Date\s*/?\s*Time|Tender\s*Closing\s*Date\s*Time)\s*\|\s*({_DATE_TOKEN_RE})",
         tech_md,
         re.I,
     )
@@ -828,16 +920,27 @@ def _evaluate_special_eligibility(
                 and dinfo.get("udyam_major_activity") in ("Services", "Trading")
                 and not dinfo.get("udyam_has_mfg")
             )
-            is_non_oem_make = any(
-                not re.search(r"\b(?:oem|self|own|manufacturer)\b", mk, re.I)
-                for mk in makes
-            )
             oem_remark = ""
             for item in criteria_items:
                 if "preferably manufacturers should participate" in item["desc"].lower():
                     for r in item["rows"]:
                         if r["bid_id"] == bid_id:
                             oem_remark = r["remarks"]
+
+            remark_declares_oem = bool(
+                oem_remark
+                and re.search(r"\b(?:we\s+are\s+(?:the\s+)?oem|direct\s+oem|manufacturer|own\s+make)\b", oem_remark, re.I)
+                and not re.search(r"\bnot\s+(?:an?\s+|the\s+)?oem\b", oem_remark, re.I)
+            )
+            firm_base = firm.split("[", 1)[0].strip()
+            is_non_oem_make = bool(
+                not remark_declares_oem
+                and any(
+                    not re.search(r"\b(?:oem|self|own|manufacturer)\b", mk, re.I)
+                    and not (firm_base and _firm_name_matches(firm_base, mk, is_short_name=True))
+                    for mk in makes
+                )
+            )
 
             is_trader_or_agent = bool(dealer_name or is_non_oem_make or is_non_mfg_udyam)
             if not is_trader_or_agent:
@@ -848,7 +951,11 @@ def _evaluate_special_eligibility(
             # Scan bidder_docs/<bid_id>/*.pdf for OEM authorization letter
             bdir = root / "bidder_docs" / bid_id
             pdfs = sorted(bdir.glob("*.pdf")) if bdir.is_dir() else []
-            dealer_key = re.sub(r"\s*\(\d+\)\s*$", "", dealer_name).split("-")[0].strip().lower() if dealer_name else ""
+            dealer_clean = re.sub(r"\s*\(\d+\)\s*$", "", dealer_name).strip() if dealer_name else ""
+            if " - " in dealer_clean:
+                dealer_prefix = dealer_clean.rsplit(" - ", 1)[0].strip()
+                if len(dealer_prefix) >= 4:
+                    dealer_clean = dealer_prefix
             auth_hits: list[tuple[str, bool, str]] = []  # (filename, is_valid_auth, detail)
             if on_progress and pdfs:
                 on_progress(f"Scanning OEM auth docs for {firm} ({len(pdfs)} PDFs)...")
@@ -862,24 +969,34 @@ def _evaluate_special_eligibility(
                         low,
                     )
                 )
-                has_dealer = bool(dealer_key and len(dealer_key) >= 4 and dealer_key in low)
-                if has_auth or has_dealer:
-                    tspec = bool(tender_no and tender_no.lower() in low)
+                has_dealer = bool(dealer_clean and len(dealer_clean) >= 4 and _firm_name_matches(dealer_clean, txt))
+                if has_auth:
+                    tspec = bool(
+                        tender_no
+                        and len(tender_no) >= 4
+                        and re.search(rf"(?<![A-Z0-9/-]){re.escape(tender_no)}(?![A-Z0-9/-])", low, re.I)
+                    )
                     m_val = re.search(
-                        r"valid\s*(?:up\s*to|upto|till|until|through)\s*[:\-]?\s*([0-9]{1,2}[./-][0-9]{1,2}[./-][0-9]{2,4}|[0-9]{4}-[0-9]{2}-[0-9]{2})",
+                        rf"valid\s*(?:up\s*to|upto|till|until|through)\s*[:\-]?\s*({_DATE_TOKEN_RE})",
                         low,
                     )
-                    if tspec:
-                        auth_hits.append((p.name, True, "tender-specific"))
-                    elif m_val:
-                        val_str = m_val.group(1)
+                    dealer_note = " (dealer matched)" if has_dealer else ""
+                    if m_val:
+                        val_str = _collapse_ws(m_val.group(1))
                         val_dt = _parse_date_flexible(val_str)
-                        if closing_dt and val_dt and val_dt < closing_dt:
-                            auth_hits.append((p.name, False, f"EXPIRED general auth (valid till {val_str} < closing)"))
+                        kind = "tender-specific" if tspec else "general"
+                        if val_dt is None:
+                            auth_hits.append((p.name, False, f"unverified expiry date '{val_str}' in {kind} auth{dealer_note}"))
+                        elif closing_dt is None:
+                            auth_hits.append((p.name, False, f"unverified {kind} auth (valid till {val_str}; tender closing date missing){dealer_note}"))
+                        elif val_dt < closing_dt:
+                            auth_hits.append((p.name, False, f"EXPIRED {kind} auth (valid till {val_str} < closing){dealer_note}"))
                         else:
-                            auth_hits.append((p.name, True, f"general auth valid till {val_str}"))
+                            auth_hits.append((p.name, True, f"{kind} auth valid till {val_str}{dealer_note}"))
+                    elif tspec:
+                        auth_hits.append((p.name, True, f"tender-specific{dealer_note}"))
                     else:
-                        auth_hits.append((p.name, False, "general auth SILENT on validity/expiry date"))
+                        auth_hits.append((p.name, False, f"general auth SILENT on validity/expiry date{dealer_note}"))
 
             role_bits: list[str] = []
             if makes:
@@ -964,29 +1081,37 @@ def _load_nit_attached_docs_text(root: Path, plain_nit: str) -> dict[str, dict[s
     if not docs_src:
         docs_src = plain_nit
 
+    root_resolved = root.resolve()
     attached: dict[str, dict[str, str]] = {}
     for ln in docs_src.splitlines():
-        m = re.match(r"^\|\s*\d+\s*\|\s*([^|\s]+\.pdf)\s*\|\s*([^|]+?)\s*\|?$", ln.strip(), re.I)
+        m = re.match(r"^\|\s*\d+\s*\|\s*([^|]+?\.pdf)\s*\|\s*([^|]+?)\s*\|?$", ln.strip(), re.I)
         if not m:
             continue
         fname = m.group(1).strip()
-        desc = re.sub(r"\s+", " ", m.group(2)).strip()
+        desc = _collapse_ws(m.group(2))
+        pdf_path = (root / fname).resolve()
+        if not pdf_path.is_relative_to(root_resolved):
+            _logger.warning("Skipping out-of-root attached PDF reference: %s", fname)
+            continue
         stem = Path(fname).stem
-        md_path = root / "_extracted" / f"{stem}.md"
+        md_path = (root / "_extracted" / f"{stem}.md").resolve()
         txt = ""
-        if md_path.is_file():
+        if md_path.is_relative_to(root_resolved) and md_path.is_file():
             try:
                 txt = md_path.read_text(encoding="utf-8", errors="replace")
             except OSError:
                 txt = ""
-        elif (root / fname).is_file():
+        elif pdf_path.is_file():
+            doc = None
             try:
-                doc = pymupdf.open(str(root / fname))
+                doc = pymupdf.open(str(pdf_path))
                 txt = "\n".join(pg.get_text("text") for pg in doc)
-                doc.close()
             except (OSError, RuntimeError, ValueError) as exc:
-                _logger.warning("Failed to extract PDF %s: %s", root / fname, exc)
+                _logger.warning("Failed to extract PDF %s: %s", pdf_path, exc)
                 txt = ""
+            finally:
+                if doc is not None:
+                    doc.close()
         if txt:
             attached[fname] = {"desc": desc, "text": txt}
     return attached
@@ -998,14 +1123,17 @@ def _extract_para0500_and_part2_specs(attached_docs: dict[str, dict[str, str]]) 
     part2_text = ""
     for _fname, info in attached_docs.items():
         desc_l = info["desc"].lower()
+        is_amend = bool(re.search(r"\b(?:amendment|corrigendum|addendum)\b", desc_l))
         txt = info["text"]
         if "part-i" in desc_l and "part-ii" not in desc_l:
-            part1_text = txt
+            if not part1_text and not is_amend:
+                part1_text = txt
         elif "part-ii" in desc_l or "part-2" in desc_l:
-            part2_text = txt
-        elif re.search(r"BID\s+DOCUMENT\s*[–-]\s*PART\s*I\b", txt, re.I):
+            if not part2_text and not is_amend:
+                part2_text = txt
+        elif not part1_text and not is_amend and re.search(r"BID\s+DOCUMENT\s*[–-]\s*PART\s*I\b", txt, re.I):
             part1_text = txt
-        elif re.search(r"BID\s+DOCUMENT\s*[–-]\s*PART\s*II\b", txt, re.I):
+        elif not part2_text and not is_amend and re.search(r"BID\s+DOCUMENT\s*[–-]\s*PART\s*II\b", txt, re.I):
             part2_text = txt
 
     reqs: dict[str, Any] = {
@@ -1031,9 +1159,15 @@ def _extract_para0500_and_part2_specs(attached_docs: dict[str, dict[str, str]]) 
 
     if part2_text:
         flat2 = re.sub(r"<[^>]+>|\*\*|\s+", " ", part2_text)
-        m_spec = re.search(r"specification\s+no\.?\s*([A-Z0-9/()._ -]+?/\d{4})\b", flat2, re.I)
+        m_spec = re.search(
+            r"specification\s+no\.?\s*([A-Z][A-Z0-9/()._-]*(?:\s+[A-Z0-9/()._-]+){0,3}/\d{4})\b",
+            flat2,
+            re.I,
+        )
         if m_spec:
-            reqs["spec_no"] = m_spec.group(1)
+            cand_spec = _collapse_ws(m_spec.group(1))
+            if not re.search(r"\b(?:the|and|for|that|this|which|shall|have|been)\b", cand_spec, re.I):
+                reqs["spec_no"] = cand_spec
         if re.search(r"NO\s+DEVIATION\s+SHALL\s+BE\s+PERMITTED\s+AGAINST\s+MAJOR\s+PARAMETER", flat2, re.I):
             reqs["no_deviation_major"] = True
         m_ref = re.search(r"Qualifying\s+Requirement\s+of\s+Tenderers\s*[–-]\s*Clause\s*0501\s*\(e\)(.*?)(?=SECTION-VI|ANNEXURE-A|$)", flat2, re.I)
@@ -1051,37 +1185,60 @@ def _extract_para0500_and_part2_specs(attached_docs: dict[str, dict[str, str]]) 
 
 
 def _parse_ddmmyyyy_date(raw: str) -> datetime | None:
-    m = re.search(r"\b(\d{1,2})[./-](\d{1,2})[./-](20\d{2}|\d{2})\b", raw or "")
+    if not raw:
+        return None
+    m = re.search(_DATE_TOKEN_RE, raw)
     if not m:
         return None
-    d, mo, yr = int(m.group(1)), int(m.group(2)), int(m.group(3))
-    if yr < 100:
-        yr += 2000
-    try:
-        return datetime(yr, mo, d)
-    except ValueError:
-        return None
+    return _parse_date_flexible(m.group(0))
 
 
 def _check_iso9001_and_perf_dates(corpus: str, tech_md: str) -> list[str]:
     """Check ISO 9001 validity against tender closing date and performance certificate recency."""
     notes: list[str] = []
     closing_dt = None
-    m_close = re.search(r"Closing\s*Date(?:/Time)?\s*\|\s*(\d{1,2}[./-]\d{1,2}[./-]\d{2,4})", tech_md or "", re.I)
+    m_close = re.search(rf"Closing\s*Date(?:/Time)?\s*\|\s*({_DATE_TOKEN_RE})", tech_md or "", re.I)
     if m_close:
         closing_dt = _parse_ddmmyyyy_date(m_close.group(1))
+    if not closing_dt:
+        return notes
 
-    m_iso = re.search(r"iso\s*9001[^\n]{0,160}?(?:valid\s*(?:till|up\s*to|until)|expiry|exp\.?\s*date)\s*[:\-]?\s*(\d{1,2}[./-]\d{1,2}[./-]\d{2,4})", corpus, re.I)
-    if m_iso and closing_dt:
-        iso_exp = _parse_ddmmyyyy_date(m_iso.group(1))
-        if iso_exp and iso_exp < closing_dt:
-            notes.append(f"ISO 9001 expired (`{iso_exp.strftime('%d/%m/%Y')}` < closing `{closing_dt.strftime('%d/%m/%Y')}`)")
+    iso_dates: list[datetime] = []
+    for m_iso in re.finditer(
+        rf"iso\s*9001[\s\S]{{0,160}}?(?:valid\s*(?:till|up\s*to|until)|expiry|exp\.?\s*date)\s*[:\-]?\s*({_DATE_TOKEN_RE})",
+        corpus,
+        re.I,
+    ):
+        dt = _parse_ddmmyyyy_date(m_iso.group(1))
+        if dt:
+            iso_dates.append(dt)
+    if iso_dates:
+        latest_iso = max(iso_dates)
+        if latest_iso < closing_dt:
+            notes.append(f"ISO 9001 expired (`{latest_iso.strftime('%d/%m/%Y')}` < closing `{closing_dt.strftime('%d/%m/%Y')}`)")
 
-    m_perf = re.search(r"(?:performance\s*certificate|ptc|completed\s*order)[^\n]{0,120}?(\d{1,2}[./-]\d{1,2}[./-]\d{2,4})", corpus, re.I)
-    if m_perf and closing_dt:
-        perf_dt = _parse_ddmmyyyy_date(m_perf.group(1))
-        if perf_dt and (closing_dt - perf_dt).days > 365 * 5:
-            notes.append(f"Performance certificate dated `{perf_dt.strftime('%d/%m/%Y')}` (>5 yrs before closing)")
+    perf_dates: list[datetime] = []
+    for m_perf in re.finditer(
+        rf"(?:performance\s*certificate|ptc|completed\s*order)[\s\S]{{0,120}}?({_DATE_TOKEN_RE})",
+        corpus,
+        re.I,
+    ):
+        dt = _parse_ddmmyyyy_date(m_perf.group(1))
+        if dt:
+            perf_dates.append(dt)
+    if perf_dates:
+        post_closing = [d for d in perf_dates if d > closing_dt]
+        for pd in sorted(set(post_closing)):
+            notes.append(f"Performance certificate dated `{pd.strftime('%d/%m/%Y')}` is post-closing (> closing `{closing_dt.strftime('%d/%m/%Y')}`)")
+        in_window = [d for d in perf_dates if d <= closing_dt]
+        if in_window:
+            most_recent = max(in_window)
+            try:
+                five_yrs_ago = closing_dt.replace(year=closing_dt.year - 5)
+            except ValueError:
+                five_yrs_ago = closing_dt.replace(year=closing_dt.year - 5, day=28)
+            if most_recent < five_yrs_ago:
+                notes.append(f"Performance certificate dated `{most_recent.strftime('%d/%m/%Y')}` (>5 yrs before closing)")
 
     return notes
 
@@ -1099,28 +1256,47 @@ def _bidder_doc_corpus(root: Path, bid_id: str) -> tuple[list[str], str]:
     ext_dir = root / "_extracted"
     for p in pdfs:
         stem = p.stem
-        cands = (
-            ext_dir / f"{stem}.md",
-            cache_dir / f"{bid_id}_{stem}.rapidocr.md",
+        pdf_mtime_ns = p.stat().st_mtime_ns if p.is_file() else None
+        rapid_cands = tuple(sorted(cache_dir.glob(f"{bid_id}_{stem}.*.rapidocr.md"))) if cache_dir.is_dir() else ()
+        scoped_cands = (
             *(cdir / f"{bid_id}_{stem}.md" for cdir in cache_dirs),
+            cache_dir / f"{bid_id}_{stem}.rapidocr.md",
+            *rapid_cands,
         )
+        cands = (*scoped_cands, ext_dir / f"{stem}.md")
+        loaded = False
         for cand in cands:
-            if cand.is_file():
-                try:
-                    chunks.append(cand.read_text(encoding="utf-8", errors="replace")[:12000])
-                    break
-                except OSError:
-                    pass
-        else:
-            if p.stat().st_size <= 2_500_000:
+            if not cand.is_file():
+                continue
+            try:
+                c_stat = cand.stat()
+                if pdf_mtime_ns is not None:
+                    is_legacy_ext = cand.parent == ext_dir
+                    if is_legacy_ext:
+                        if (pdf_mtime_ns - c_stat.st_mtime_ns) > 1_000_000_000:
+                            continue
+                    elif c_stat.st_mtime_ns < pdf_mtime_ns:
+                        continue
+                chunks.append(cand.read_text(encoding="utf-8", errors="replace")[:20000])
+                loaded = True
+                break
+            except OSError:
+                pass
+        if not loaded:
+            if p.stat().st_size <= 10_000_000:
+                doc = None
                 try:
                     doc = pymupdf.open(str(p))
-                    txt = "\n".join(doc[i].get_text("text") for i in range(min(2, len(doc))))
-                    doc.close()
+                    txt = "\n".join(doc[i].get_text("text") for i in range(min(4, len(doc))))
                     if txt.strip():
-                        chunks.append(txt[:6000])
+                        chunks.append(txt[:20000])
                 except (OSError, RuntimeError, ValueError, IndexError) as exc:
                     _logger.warning("Failed to read PDF %s: %s", p, exc)
+                finally:
+                    if doc is not None:
+                        doc.close()
+            else:
+                _logger.warning("Skipping uncached large PDF %s (%d bytes)", p, p.stat().st_size)
     return names, "\n".join(chunks)
 
 
@@ -1132,6 +1308,7 @@ def _evaluate_profile_bid_doc_criteria(
     all_bidders: dict[str, str],
     has_para0500: bool,
     docs_map: dict[str, dict[str, str]] | None = None,
+    uvam_status: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Profile-dynamic extraction of NIT Bid Documents and bidder attachment verification."""
     findings: list[str] = []
@@ -1161,6 +1338,9 @@ def _evaluate_profile_bid_doc_criteria(
             for bid_id, firm in sorted(all_bidders.items()):
                 names, corpus = _bidder_doc_corpus(root, bid_id)
                 if not names:
+                    msg = "0 PDFs uploaded for required `Para 0500 / Bid Doc` categories"
+                    findings.append(f"⚠️ `{firm}` — {msg}")
+                    per_bidder_notes[bid_id].append(msg)
                     continue
                 missing_buckets: list[str] = []
                 present_buckets: list[str] = []
@@ -1187,7 +1367,7 @@ def _evaluate_profile_bid_doc_criteria(
                     findings.append(f"⚠️ `{firm}` — {dw}")
                     per_bidder_notes[bid_id].append(dw)
 
-                rel_warns = _check_perf_item_relevance(corpus, "", tech_md)
+                rel_warns = _check_perf_item_relevance(corpus, plain_nit, tech_md)
                 for rw in rel_warns:
                     findings.append(f"⚠️ `{firm}` — {rw}")
                     per_bidder_notes[bid_id].append(rw)
@@ -1205,8 +1385,11 @@ def _evaluate_profile_bid_doc_criteria(
     elif tender_prof in ("stores_stock", "stores_non_stock"):
         for bid_id, firm in sorted(all_bidders.items()):
             dinfo = (docs_map or {}).get(bid_id, {})
-            names, corpus = _bidder_doc_corpus(root, bid_id)
-            if attached_docs and not names and not dinfo.get("uvam_status"):
+            u_stat = str((uvam_status or {}).get(bid_id) or dinfo.get("uvam_status") or "").strip().lower()
+            is_known_vendor = any(tok in u_stat for tok in ("approved", "developmental"))
+            bdir = root / "bidder_docs" / bid_id
+            has_pdfs = bdir.is_dir() and any(bdir.glob("*.pdf"))
+            if attached_docs and not has_pdfs and not is_known_vendor:
                 findings.append(f"⚠️ `{firm}` — No vendor approval / technical credential PDF attached for `{tender_prof}` tender")
                 per_bidder_notes[bid_id].append("No vendor/STR credential PDF attached")
 
@@ -1214,6 +1397,9 @@ def _evaluate_profile_bid_doc_criteria(
         for bid_id, firm in sorted(all_bidders.items()):
             names, corpus = _bidder_doc_corpus(root, bid_id)
             if not names:
+                msg = "0 PDFs uploaded for required Service/Works eligibility categories"
+                findings.append(f"⚠️ `{firm}` — {msg}")
+                per_bidder_notes[bid_id].append(msg)
                 continue
             missing_srv: list[str] = []
             if not re.search(r"turnover|balance\s*sheet|ca\s*cert|audited", corpus, re.I):

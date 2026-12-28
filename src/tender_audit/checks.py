@@ -8,8 +8,10 @@ import re
 from pathlib import Path
 from typing import Any
 from collections.abc import Callable
+from urllib.parse import quote
 
 
+from tender_audit import checks_common
 from tender_audit.ireps_parser import parse_ireps_folder, write_parsed_ireps
 from tender_audit.logging_utils import attach_tender_log
 
@@ -20,7 +22,9 @@ from tender_audit.checks_common import (
     _IREPS_SIG_RE,
     _LC_DOC_SUBSTRS,
     _OFFICIAL_UDYAM_HOSTS,
+    _atomic_write_text,
     _clean_nit_text,
+    _collapse_ws,
     _core_firm_tokens,
     _extract_nit_clauses,
     _extract_nit_pl,
@@ -112,7 +116,9 @@ __all__ = [
     "_IREPS_SIG_RE",
     "_LC_DOC_SUBSTRS",
     "_OFFICIAL_UDYAM_HOSTS",
+    "_atomic_write_text",
     "_clean_nit_text",
+    "_collapse_ws",
     "_core_firm_tokens",
     "_extract_nit_clauses",
     "_extract_nit_pl",
@@ -210,7 +216,7 @@ def _build_tender_overview(root: Path, fin_text: str, nit_text: str, eo_text: st
         return re.sub(r"\s+", " ", m.group(1)).strip(" |:") if m else default
 
     tender_no = _pick(r"Tender\s*No\.?\s*\|\s*([A-Z0-9/-]+)", fin_text, "") or _pick(
-        r"Tender\s*No\s*[:-]*\s*([A-Z0-9/-]+)", plain_nit, root.name
+        r"Tender\s*No\.?\s*[:|-]*\s*([A-Z0-9/-]+)", plain_nit, root.name
     )
     admin_unit = _pick(r"Admin\s*Unit/\s*Department\s*\|\s*([^|\n]+)", fin_text, "") or _pick(
         r"([A-Z]+/[A-Z\s]+RLY)\s+TENDER DOCUMENT", plain_nit, "?"
@@ -231,7 +237,7 @@ def _build_tender_overview(root: Path, fin_text: str, nit_text: str, eo_text: st
         r"RDSO\s*Item\s*ID\s*[:|\s-]*(\d{5,12})", plain_nit, "?"
     )
     sub_uvam = _pick(r"(?:Sub\s*Item\s*Id|RDSO\s*sub\s*Item\s*ID)\s*[:|\s-]+(\d{7,12})", plain_nit, "")
-    if (not uvam_id or uvam_id == "?") and len(sub_uvam) >= 9:
+    if (not uvam_id or uvam_id == "?") and len(sub_uvam) >= 10:
         uvam_id = sub_uvam[:7]
     uvam_lbl = f"`{uvam_id}` (Sub `{sub_uvam}`)" if (sub_uvam and sub_uvam != uvam_id) else f"`{uvam_id}`"
     qty = _pick(r"\|\s*\d{6,12}\s*/\s*[YN]\s*\|\s*([\d.,]+)", fin_text, "?")
@@ -249,7 +255,13 @@ def _build_tender_overview(root: Path, fin_text: str, nit_text: str, eo_text: st
     insp_ag = _pick(r"Inspection\s*Agency\s*\|\s*([^|\n]+)", plain_nit, "?")
     validity = _pick(r"Validity\s*of\s*Offer\s*\(\s*Days\s*\)\s*\|\s*(\d+)", plain_nit, "?")
     emd_raw = _pick(r"Earnest\s*Money\s*\(INR\)\s*\|\s*([\d.,]+)", plain_nit, "")
-    emd_lbl = f"Rs.{float(emd_raw.replace(',', '')):,.0f}" if emd_raw else "?"
+    if emd_raw:
+        try:
+            emd_lbl = f"Rs.{float(emd_raw.replace(',', '')):,.0f}"
+        except ValueError:
+            emd_lbl = emd_raw
+    else:
+        emd_lbl = "?"
     lct = _pick(r"Local\s*Content\s*Threshold\s*-\s*Class\s*I\s*\(LCT-I\)\s*\|\s*([1-9]\d*)", plain_nit, "") or _pick(
         r"restricted\s+to\s+(?:only\s+)?Class-I\s+Local\s+suppliers\s+with\s+minimum\s+local\s+content\s+of\s*(\d+)\s*%",
         plain_nit,
@@ -306,16 +318,18 @@ def _tabulate_section_lines(
         if tcm_mode:
             tcm_ref = tcm_link
             if tcm_base:
-                m_sec = re.search(r"\b(?:section\s*)?(6\.2|6\.3|6\.4|7\.0|8\.0)\b", low, re.I)
                 m_note = re.search(r"\bnote\s*#?(\d+)\b", low)
-                if m_sec:
-                    tcm_ref = f"[TCM §{m_sec.group(1)}]({tcm_base}#tcm-sec-{m_sec.group(1).replace('.', '-')})"
-                elif m_note:
+                m_sec = re.search(r"(?:\b(?:section|sec\.?)\s*|§\s*)(6\.2|6\.3|6\.4|7\.0|8\.0)\b", low, re.I)
+                if m_note:
                     tcm_ref = f"[TCM Note #{m_note.group(1)}]({tcm_base}#tcm-note-{m_note.group(1)})"
+                elif m_sec:
+                    tcm_ref = f"[TCM §{m_sec.group(1)}]({tcm_base}#tcm-sec-{m_sec.group(1).replace('.', '-')})"
             if "eoffice note" in low:
-                return f"{tcm_ref} · [eOffice Notings](eoffice_notings.pdf)"
+                eo_n_ref = "[eOffice Notings](eoffice_notings.pdf)" if (root / "eoffice_notings.pdf").is_file() else "eOffice Notings"
+                return f"{tcm_ref} · {eo_n_ref}"
             if "performance folio" in low or "tcm folio" in low:
-                return f"{tcm_ref} · [eOffice Corr.](eoffice_correspondence.pdf)"
+                eo_c_ref = "[eOffice Corr.](eoffice_correspondence.pdf)" if (root / "eoffice_correspondence.pdf").is_file() else "eOffice Corr."
+                return f"{tcm_ref} · {eo_c_ref}"
             if "lpr" in low or "estimated value" in low or "recommended" in low:
                 return f"{tcm_ref} · {fin_link}"
             if "mse" in low:
@@ -325,7 +339,7 @@ def _tabulate_section_lines(
             return tcm_ref
         if "uvam" in low or "agency verification" in low:
             return f"{uvam_link} · {tech_link}"
-        if any(k in low for k in ("estimated contract", "rate vs. vetted", "cartel", "gst %", "min 50%", "conditional discount", "approved vendor share")):
+        if any(k in low for k in ("estimated contract", "rate vs. vetted", "cartel", "gst %", "gst%", "min 50%", "conditional discount", "approved vendor share")):
             return fin_link
         if any(k in low for k in ("compliance", "complied", "emd", "10-point", "make / brand", "oem / trader", "performance statement", "authorized dealer", "pan / neft", "responsiveness", "svc / pvc")):
             return f"{tech_link} · {nit_link}"
@@ -339,11 +353,9 @@ def _tabulate_section_lines(
         if m_top:
             lbl = m_top.group(1).strip()
             val = m_top.group(2).strip()
-            val = re.sub(r"\bSec(?:tion)?\.\s*3\b", "Sec. 1", val)
             grouped.append((lbl, val, []))
         elif raw.startswith("  -") and grouped:
             sub = raw.lstrip(" -").strip()
-            sub = re.sub(r"\bSec(?:tion)?\.\s*3\b", "Sec. 1", sub)
             grouped[-1][2].append(sub)
         elif grouped:
             for ln_part in raw.splitlines():
@@ -352,7 +364,6 @@ def _tabulate_section_lines(
                     continue
                 if p_s.startswith("- ") or p_s.startswith("* "):
                     p_s = p_s[2:].strip()
-                p_s = re.sub(r"\bSec(?:tion)?\.\s*3\b", "Sec. 1", p_s)
                 grouped[-1][2].append(p_s)
 
     if not grouped:
@@ -396,11 +407,9 @@ def _build_eligibility_subcriteria_section(
     if elig_res is not None:
         res = elig_res
     else:
-        from tender_audit.checks_common import _evaluate_special_eligibility
         if docs_map is None:
-            from tender_audit.checks_bidder_docs import _extract_bidder_docs_map
             docs_map = _extract_bidder_docs_map(root, fin_text, nit_text)
-        res = _evaluate_special_eligibility(root, nit_text, tech_md, fin_text, docs_map=docs_map)
+        res = checks_common._evaluate_special_eligibility(root, nit_text, tech_md, fin_text, docs_map=docs_map)
     rows = res.get("sub_criteria_rows") or []
     ext = res.get("extracted_requirements") or {}
     if not rows:
@@ -410,7 +419,7 @@ def _build_eligibility_subcriteria_section(
         {
             b
             for r in rows
-            for b in re.findall(r"`(\d+)`", r.get("bidders", ""))
+            for b in re.findall(r"`(\d{5,12})`:", r.get("bidders", ""))
         }
         | set(per_bidder.keys())
     )
@@ -420,25 +429,6 @@ def _build_eligibility_subcriteria_section(
         "0503": ("0503", "works", "capacity", "office", "premises", "visit"),
         "0504": ("0504", "affidavit", "annexure-a", "stamp", "notarized", "oem"),
     }
-
-    def _clause_bidder_bullets(cid: str, rule_txt: str) -> list[str]:
-        kws = clause_keywords.get(cid, (cid.lower(),))
-        rule_tokens = [w.lower() for w in re.findall(r"[a-z0-9]{4,}", rule_txt or "") if w.lower() not in {"para", "clause", "with", "from", "that", "this"}]
-        bullets: list[str] = []
-        for b in all_bids:
-            b_notes = per_bidder.get(b) or []
-            matched = [
-                n for n in b_notes
-                if any(k in n.lower() for k in kws) or any(tok in n.lower() for tok in rule_tokens)
-            ]
-            if matched:
-                status_txt = "; ".join(matched)
-            elif b_notes:
-                status_txt = f"No direct {cid} flag"
-            else:
-                status_txt = "OK"
-            bullets.append(f"  - Bidder `{b}`: {status_txt}")
-        return bullets
 
     lines = [
         "## 3A. Eligibility Criteria & Sub-Criteria Breakdown (Para 0500 & Bid Documents)",
@@ -484,32 +474,50 @@ def _build_eligibility_subcriteria_section(
     nit_ref = f"[{nit_pdfs[0].name}]({nit_pdfs[0].name})" if nit_pdfs else "`viewNitPdf*.pdf`"
     tech_ref = "[ireps_tech_tabulation.html](ireps_tech_tabulation.html)" if (root / "ireps_tech_tabulation.html").is_file() else "`ireps_tech_tabulation.md`"
 
+    _bdir_files_cache: dict[str, list[Path]] = {}
+    _warn_tokens = (
+        "⚠️", "missing", "mismatch", "fail", "not ", "deviation", "older", "stale",
+        "invalid", "expired", "complied=`no", "complied=`blank", ">5 yrs", "no vendor",
+        "unverified", "0 pdf",
+    )
+
+    def _is_warning_note(note: str) -> bool:
+        low = note.lower()
+        low = re.sub(r"\bnot\s+(?:applicable|required|specified)\b", "", low)
+        return any(tok in low for tok in _warn_tokens)
+
     def _bidder_ev_link(b: str, kws: tuple[str, ...] = (), rule_tokens: list[str] | None = None) -> str:
         bdir = root / "bidder_docs" / b
         if bdir.is_dir():
+            if b not in _bdir_files_cache:
+                _bdir_files_cache[b] = sorted(f for f in bdir.iterdir() if f.is_file())
+            bfiles = _bdir_files_cache[b]
             tokens = [t.lower() for t in (*kws, *(rule_tokens or [])) if len(t) >= 3]
-            if tokens:
+            if tokens and bfiles:
                 scored: list[tuple[int, Path]] = []
-                for f in sorted(bdir.iterdir()):
-                    if f.is_file():
-                        fn_low = f.name.lower()
-                        score = sum(1 for t in tokens if t in fn_low)
-                        if score > 0:
-                            scored.append((score, f))
+                for f in bfiles:
+                    fn_low = f.name.lower()
+                    score = sum(1 for t in tokens if t in fn_low)
+                    if score > 0:
+                        scored.append((score, f))
                 if scored:
                     scored.sort(key=lambda x: (-x[0], x[1].name))
-                    return " · ".join(f"[{f.name}](bidder_docs/{b}/{f.name})" for _, f in scored[:2])
+                    return " · ".join(
+                        f"[{f.name}](bidder_docs/{b}/{quote(f.name, safe='._-')})"
+                        for _, f in scored[:2]
+                    )
             return f"[bidder_docs/{b}/](bidder_docs/{b}/)"
         return tech_ref
 
     def _cell_status(b: str, kws: tuple[str, ...], rule_tokens: list[str]) -> str:
-        b_notes = [re.sub(r"\s+", " ", str(n)).strip().replace("|", "\\|") for n in (per_bidder.get(b) or []) if str(n).strip()]
+        b_notes = [_collapse_ws(str(n)).replace("|", "\\|") for n in (per_bidder.get(b) or []) if str(n).strip()]
         matched = [n for n in b_notes if any(k in n.lower() for k in kws) or any(tok in n.lower() for tok in rule_tokens)]
-        has_warn = any(any(tok in n.lower() for tok in ("⚠️", "missing", "mismatch", "fail", "not ", "deviation", "older", "stale")) for n in matched)
+        warn_notes = [n for n in matched if _is_warning_note(n)]
         ev = _bidder_ev_link(b, kws, rule_tokens)
-        if has_warn:
-            short_note = matched[0][:60] + ("…" if len(matched[0]) > 60 else "")
-            return f"⚠️ {short_note}<br>{ev}"
+        if warn_notes:
+            short_note = warn_notes[0][:60] + ("…" if len(warn_notes[0]) > 60 else "")
+            more = f" (+{len(warn_notes) - 1} more)" if len(warn_notes) > 1 else ""
+            return f"⚠️ {short_note}{more}<br>{ev}"
         return f"✅ OK<br>{ev}"
 
     if all_bids and len(all_bids) <= 8:
@@ -543,8 +551,8 @@ def _build_eligibility_subcriteria_section(
             "|---|---|---|---|",
         ])
         for b in all_bids:
-            b_notes = [re.sub(r"\s+", " ", str(n)).strip().replace("|", "\\|") for n in (per_bidder.get(b) or []) if str(n).strip()]
-            has_warn = any(any(tok in n.lower() for tok in ("⚠️", "missing", "mismatch", "fail", "not ", "deviation", "older", "stale")) for n in b_notes)
+            b_notes = [_collapse_ws(str(n)).replace("|", "\\|") for n in (per_bidder.get(b) or []) if str(n).strip()]
+            has_warn = any(_is_warning_note(n) for n in b_notes)
             status = "⚠️ Review" if has_warn else "✅ OK"
             findings = "; ".join(b_notes) if b_notes else "All checked eligibility criteria satisfied"
             label = f"Bidder {b} ({bidder_ranks[b]})" if b in bidder_ranks else f"Bidder `{b}`"
@@ -554,8 +562,9 @@ def _build_eligibility_subcriteria_section(
 
 def build_verified_facts(root: Path, on_progress: Callable[[str], None] | None = None) -> Path:
     """Run Source-First deterministic Python checks (IREPS + eOffice) and cross-verify TCM."""
-    with attach_tender_log(Path(root).expanduser().resolve()):
-        return _build_verified_facts_impl(root, on_progress=on_progress)
+    resolved = Path(root).expanduser().resolve()
+    with attach_tender_log(resolved):
+        return _build_verified_facts_impl(resolved, on_progress=on_progress)
 
 
 def _build_verified_facts_impl(root: Path, on_progress: Callable[[str], None] | None = None) -> Path:
@@ -578,9 +587,9 @@ def _build_verified_facts_impl(root: Path, on_progress: Callable[[str], None] | 
     if tc_text:
         from tender_audit.auditor import render_tcm_anchored_html
 
-        (root / "01_TC_Minutes_Page.html").write_text(
+        _atomic_write_text(
+            root / "01_TC_Minutes_Page.html",
             render_tcm_anchored_html(tc_text, title=f"{root.name} - TC Minutes"),
-            encoding="utf-8",
         )
     fin_text = _read(fin_path)
     raw_nit_text = _read(nit_path)
@@ -600,14 +609,15 @@ def _build_verified_facts_impl(root: Path, on_progress: Callable[[str], None] | 
             for fn in ("eoffice_notings.pdf", "eoffice_correspondence.pdf", "eoffice_complete_file.pdf")
         )
     )
-    qty_lines = _check_quantity_review(root, eo_text, nit_text, tc_text) if eoffice_available else []
     if eoffice_available:
         _emit("Running eOffice & quantity checks...")
+        qty_lines = _check_quantity_review(root, eo_text, nit_text, tc_text)
         eoffice_lines = _check_eoffice(root, eo_text, notings_text, qty_lines=qty_lines, nit_text=nit_text, fin_text=fin_text)
         if not (root / "_extracted" / "eoffice_notings.md").is_file():
             eoffice_lines.extend(_extract_complete_eoffice_highlights(root))
         eoffice_lines.extend(qty_lines)
     else:
+        qty_lines = []
         eoffice_lines = [
             "- **eOffice Status**: **UNAVAILABLE — No eOffice file, notings, or correspondence found in tender folder.**",
             "- **eOffice Checks Skipped**: eOffice file/notings summary, correspondence cross-checks, quantity-review eOffice checks, and eOffice performance-vs-eligibility checks were **not performed** because eOffice was not available.",
@@ -633,10 +643,9 @@ def _build_verified_facts_impl(root: Path, on_progress: Callable[[str], None] | 
     tc_label = tc_path.name if tc_path is not None else "01_TC_Minutes_Page.md"
     eo_label = eo_path.name if eo_path is not None else "eoffice_file_text.md"
     sec3_raw: list[str] = [*corrigendum_lines]
-    from tender_audit.checks_common import _evaluate_special_eligibility
     _emit("Evaluating special eligibility & OEM authorization...")
     elig_res = (
-        _evaluate_special_eligibility(root, nit_text, tech_md, fin_text, docs_map=docs_map, on_progress=on_progress)
+        checks_common._evaluate_special_eligibility(root, nit_text, tech_md, fin_text, docs_map=docs_map, on_progress=on_progress)
         if tech_md
         else None
     )
@@ -654,7 +663,7 @@ def _build_verified_facts_impl(root: Path, on_progress: Callable[[str], None] | 
         ("guarantee & warranty", f"{nit_label}, {tech_label}", lambda: _check_guarantee_warranty(nit_text, tech_md, root)),
         ("responsiveness, SVC & PVC", f"{nit_label}, {tech_label}", lambda: _check_responsiveness_svc_pvc(nit_text, tech_md, root)),
         ("PVC vs earlier tender", f"{nit_label}, {tech_label}, {eo_label}", lambda: _check_pvc_vs_earlier_tender(root, nit_text, tech_md, eo_text)),
-        ("minimum quoted quantity", fin_label, lambda: _check_min_quoted_quantity(fin_text)),
+        ("minimum quoted quantity", fin_label, lambda: _check_min_quoted_quantity(fin_text, parsed_ireps=parsed_ireps)),
         ("SR tender condition rules", f"{nit_label}, {fin_label}, {tech_label}, {tc_label}", lambda: _check_sr_tender_condition_rules(root, nit_text, fin_text, tech_md, tc_text)),
         ("finance & capacity risks", f"{nit_label}, {fin_label}, {tech_label}", lambda: _check_finance_and_capacity_risks(root, nit_text, fin_text, tech_md)),
     ]
@@ -690,13 +699,13 @@ def _build_verified_facts_impl(root: Path, on_progress: Callable[[str], None] | 
         *eo_perf_lines,
     ]
     if not eoffice_available:
-        sec5_raw.append("eOffice Cross-Verification: **SKIPPED — eOffice unavailable; eOffice-dependent TCM checks were not performed.**")
+        sec5_raw.append("- **eOffice Cross-Verification**: **SKIPPED — eOffice unavailable; eOffice-dependent TCM checks were not performed.**")
 
     eoffice_banner = (
         []
         if eoffice_available
         else [
-            "> **Notice — eOffice Unavailable:** eOffice documents were not available for this audit. **eOffice-related checks were skipped** and are excluded from verification findings above.",
+            "> **Notice — eOffice Unavailable:** eOffice documents were not available for this audit. **eOffice-related checks were skipped** and are excluded from verification findings below.",
             "",
         ]
     )
@@ -707,10 +716,10 @@ def _build_verified_facts_impl(root: Path, on_progress: Callable[[str], None] | 
         "# Source-First Pre-Audit Verification Facts (IREPS + eOffice -> TCM Cross-Check)",
         "",
         *eoffice_banner,
-        *_build_tender_overview(root, fin_text, raw_nit_text, eo_text, profile_info=profile_info),
+        *_build_tender_overview(root, fin_text, nit_text, eo_text, profile_info=profile_info),
         "",
         f"## 1. Source: {fin_html_link}{fin_ireps_link} · {tech_html_link} & Evaluated Bidder Docs ({bdocs_hdr_link})",
-        *_check_financial_tabulation(root, fin_text, tech_md, nit_text, parsed_ireps=parsed_ireps),
+        *_check_financial_tabulation(root, fin_text, tech_md, nit_text, parsed_ireps=parsed_ireps, docs_map=docs_map, elig_res=elig_res),
         *_check_bid_rigging(root, fin_text, tech_md),
         "",
         f"## 2. Source: eOffice File, Notings & Quantity Review ({eo_hdr_str})",
@@ -733,23 +742,44 @@ def _build_verified_facts_impl(root: Path, on_progress: Callable[[str], None] | 
 
     facts_path = root / "VERIFIED_FACTS.md"
     facts_text = "\n".join(sections)
-    facts_path.write_text(facts_text, encoding="utf-8")
+    _atomic_write_text(facts_path, facts_text)
 
     # Export structured verified_facts.json
     checks_dict: dict[str, str] = {}
     warnings_list: list[str] = []
     bidders_list: list[dict[str, Any]] = []
+    cur_section = ""
     for ln in sections:
+        if ln.startswith("## "):
+            cur_section = ln[3:].strip()
+            continue
         if ln.startswith("| **") and "|" in ln[4:]:
-            parts = [re.sub(r"<[^>]+>", " ", c).strip() for c in ln.strip("| ").split("|")]
-            if len(parts) >= 2:
+            parts = [re.sub(r"<[^>]+>", " ", c).strip() for c in re.split(r"(?<!\\)\|", ln.strip().strip("|"))]
+            parts = [p.replace("\\|", "|") for p in parts]
+            if cur_section.startswith("3A."):
+                if any("⚠️" in c for c in parts):
+                    warnings_list.append(" | ".join(p for p in parts if p))
+                continue
+            if cur_section == "Tender Basic Information" and len(parts) >= 4:
+                k1 = parts[0].strip("* ").strip()
+                v1 = _collapse_ws(parts[1])
+                k2 = parts[2].strip("* ").strip()
+                v2 = _collapse_ws(parts[3])
+                if k1:
+                    checks_dict[k1] = v1
+                if k2:
+                    checks_dict[k2] = v2
+                if any("⚠️" in c for c in parts):
+                    warnings_list.append(f"{k1}: {v1} | {k2}: {v2}")
+            elif len(parts) >= 2:
                 k = parts[0].strip("* ").strip()
-                v = re.sub(r"\s+", " ", parts[1]).strip()
+                v = _collapse_ws(parts[1])
                 checks_dict[k] = v
-                if "⚠️" in v:
+                if any("⚠️" in c for c in parts):
                     warnings_list.append(f"{k}: {v}")
         elif ln.startswith("| L") and "`" in ln:
-            parts = [re.sub(r"<[^>]+>", " ", c).strip() for c in ln.strip("| ").split("|")]
+            parts = [re.sub(r"<[^>]+>", " ", c).strip() for c in re.split(r"(?<!\\)\|", ln.strip().strip("|"))]
+            parts = [p.replace("\\|", "|") for p in parts]
             if len(parts) >= 15:
                 bidders_list.append({
                     "ranks": parts[0],
@@ -766,7 +796,7 @@ def _build_verified_facts_impl(root: Path, on_progress: Callable[[str], None] | 
                     "tur": parts[13],
                     "remarks": parts[14],
                 })
-                if "⚠️" in parts[14]:
+                if any("⚠️" in c for c in parts):
                     warnings_list.append(f"{parts[0]} ({parts[3].strip('` ')}): {parts[14]}")
 
     tender_meta: dict[str, str] = {}
@@ -774,7 +804,8 @@ def _build_verified_facts_impl(root: Path, on_progress: Callable[[str], None] | 
         if k in checks_dict:
             tender_meta[k] = checks_dict[k]
 
-    (root / "verified_facts.json").write_text(
+    _atomic_write_text(
+        root / "verified_facts.json",
         json.dumps(
             {
                 "tender": tender_meta,
@@ -785,7 +816,6 @@ def _build_verified_facts_impl(root: Path, on_progress: Callable[[str], None] | 
             indent=2,
             ensure_ascii=False,
         ),
-        encoding="utf-8",
     )
     return facts_path
 

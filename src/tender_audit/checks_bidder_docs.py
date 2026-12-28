@@ -4,9 +4,14 @@
 from __future__ import annotations
 
 import html as _html
+import http.client
 import json
 import logging
+import os
 import re
+import tempfile
+import time
+import urllib.error
 import urllib.request
 from collections import defaultdict
 from collections.abc import Callable
@@ -40,9 +45,139 @@ from tender_audit.models import ParsedIreps
 _logger = logging.getLogger(__name__)
 
 _DED_LC_SUBSTRS = ("local", "makeinindia", "-lc", "_lc", "self_decla", "delcer", "cacert")
+_EMD_OK_STATUSES = frozenset({"SUCCESS", "SUCCESSFUL", "COMPLETED", "PAID"})
+_PIN_RE = re.compile(r"\b([1-8]\d{5})\b")
+_NOT_FOUND_TTL_SECS = 86400.0
 
 
-def _extract_lc_doc_fields(pdf_name: str, txt: str) -> tuple[bool, int | None, str | None]:
+def _fmt_lc_pct(val: float) -> str:
+    """Format LC% as integer if whole, else 1 decimal place."""
+    return f"{int(val)}%" if val == int(val) else f"{val:.1f}%"
+
+
+def _safe_float(val: Any, default: float = 0.0) -> float:
+    """Parse a float safely, stripping commas."""
+    try:
+        return float(str(val).replace(",", "").strip())
+    except (TypeError, ValueError):
+        return default
+
+
+def _safe_strptime(raw: str | None, fmt: str = "%d/%m/%Y") -> datetime | None:
+    """Parse a date string safely, returning None on ValueError."""
+    if not raw:
+        return None
+    try:
+        return datetime.strptime(raw.strip(), fmt)
+    except ValueError:
+        return None
+
+
+def _rank_sort_key(rank: str) -> tuple[int, int, str]:
+    """Sort key for rank strings like L1, L2, L10, gracefully handling non-L\\d+ labels."""
+    m = re.match(r"^[Ll](\d+)$", rank.strip())
+    return (0, int(m.group(1)), rank) if m else (1, 0, rank)
+
+
+def _short_firm_name(name: str) -> str:
+    """Strip trailing IREPS '-CITY' suffix while preserving internal hyphens in firm names."""
+    s = name.strip()
+    if "-" not in s:
+        return s
+    head, _sep, _tail = s.rpartition("-")
+    return head.strip() if head.strip() else s
+
+
+def _is_non_compliance_row(line: str) -> bool:
+    """Identify true IREPS non-compliance ('No' / 'Not Complied') rows, avoiding '| MSME | No |'."""
+    s = line.strip()
+    if not s.startswith("|"):
+        return False
+    return bool(
+        re.match(r"^\|\s*(?:\d+\s*\|\s*)?[^|\n]+\[\d+\]\s*\|\s*(?:No|Not\s+Complied)\s*\|", s, re.I)
+        or re.search(r"\|\s*Not\s+Complied\s*\|", s, re.I)
+    )
+
+
+def _uvam_header_positions(uvam_text: str) -> list[tuple[int, str]]:
+    """Return sorted (offset, status) tuples for Approved/Developmental section headers."""
+    headers = [
+        (m.start(), "Approved") for m in re.finditer(r"Approved\s+Vendors", uvam_text, re.I)
+    ] + [
+        (m.start(), "Developmental") for m in re.finditer(r"Developmental\s+Vendors", uvam_text, re.I)
+    ]
+    headers.sort(key=lambda x: x[0])
+    return headers
+
+
+def _uvam_category_at(headers: list[tuple[int, str]], pos: int) -> str:
+    """Determine Approved vs Developmental from the nearest preceding section header."""
+    cat = "Approved"
+    for h_pos, h_cat in headers:
+        if h_pos <= pos:
+            cat = h_cat
+        else:
+            break
+    return cat
+
+
+def _write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
+    """Atomically write JSON via a temp file in the same directory and os.replace."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh)
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def _validate_official_udyam_url(url: str) -> tuple[bool, str]:
+    """Validate that a URL uses https, an official Udyam host, port 443/default, and no userinfo."""
+    try:
+        p = urlparse(url)
+    except ValueError:
+        return False, "invalid"
+    host = (p.hostname or "").lower()
+    try:
+        port = p.port
+    except ValueError:
+        return False, host or "invalid"
+    if (
+        p.scheme.lower() != "https"
+        or host not in _OFFICIAL_UDYAM_HOSTS
+        or port not in (None, 443)
+        or p.username
+        or p.password
+    ):
+        return False, host or p.scheme or "unknown"
+    return True, host
+
+
+class _BlockedRedirectError(ValueError):
+    """Raised when an HTTP redirect leaves the official Udyam host allowlist."""
+
+    def __init__(self, host: str) -> None:
+        super().__init__(f"Blocked redirect to non-official host: {host}")
+        self.host = host
+
+
+class _UdyamRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Validate every HTTP redirect hop against the official Udyam URL policy."""
+
+    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> Any:
+        ok, bad_host = _validate_official_udyam_url(newurl)
+        if not ok:
+            raise _BlockedRedirectError(bad_host)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _extract_lc_doc_fields(pdf_name: str, txt: str) -> tuple[bool, float | None, str | None]:
     """Extract (is_dedicated_lc_doc, lc_pct, udin) from a local-content candidate PDF."""
     low_name = pdf_name.lower()
     is_ded_lc = any(k in low_name for k in _DED_LC_SUBSTRS)
@@ -76,9 +211,13 @@ def _parse_lc_cert_date(txt: str, *, line_anchored: bool = True) -> tuple[dateti
     return None, ""
 
 
-def _extract_lc_pct(txt: str, is_ded_lc: bool = False) -> int | None:
+def _extract_lc_pct(txt: str, is_ded_lc: bool = False) -> float | None:
     """Extract Local Content % (0..100) from OCR/PDF text, tolerating spaceless RapidOCR output."""
-    txt_lc = re.sub(r"[oO0]\s*/\s*[oO09%]", "%", txt)
+    txt_lc = re.sub(
+        r"(?<=[\doOlI])(?:[ \t]*(?:[oO]\s*/\s*[oO09%]|0\s*/\s*[oO%])|[ \t]+0\s*/\s*[oO09%])(?!\s*[/\da-zA-Z]|\.\d)",
+        "%",
+        txt,
+    )
     txt_lc = re.sub(r"\b[lI1][oO0]{2}\s*%", "100%", txt_lc)
     txt_lc = re.sub(
         r"minimum\s+local\s+content\s*(?:is\s*)?\(?\s*50\s*%\s*(?:and|or)?\s*(?:above)?\s*\)?",
@@ -89,15 +228,15 @@ def _extract_lc_pct(txt: str, is_ded_lc: bool = False) -> int | None:
     txt_lc = re.sub(r"local\s+content\s+is\s+minimum\s+50\s*%", "", txt_lc, flags=re.I)
     txt_lc = re.sub(r"95\s*%\s*(?:payment|against|balance)", "", txt_lc, flags=re.I)
     m_pct = (
-        re.search(r"in\s*percent\s*is\s*\(?(\d{2,3}(?:\.\d+)?)", txt_lc, re.I)
-        or re.search(r"local\s*content[^\d\n]{0,50}(\d{2,3}(?:\.\d+)?)\s*%?", txt_lc, re.I)
-        or re.search(r"(\d{2,3}(?:\.\d+)?)\s*%\s*local\s+content", txt_lc, re.I)
-        or re.search(r"\bis\s+(\d{2,3}(?:\.\d+)?)\s*%", txt_lc, re.I)
-        or (re.search(r"(\d{2,3}(?:\.\d+)?)\s*%", txt_lc) if is_ded_lc else None)
+        re.search(r"in\s*percent\s*is\s*\(?(\d{1,3}(?:\.\d+)?)", txt_lc, re.I)
+        or re.search(r"local\s*content[^\d\n]{0,50}(\d{1,3}(?:\.\d+)?)\s*%", txt_lc, re.I)
+        or re.search(r"(\d{1,3}(?:\.\d+)?)\s*%\s*local\s+content", txt_lc, re.I)
+        or re.search(r"\bis\s+(\d{1,3}(?:\.\d+)?)\s*%", txt_lc, re.I)
+        or (re.search(r"(\d{1,3}(?:\.\d+)?)\s*%", txt_lc) if is_ded_lc else None)
     )
     if m_pct:
-        pct_num = round(float(m_pct.group(1)))
-        if 0 <= pct_num <= 100:
+        pct_num = float(m_pct.group(1))
+        if 0.0 <= pct_num <= 100.0:
             return pct_num
     return None
 
@@ -113,15 +252,27 @@ def _attached_dev_msgs(root: Path | None, tech_md: str, category: str) -> list[s
         m.group(2): re.sub(r"\s+", " ", m.group(1)).strip()
         for m in re.finditer(r"\|\s*([^|\n]+?)\s*\[(\d+)\]\s*\|", tech_md or "")
     }
+    bid_complied: dict[str, str] = {}
+    for m_c in re.finditer(
+        r"^\|\s*(?:\d+\s*\|\s*)?[^|\n]+\[(\d+)\]\s*\|\s*(Yes|No|Complied|Not\s*Complied)\b",
+        tech_md or "",
+        re.I | re.M,
+    ):
+        bid_complied.setdefault(m_c.group(1), m_c.group(2).strip())
     msgs: list[str] = []
     for bid_id, hits in sorted(all_devs.items()):
         cat_hits = [h for h in hits if h[0] == category]
         if not cat_hits:
             continue
-        _, p_name, doc_url, pg, snip = cat_hits[0]
         fname = bid_to_firm.get(bid_id, f"Bidder [{bid_id}]")
-        doc_ref = f"[{p_name} p.{pg}]({doc_url})" if doc_url else f"`{p_name}` p.{pg}"
-        msgs.append(f"`{fname}` (IREPS `Complied=Yes`, but {doc_ref} states: `{snip}`)")
+        hit_parts: list[str] = []
+        for _, p_name, doc_url, pg, snip in cat_hits:
+            doc_ref = f"[{p_name} p.{pg}]({doc_url})" if doc_url else f"`{p_name}` p.{pg}"
+            hit_parts.append(f"{doc_ref} states: `{snip}`")
+        comp_val = bid_complied.get(bid_id, "")
+        comp_lbl = f"IREPS `Complied={comp_val}`, but " if comp_val else ""
+        cnt_lbl = f" ({len(cat_hits)} hit(s))" if len(cat_hits) > 1 else ""
+        msgs.append(f"`{fname}` ({comp_lbl}{'; '.join(hit_parts)}{cnt_lbl})")
     return msgs
 
 
@@ -154,24 +305,31 @@ def _best_uvam_md(root: Path) -> tuple[Path | None, str]:
     live_cands = sorted(root.glob("uvam_directory_*.md")) + (
         sorted((root / "_extracted").glob("uvam_directory_*.md")) if (root / "_extracted").is_dir() else []
     )
+    first_live: tuple[Path, str] | None = None
     for cand in live_cands:
         txt = cand.read_text(encoding="utf-8", errors="replace")
         if re.search(r"\(ID-\s*\d+\)", txt):
-            return cand, _slice_sub_item(txt)
+            if target_sub_id and re.search(rf"\b{re.escape(target_sub_id)}\b", txt):
+                return cand, _slice_sub_item(txt)
+            if first_live is None:
+                first_live = (cand, _slice_sub_item(txt))
+    if first_live is not None:
+        return first_live
 
     best_path: Path | None = None
     uvam_text = ""
-    best_score = (-1, -1, -1)
+    best_score = (-1, -1, -1, -1)
     for cand in sorted((root / "_extracted_bidder").glob("*UVAM*.md")) if (root / "_extracted_bidder").is_dir() else []:
         txt = cand.read_text(encoding="utf-8", errors="replace")
-        if "Developmental Vendors" in txt and "Approved Vendors" in txt:
+        if "Approved Vendors" in txt or "Developmental Vendors" in txt:
+            has_sub = 1 if (target_sub_id and re.search(rf"\b{re.escape(target_sub_id)}\b", txt)) else 0
             cnt = len(re.findall(r"\(ID-\s*\d+\)", txt))
-            is_native = 1 if "~" not in txt and txt.count("\n") > 50 else 0
-            score = (cnt, is_native, 1 if "latest" in cand.name.lower() else 0)
+            is_native = 1 if txt.count("\n") > 50 else 0
+            score = (has_sub, cnt, is_native, 1 if "latest" in cand.name.lower() else 0)
             if score > best_score:
                 best_score = score
                 best_path = cand
-                uvam_text = txt
+                uvam_text = _slice_sub_item(txt)
     return best_path, uvam_text
 
 
@@ -194,7 +352,7 @@ def _check_bidder_docs(root: Path, fin_text: str, nit_text: str) -> list[str]:
     m_close = re.search(r"Closing\s*Date/Time\s*\|?\s*(\d{2}/\d{2}/\d{4})", fin_text, re.I) or re.search(
         r"Closing\s*Date/Time[^\d]*(\d{2}/\d{2}/\d{4})", nit_text, re.I
     )
-    closing_dt = datetime.strptime(m_close.group(1), "%d/%m/%Y") if m_close else None
+    closing_dt = _safe_strptime(m_close.group(1)) if m_close else None
     cache_dir = root / "_extracted_bidder"
     out: list[str] = []
     for bid_id in eval_ids:
@@ -214,7 +372,7 @@ def _check_bidder_docs(root: Path, fin_text: str, nit_text: str) -> list[str]:
             if any(k in pdf.name.lower() for k in _LC_DOC_SUBSTRS):
                 is_ded_lc, pct_num, found_udin = _extract_lc_doc_fields(pdf.name, txt)
                 if pct_num is not None and (lc_pct == "?" or is_ded_lc):
-                    lc_pct = f"{pct_num}%"
+                    lc_pct = _fmt_lc_pct(pct_num)
                 if found_udin and udin == "?":
                     udin = found_udin
                 cert_dt, raw_dt = _parse_lc_cert_date(txt, line_anchored=False)
@@ -242,10 +400,9 @@ def _check_bidder_docs(root: Path, fin_text: str, nit_text: str) -> list[str]:
                 if re.search(r"Major\s*Activity\s*\|\s*Trading|\bTrading\b", txt, re.I) and not re.search(r"Manufacturing", txt, re.I):
                     ent_type += " [Trading-only!]"
         bname, bstatus = bid_meta.get(bid_id, ("Unknown", "?"))
-        flag_str = ""
         out.append(
             f"- **{bname}** (`BidId {bid_id}`, `{bstatus}`): Local Content `{lc_pct}` (UDIN `{udin}`){lc_date_note}, "
-            f"Udyam `{ent_type}` / Gender `{gender}`{flag_str}"
+            f"Udyam `{ent_type}` / Gender `{gender}`"
         )
     return out
 
@@ -256,16 +413,27 @@ def _check_financial_tabulation(
     tech_md: str = "",
     nit_text: str = "",
     parsed_ireps: ParsedIreps | None = None,
+    docs_map: dict[str, dict[str, str]] | None = None,
+    elig_res: dict[str, Any] | None = None,
 ) -> list[str]:
     out: list[str] = []
     row_re = re.compile(
-        r"\|\s*([^|/]+?)\s*/\s*\(\s*(L\d+)\s*\)\s*/\s*\[(\d+)\][^|]*\|\s*([\d.]+)\s*\|\s*"
-        r"Basic Rate-\s*Rs\.([\d.]+),\s*Uncond\. Discount-\s*([\d.]+)%,\s*"
-        r"Packing Charges-\s*Rs\.([\d.]+),\s*Forwarding-\s*Rs\.([\d.]+)\s*"
-        r"Freight-\s*Rs\.([\d.]+),\s*GST-\s*Extra\s*([\d.]+)%\s*\|\s*([\d.]+)",
+        r"\|\s*([^|/]+?)\s*/\s*\(\s*(L\d+)\s*\)\s*/\s*\[(\d+)\][^|]*\|\s*([\d,.]+)\s*\|\s*"
+        r"Basic Rate-\s*Rs\.?([\d,.]+),\s*Uncond\. Discount-\s*([\d.]+)%,\s*"
+        r"Packing Charges-\s*Rs\.?([\d,.]+),\s*Forwarding-\s*Rs\.?([\d,.]+)\s*"
+        r"Freight-\s*Rs\.?([\d,.]+),\s*GST-\s*Extra\s*([\d.]+)%\s*\|\s*([\d,.]+)",
         re.S,
     )
-    bidder_summary: dict[str, dict] = defaultdict(lambda: {"name": "", "ranks": set(), "turs": set(), "freights": set(), "basic": None, "gst": None})
+    bidder_summary: dict[str, dict] = defaultdict(
+        lambda: {
+            "name": "",
+            "ranks": set(),
+            "turs": set(),
+            "freights": set(),
+            "basics": set(),
+            "gsts": set(),
+        }
+    )
 
     if parsed_ireps is not None and parsed_ireps.financial_quotes:
         for q in parsed_ireps.financial_quotes:
@@ -283,21 +451,29 @@ def _check_financial_tabulation(
             if q.freight is not None:
                 b["freights"].add(q.freight)
             if q.basic_rate is not None:
-                b["basic"] = q.basic_rate
+                b["basics"].add(q.basic_rate)
             if q.gst_pct is not None:
-                b["gst"] = q.gst_pct
+                b["gsts"].add(q.gst_pct)
 
     if not bidder_summary:
         for m in row_re.finditer(fin_text):
             name, rank, bid_id = m.group(1).strip(), m.group(2), m.group(3)
-            basic, freight, gst, tur = float(m.group(5)), float(m.group(9)), float(m.group(10)), float(m.group(11))
+            basic = _safe_float(m.group(5), -1.0)
+            freight = _safe_float(m.group(9), -1.0)
+            gst = _safe_float(m.group(10), -1.0)
+            tur = _safe_float(m.group(11), -1.0)
+            if tur < 0.0:
+                continue
             b = bidder_summary[bid_id]
             b["name"] = name
             b["ranks"].add(rank)
             b["turs"].add(tur)
-            b["freights"].add(freight)
-            b["basic"] = basic
-            b["gst"] = gst
+            if freight >= 0.0:
+                b["freights"].add(freight)
+            if basic >= 0.0:
+                b["basics"].add(basic)
+            if gst >= 0.0:
+                b["gsts"].add(gst)
 
     if not bidder_summary:
         grp_re = re.compile(
@@ -307,7 +483,10 @@ def _check_financial_tabulation(
         )
         for m in grp_re.finditer(fin_text):
             name, bid_id = m.group(1).strip(), m.group(2)
-            grp_val, rank = float(m.group(3).replace(",", "")), m.group(4)
+            grp_val = _safe_float(m.group(3), -1.0)
+            if grp_val < 0.0:
+                continue
+            rank = m.group(4)
             b = bidder_summary[bid_id]
             b["name"] = name
             b["ranks"].add(rank)
@@ -319,9 +498,30 @@ def _check_financial_tabulation(
     insp_info_map = _extract_inspection_info_by_bid_id(root, tech_md)
     tech_summary = _parse_tech_tab_summary(tech_md)
     mse_map = _parse_mse_ownership_map(tech_md)
-    docs_map = _extract_bidder_docs_map(root, fin_text, nit_text)
+    if docs_map is None:
+        docs_map = _extract_bidder_docs_map(root, fin_text, nit_text)
     attached_for_devs = _scan_attached_commercial_deviations(root)
     tender_prof = detect_tender_profile(root, nit_text=nit_text, fin_text=fin_text, tech_md=tech_md).get("profile", "stores_non_stock")
+
+    def _is_eligible_mse(bid_id: str) -> bool:
+        if not mse_map.get(bid_id, "").startswith("MSE"):
+            return False
+        di = docs_map.get(bid_id, {})
+        if di.get("qr_ent_type") == "Medium":
+            return False
+        if not di.get("qr_ent_type") and di.get("pdf_ent_type") == "Medium":
+            return False
+        u_txt = di.get("udyam", "")
+        if "[Trading-only!]" in u_txt or "[Trading-only!]" in di.get("qr_badge", ""):
+            return False
+        if di.get("udyam_major_activity") == "Trading" and not di.get("udyam_has_mfg"):
+            return False
+        if tender_prof != "service_works" and (
+            "[Services-only!]" in u_txt
+            or (di.get("udyam_major_activity") == "Services" and not di.get("udyam_has_mfg"))
+        ):
+            return False
+        return True
 
     approved_sorted = sorted(
         [(bid_id, info["name"], min(info["turs"])) for bid_id, info in bidder_summary.items() if uvam_status.get(bid_id) == "Approved"],
@@ -353,15 +553,16 @@ def _check_financial_tabulation(
             if approved_sorted
             else set()
         )
-        lowest_app_is_mse = mse_map.get(bench_pool[0][0], "").startswith("MSE")
-        top_app_mse_cnt = sum(1 for bid, _, _ in top_n if mse_map.get(bid, "").startswith("MSE"))
-        dev_mse_cnt = sum(1 for bid in dev_qual_bids if mse_map.get(bid, "").startswith("MSE"))
+        lowest_app_is_mse = _is_eligible_mse(bench_pool[0][0])
+        top_app_mse_cnt = sum(1 for bid, _, _ in top_n if _is_eligible_mse(bid))
+        dev_mse_cnt = sum(1 for bid in dev_qual_bids if _is_eligible_mse(bid))
         mse_satisfied = lowest_app_is_mse or (is_split and top_app_mse_cnt >= 2) or (top_app_mse_cnt >= 1 and dev_mse_cnt >= 1)
     else:
-        l_app_tur = min((min(i["turs"]) for i in bidder_summary.values()), default=0.0)
-        top_qual_bids = set(list(bidder_summary.keys())[:3])
+        sorted_all = sorted(bidder_summary.items(), key=lambda kv: min(kv[1]["turs"]))
+        l_app_tur = min(sorted_all[0][1]["turs"]) if sorted_all else 0.0
+        top_qual_bids = {bid for bid, _ in sorted_all[:3]}
         dev_qual_bids = set()
-        mse_satisfied = any(mse_map.get(b, "").startswith("MSE") for b in top_qual_bids)
+        mse_satisfied = any(_is_eligible_mse(b) for b in top_qual_bids)
 
     mse_ceiling = round(l_app_tur * 1.15, 2) if l_app_tur else 0.0
 
@@ -369,14 +570,28 @@ def _check_financial_tabulation(
         emd_decl_bids: set[str] = set()
         if tech_md and "bid security exemption declaration" in tech_md.lower():
             _after_emd = re.split(r"Bid Security Exemption Declaration", tech_md, maxsplit=1, flags=re.I)[-1]
-            _blk_emd = re.split(r"\n\s*\|\s*(?:Statutory Variation|Option Clause|Standard Governing|Special Eligibility)\b", _after_emd, maxsplit=1, flags=re.I)[0]
+            _blk_emd = re.split(
+                r"\n\s*\|\s*(?:Statutory Variation|Option Clause|Standard Governing|Special Eligibility|"
+                r"Payment Mode|Payment Terms|Deviations|Checklist|Performance Statement|"
+                r"PO to be placed|GST Jurisdictional|Industry and Ownership|Bidder's Name\s*/\s*ID|"
+                r"Make Brand|Vendor|---End Of Report)\b",
+                _after_emd,
+                maxsplit=1,
+                flags=re.I,
+            )[0]
             for _el in _blk_emd.splitlines():
                 _me = re.match(r"^\|\s*[^|\n]+?\s*\[(\d+)\]\s*\|?\s*$", _el.strip())
                 if _me:
                     emd_decl_bids.add(_me.group(1))
-        m_nit_emd = re.search(r"Earnest\s*Money\s*\(INR\)\s*\|\s*([\d,.]+)", _clean_nit_text(nit_text).replace("**", "") if nit_text else "", re.I)
+        m_nit_emd = re.search(
+            r"Earnest\s*Money\s*\(INR\)\s*\|\s*(?:Rs\.?|INR|₹)?\s*([\d,.]+)",
+            _clean_nit_text(nit_text).replace("**", "") if nit_text else "",
+            re.I,
+        )
         nit_emd_val = _parse_num(m_nit_emd.group(1)) if m_nit_emd else 0.0
-        elig_notes_by_bid = _evaluate_special_eligibility(root, nit_text, tech_md, fin_text, docs_map).get("per_bidder_notes", {})
+        if elig_res is None:
+            elig_res = _evaluate_special_eligibility(root, nit_text, tech_md, fin_text, docs_map)
+        elig_notes_by_bid = elig_res.get("per_bidder_notes", {})
 
         uvam_hdr_url = _uvam_pdf_url(root)
         uvam_hdr = f"[UVAM Status]({uvam_hdr_url})" if uvam_hdr_url else "UVAM Status"
@@ -386,7 +601,7 @@ def _check_financial_tabulation(
             "| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | ---: | ---: | ---: | ---: | :--- |",
         ])
         for bid_id, info in sorted(bidder_summary.items(), key=lambda kv: min(kv[1]["turs"])):
-            ranks_sorted = sorted(info["ranks"], key=lambda r: int(r[1:]))
+            ranks_sorted = sorted(info["ranks"], key=_rank_sort_key)
             st = uvam_status.get(bid_id, "?")
             uinfo = uvam_details.get(bid_id, {})
             ireps_vid = uinfo.get("ireps_vid", "")
@@ -445,12 +660,22 @@ def _check_financial_tabulation(
                 elif min_t <= mse_ceiling:
                     _di_band = docs_map.get(bid_id, {})
                     _u_band = _di_band.get("udyam", "")
-                    _is_trd_band = "[Trading-only!]" in _u_band
-                    _is_srv_band = tender_prof != "service_works" and (
-                        "[Services-only!]" in _u_band or (_di_band.get("udyam_major_activity") == "Services" and not _di_band.get("udyam_has_mfg"))
+                    _is_trd_band = (
+                        "[Trading-only!]" in _u_band
+                        or "[Trading-only!]" in _di_band.get("qr_badge", "")
+                        or (_di_band.get("udyam_major_activity") == "Trading" and not _di_band.get("udyam_has_mfg"))
                     )
-                    if mse_lbl.startswith("MSE") and not _is_trd_band and not _is_srv_band:
+                    _is_srv_band = tender_prof != "service_works" and (
+                        "[Services-only!]" in _u_band
+                        or (_di_band.get("udyam_major_activity") == "Services" and not _di_band.get("udyam_has_mfg"))
+                    )
+                    _is_med_band = _di_band.get("qr_ent_type") == "Medium" or (
+                        not _di_band.get("qr_ent_type") and _di_band.get("pdf_ent_type") == "Medium"
+                    )
+                    if _is_eligible_mse(bid_id):
                         band_lbl = f"Yes ({diff_pct:+.1f}%)"
+                    elif mse_lbl.startswith("MSE") and _is_med_band:
+                        band_lbl = f"No (Medium Udyam, {diff_pct:+.1f}%)"
                     elif mse_lbl.startswith("MSE") and (_is_trd_band or _is_srv_band):
                         band_lbl = f"No ({'Trading' if _is_trd_band else 'Services'} Udyam, {diff_pct:+.1f}%)"
                     else:
@@ -459,17 +684,11 @@ def _check_financial_tabulation(
                     band_lbl = f"No ({diff_pct:+.1f}%)"
             else:
                 band_lbl = "-"
-            _di_pref = docs_map.get(bid_id, {})
-            _u_pref = _di_pref.get("udyam", "")
-            _mse_udyam_ok = not (
-                "[Trading-only!]" in _u_pref
-                or (tender_prof != "service_works" and ("[Services-only!]" in _u_pref or (_di_pref.get("udyam_major_activity") == "Services" and not _di_pref.get("udyam_has_mfg"))))
-            )
             if bid_id in top_qual_bids:
                 band_lbl += " [Top-3]"
             elif bid_id in dev_qual_bids:
                 band_lbl += " [Dev-Qual]"
-            elif (not mse_satisfied) and mse_ceiling and l_app_tur < min_t <= mse_ceiling and mse_lbl.startswith("MSE") and _mse_udyam_ok:
+            elif (not mse_satisfied) and mse_ceiling and l_app_tur < min_t <= mse_ceiling and _is_eligible_mse(bid_id):
                 band_lbl += " [MSE-Pref]"
             turs = ", ".join(_fmt_rate(t) for t in sorted(info["turs"]))
             frs = ", ".join(_fmt_rate(f) for f in sorted(info["freights"]))
@@ -501,7 +720,7 @@ def _check_financial_tabulation(
                 review_notes.append(f"UVAM status changed {since_date} (after opening)")
             if insp_mismatch:
                 review_notes.append(f"Insp PIN {insp_pins[0]} ≠ UVAM Factory ({','.join(uvam_fac_pins)})")
-            ireps_lc_map: dict[str, int] = {}
+            ireps_lc_map: dict[str, float] = {}
             if tech_md:
                 lc_mode = False
                 for tline in tech_md.splitlines():
@@ -512,17 +731,19 @@ def _check_financial_tabulation(
                     if lc_mode and ts.startswith("|"):
                         m_lr = re.match(r"^\|\s*[^|]+\[(\d+)\]\s*\|\s*[^|]+?\|\s*([^|]+?)\s*\|", ts)
                         if m_lr:
-                            m_ln = re.search(r"\b(\d{1,3})\b", m_lr.group(2))
-                            if m_ln and 0 <= int(m_ln.group(1)) <= 100:
-                                ireps_lc_map[m_lr.group(1)] = int(m_ln.group(1))
+                            m_ln = re.search(r"\b(\d{1,3}(?:\.\d+)?)\b", m_lr.group(2))
+                            if m_ln:
+                                ln_val = float(m_ln.group(1))
+                                if 0.0 <= ln_val <= 100.0:
+                                    ireps_lc_map[m_lr.group(1)] = ln_val
 
-            m_lc_num = re.match(r"(\d+)", str(dinfo.get("lc_pct", "")))
-            pdf_lc_num = int(m_lc_num.group(1)) if m_lc_num else None
+            m_lc_num = re.match(r"(\d+(?:\.\d+)?)", str(dinfo.get("lc_pct", "")))
+            pdf_lc_num: float | None = float(m_lc_num.group(1)) if m_lc_num else None
             ireps_lc = ireps_lc_map.get(bid_id)
             lc_cell = dinfo["lc_pct"]
             if dinfo.get("lc_pct", "?") == "?" and not udin_url:
                 review_notes.append("No LC/MII doc")
-            elif ireps_lc is not None and pdf_lc_num is not None and ireps_lc != pdf_lc_num:
+            elif ireps_lc is not None and pdf_lc_num is not None and abs(ireps_lc - pdf_lc_num) > 0.05:
                 resolved_by_rapidocr = False
                 lc_src_pdf_str = dinfo.get("lc_src_pdf", "")
                 if lc_src_pdf_str and Path(lc_src_pdf_str).is_file():
@@ -532,16 +753,20 @@ def _check_financial_tabulation(
                         bid_id,
                     )
                     r_pct = _extract_lc_pct(r_txt, is_ded_lc=True) if r_txt else None
-                    if r_pct == ireps_lc:
+                    if r_pct is not None and abs(r_pct - ireps_lc) <= 0.05:
                         date_suffix = str(dinfo.get("lc_pct", ""))[len(m_lc_num.group(0)) :].lstrip("%") if m_lc_num else ""
                         pdf_lc_num = ireps_lc
-                        lc_cell = f"{ireps_lc}%{date_suffix}"
+                        lc_cell = f"{_fmt_lc_pct(ireps_lc)}{date_suffix}"
                         resolved_by_rapidocr = True
                 if not resolved_by_rapidocr:
-                    lc_cell = f"{ireps_lc}% (IREPS) / {dinfo['lc_pct']} (PDF OCR ⚠️)"
-                    review_notes.append(f"LC % mismatch: IREPS={ireps_lc}% vs PDF OCR={pdf_lc_num}% (verify scan)")
-            elif pdf_lc_num is not None and pdf_lc_num < 50:
-                review_notes.append(f"LC {pdf_lc_num}% (<50%)")
+                    lc_cell = f"{_fmt_lc_pct(ireps_lc)} (IREPS) / {dinfo['lc_pct']} (PDF OCR ⚠️)"
+                    review_notes.append(
+                        f"LC % mismatch: IREPS={_fmt_lc_pct(ireps_lc)} vs PDF OCR={_fmt_lc_pct(pdf_lc_num)} (verify scan)"
+                    )
+            eff_lc = pdf_lc_num if pdf_lc_num is not None else ireps_lc
+            if eff_lc is not None and eff_lc < 50.0:
+                lc_cls = "Non-Local (<20%)" if eff_lc < 20.0 else "Class-II (<50%)"
+                review_notes.append(f"LC {_fmt_lc_pct(eff_lc)} ({lc_cls})")
             if "Post-opening" in str(dinfo.get("lc_pct", "")):
                 review_notes.append("Post-opening LC cert")
             elif "Pre-publishing" in str(dinfo.get("lc_pct", "")):
@@ -563,6 +788,8 @@ def _check_financial_tabulation(
                 review_notes.append("Udyam QR not found")
             elif qr_st == "offline":
                 review_notes.append("Verify Udyam QR online")
+            elif qr_st == "cv2_missing":
+                review_notes.append("Udyam QR unchecked (cv2 missing)")
             elif qr_st == "no_qr" and udyam_url:
                 review_notes.append("Udyam PDF has no QR")
             is_trading_udyam = "[Trading-only!]" in udyam_val or "[Trading-only!]" in qr_badge or (
@@ -617,14 +844,15 @@ def _check_financial_tabulation(
 
             emd_url = dinfo.get("emd_url", "")
             emd_amt_str = dinfo.get("emd_amt", "")
-            emd_amt_val = float(emd_amt_str) if emd_amt_str else 0.0
+            emd_amt_val = _safe_float(emd_amt_str) if emd_amt_str else 0.0
             emd_ref = dinfo.get("emd_ref", "")
             emd_status = dinfo.get("emd_status", "")
             emd_online_decl = bool(dinfo.get("emd_online_declared"))
+            _is_med_udyam = qr_ent == "Medium" or (not qr_ent and pdf_ent == "Medium")
 
             if bid_id in emd_decl_bids:
                 basis_parts: list[str] = []
-                if mse_lbl.startswith("MSE") and qr_ent != "Medium" and not mse_udyam_ineligible_reason:
+                if mse_lbl.startswith("MSE") and udyam_url and not _is_med_udyam and not mse_udyam_ineligible_reason:
                     ent_tag = qr_ent if qr_ent in ("Micro", "Small") else (pdf_ent if pdf_ent in ("Micro", "Small") else "")
                     basis_parts.append(f"MSE ({ent_tag})" if ent_tag else "MSE")
                 if st == "Approved":
@@ -635,6 +863,12 @@ def _check_financial_tabulation(
                     bad_tag = "Trading Udyam" if is_trading_udyam else "Services Udyam"
                     emd_cell = f"⚠️ Decl. (Ineligible: {bad_tag})"
                     review_notes.append(f"EMD exemption invalid: {bad_tag} (not Manufacturing)")
+                elif mse_lbl.startswith("MSE") and _is_med_udyam:
+                    emd_cell = "⚠️ Decl. (Ineligible: Medium Enterprise)"
+                    review_notes.append("EMD exemption invalid: Udyam is Medium Enterprise (MSE exemption is Micro/Small only)")
+                elif mse_lbl.startswith("MSE") and not udyam_url:
+                    emd_cell = "⚠️ Decl. (Udyam PDF Missing)"
+                    review_notes.append("EMD exemption unverified: Udyam PDF missing")
                 else:
                     emd_cell = "⚠️ Decl. (Basis Unverified)"
                     review_notes.append("EMD exemption basis unverified (Non-MSE / Not Approved)")
@@ -643,7 +877,7 @@ def _check_financial_tabulation(
             elif emd_url:
                 amt_lbl = f"Rs. {emd_amt_val:,.0f}" if emd_amt_val > 0 else "Receipt"
                 ref_lbl = f" · Ref `{emd_ref}`" if emd_ref else ""
-                if emd_status and emd_status != "SUCCESS":
+                if emd_status and emd_status not in _EMD_OK_STATUSES:
                     emd_cell = f"⚠️ [Paid: {amt_lbl} ({emd_status})]({emd_url}){ref_lbl}"
                     review_notes.append(f"EMD receipt status={emd_status}")
                 else:
@@ -663,9 +897,21 @@ def _check_financial_tabulation(
                 else (("⚠️ " + review_notes[0]) if review_notes else "✅ OK")
             )
 
-            basic_cell = _fmt_rate(info["basic"]) if info["basic"] is not None else "Group Total"
+            basics_set = info["basics"]
+            if not basics_set:
+                basic_cell = "Group Total"
+            elif len(basics_set) == 1:
+                basic_cell = _fmt_rate(next(iter(basics_set)))
+            else:
+                basic_cell = ", ".join(_fmt_rate(v) for v in sorted(basics_set)) if len(basics_set) <= 2 else f"{len(basics_set)} rates"
             frs_cell = frs if frs else "—"
-            gst_cell = f"{info['gst']:.0f}%" if info["gst"] is not None else "—"
+            gsts_set = info["gsts"]
+            if not gsts_set:
+                gst_cell = "—"
+            elif len(gsts_set) == 1:
+                gst_cell = f"{next(iter(gsts_set)):.0f}%"
+            else:
+                gst_cell = ", ".join(f"{g:.0f}%" for g in sorted(gsts_set))
             out.append(
                 f"| {'/'.join(ranks_sorted)} | {uvam_cell} | {firm_cell} | `{bid_id}` | {mse_lbl} | {emd_cell} | {band_lbl} | "
                 f"{lc_cell} | {udin_cell} | {udyam_cell} | "
@@ -685,11 +931,11 @@ def _check_financial_tabulation(
             rk, bid_id = m_row.group(1), m_row.group(2)
             qty = _parse_num(m_row.group(3))
             basic = _parse_num(m_row.group(4))
-            disc = float(m_row.group(5))
+            disc = _safe_float(m_row.group(5))
             pkg = _parse_num(m_row.group(6))
             fwd = _parse_num(m_row.group(7))
             fr = _parse_num(m_row.group(8))
-            gst = float(m_row.group(9))
+            gst = _safe_float(m_row.group(9))
             tur = _parse_num(m_row.group(10))
             all_incl_v = _parse_num(m_row.group(11))
             calc_tur = (basic * (1.0 - disc / 100.0) + pkg + fwd + fr) * (1.0 + gst / 100.0)
@@ -706,25 +952,26 @@ def _check_financial_tabulation(
     # MSE 15% Price Preference Band summary (evaluated for the tender as a whole)
     if bench_pool:
         _, l_app_name, l_app_tur = bench_pool[0]
+        l_app_short = _short_firm_name(l_app_name)
         top_n = bench_pool[:3] if is_split else bench_pool[:1]
         dev_note = " (0 Approved bidders quoted; benchmarked on Lowest Eligible Developmental)" if bench_is_dev_only else ""
         whole_mse = [
-            f"{nm.split('-')[0]} [{mse_map.get(bid, 'MSE')}]"
+            f"{_short_firm_name(nm)} [{mse_map.get(bid, 'MSE')}]"
             for bid, nm, _ in top_n
-            if mse_map.get(bid, "").startswith("MSE")
+            if _is_eligible_mse(bid)
         ] + [
-            f"{bidder_summary[bid]['name'].split('-')[0]} [Dev, {mse_map.get(bid, 'MSE')}]"
+            f"{_short_firm_name(bidder_summary[bid]['name'])} [Dev, {mse_map.get(bid, 'MSE')}]"
             for bid in sorted(dev_qual_bids, key=lambda b: min(bidder_summary[b]["turs"]))
-            if mse_map.get(bid, "").startswith("MSE")
+            if _is_eligible_mse(bid)
         ]
         if mse_satisfied and is_split and not lowest_app_is_mse:
             in_band = [
-                f"{info['name'].split('-')[0]} (`Rs.{_fmt_rate(min(info['turs']))}`)"
+                f"{_short_firm_name(info['name'])} (`Rs.{_fmt_rate(min(info['turs']))}`)"
                 for bid_id, info in bidder_summary.items()
                 if uvam_status.get(bid_id) in ("Approved", "Developmental")
                 and min(info["turs"]) <= mse_ceiling
                 and min(info["turs"]) > l_app_tur
-                and mse_map.get(bid_id, "").startswith("MSE")
+                and _is_eligible_mse(bid_id)
             ]
             out.append(
                 f"- **MSE 15% Preference Band**: **Conditionally Satisfied via Split Counter-Offers**{dev_note} "
@@ -735,20 +982,20 @@ def _check_financial_tabulation(
         elif mse_satisfied:
             out.append(
                 f"- **MSE 15% Preference Band (Tender as a Whole)**: **Not Required** — Qualifying UVAM pool already satisfies 25% MSE{dev_note} "
-                f"({', '.join(whole_mse)}; benchmark `{l_app_name.split('-')[0]}` `Rs.{_fmt_rate(l_app_tur)}`)"
+                f"({', '.join(whole_mse)}; benchmark `{l_app_short}` `Rs.{_fmt_rate(l_app_tur)}`)"
             )
         else:
             in_band = [
-                f"{info['name'].split('-')[0]} (`Rs.{min(info['turs']):,.0f}`)"
+                f"{_short_firm_name(info['name'])} (`Rs.{min(info['turs']):,.0f}`)"
                 for bid_id, info in bidder_summary.items()
                 if uvam_status.get(bid_id) in ("Approved", "Developmental")
                 and min(info["turs"]) <= mse_ceiling
                 and min(info["turs"]) > l_app_tur
-                and mse_map.get(bid_id, "").startswith("MSE")
+                and _is_eligible_mse(bid_id)
             ]
             out.append(
                 f"- **MSE 15% Preference Band (Triggered — Whole-tender MSE target not met)**{dev_note} "
-                f"(vs. `{l_app_name.split('-')[0]}` `Rs.{_fmt_rate(l_app_tur)}`, ceiling `Rs.{_fmt_rate(mse_ceiling)}`): "
+                f"(vs. `{l_app_short}` `Rs.{_fmt_rate(l_app_tur)}`, ceiling `Rs.{_fmt_rate(mse_ceiling)}`): "
                 + (", ".join(in_band[:6]) if in_band else "No eligible MSE within +15%")
             )
 
@@ -757,33 +1004,41 @@ def _check_financial_tabulation(
         uvam_md_path, _ = _best_uvam_md(root)
         uvam_src_lbl = uvam_md_path.name if uvam_md_path else "UVAM Directory"
         uvam_flags: list[str] = []
+        uvam_checked_cnt = 0
+        insp_checked_cnt = 0
         for bid_id, info in bidder_summary.items():
+            short_nm = _short_firm_name(info["name"])
             uinfo = uvam_details.get(bid_id, {})
             ireps_vid = uinfo.get("ireps_vid", "")
             uvam_vid = uinfo.get("uvam_vid", "")
+            if ireps_vid or uvam_vid:
+                uvam_checked_cnt += 1
             if ireps_vid and not uvam_vid:
-                uvam_flags.append(f"{info['name'].split('-')[0]} (`{bid_id}`): IREPS ID `{ireps_vid}` not in UVAM")
+                uvam_flags.append(f"{short_nm} (`{bid_id}`): IREPS ID `{ireps_vid}` not in UVAM")
             elif ireps_vid and uvam_vid and ireps_vid != uvam_vid:
-                uvam_flags.append(f"{info['name'].split('-')[0]} (`{bid_id}`): IREPS ID `{ireps_vid}` ≠ UVAM `{uvam_vid}`")
+                uvam_flags.append(f"{short_nm} (`{bid_id}`): IREPS ID `{ireps_vid}` ≠ UVAM `{uvam_vid}`")
             if uinfo.get("changed_after_opening") == "Yes":
                 uvam_flags.append(
-                    f"{info['name'].split('-')[0]} (`{bid_id}`): UVAM status changed on `{uinfo.get('since_date')}` (post-opening)"
+                    f"{short_nm} (`{bid_id}`): UVAM status changed on `{uinfo.get('since_date')}` (post-opening)"
                 )
             uvam_fac_pins = [p for p in uinfo.get("fac_pins", "").split(",") if p]
             insp_pins = insp_info_map.get(bid_id, {}).get("pins", [])
-            if insp_pins and uvam_fac_pins and not any(p in uvam_fac_pins for p in insp_pins):
-                uvam_flags.append(
-                    f"{info['name'].split('-')[0]} (`{bid_id}`): Insp PIN `{insp_pins[0]}` ≠ UVAM Factory `{','.join(uvam_fac_pins)}`"
-                )
+            if insp_pins and uvam_fac_pins:
+                insp_checked_cnt += 1
+                if not any(p in uvam_fac_pins for p in insp_pins):
+                    uvam_flags.append(
+                        f"{short_nm} (`{bid_id}`): Insp PIN `{insp_pins[0]}` ≠ UVAM Factory `{','.join(uvam_fac_pins)}`"
+                    )
         if not uvam_flags:
             out.append(
-                f"- **UVAM Vendor ID & Factory Verification (`{uvam_src_lbl}`)**: **PASS** — All `{len(bidder_summary)}/{len(bidder_summary)}` "
-                "bidders quoted with the same Vendor ID as in UVAM, had no UVAM status change after tender opening, "
-                "and offered supply/inspection from their UVAM-approved factory address (0 deviations)."
+                f"- **UVAM Vendor ID & Factory Verification (`{uvam_src_lbl}`)**: **PASS** — "
+                f"`{uvam_checked_cnt}/{len(bidder_summary)}` bidder(s) matched Vendor ID in UVAM (no UVAM status change after tender opening), "
+                f"and `{insp_checked_cnt}/{len(bidder_summary)}` bidder(s) had declared inspection PINs verified against UVAM factory PINs (0 deviations)."
             )
         else:
             out.append(
-                f"- **UVAM Vendor ID & Factory Verification (`{uvam_src_lbl}`)**: **⚠️ {len(uvam_flags)} Deviation(s)**"
+                f"- **UVAM Vendor ID & Factory Verification (`{uvam_src_lbl}`)**: **⚠️ {len(uvam_flags)} Deviation(s)** "
+                f"(checked UVAM ID: `{uvam_checked_cnt}/{len(bidder_summary)}`, Insp PIN: `{insp_checked_cnt}/{len(bidder_summary)}`)"
                 + _format_multi_items(uvam_flags, indent="  ")
             )
 
@@ -839,7 +1094,7 @@ def _check_rdso_vendor_and_factory(root: Path, nit_text: str, tech_md: str) -> l
 
     # Parse UVAM blocks starting at each (ID- <vid>) without crossing into the next (ID- ...)
     uvam_blocks: dict[str, dict[str, str]] = {}
-    section_pos_dev = uvam_text.find("Developmental Vendors")
+    uvam_headers = _uvam_header_positions(uvam_text)
     matches = list(re.finditer(r"\(ID-\s*(\d+)\)", uvam_text))
     for idx, m in enumerate(matches):
         vid = m.group(1).strip()
@@ -853,8 +1108,8 @@ def _check_rdso_vendor_and_factory(root: Path, nit_text: str, tech_md: str) -> l
             fac_seg = fac_seg[: m_stop.start()]
         fac_addr = re.sub(r"\s+", " ", fac_seg).strip(" \t\r\n,|")
         block = re.sub(r"\s+", " ", tail).strip()
-        cat = "Developmental" if (section_pos_dev != -1 and m.start() >= section_pos_dev) else "Approved"
-        pins = re.findall(r"\b(\d{6})\b", fac_seg) or re.findall(r"\b(\d{6})\b", block)
+        cat = _uvam_category_at(uvam_headers, m.start())
+        pins = _PIN_RE.findall(fac_seg) or _PIN_RE.findall(block)
         m_rem = re.search(r"General\s*Remarks:\s*([^\n]+)", tail, re.I)
         rem = m_rem.group(1).strip() if m_rem else "none"
         uvam_blocks[vid] = {
@@ -924,7 +1179,7 @@ def _check_tech_deviations(root: Path) -> list[str]:
     out: list[str] = []
 
     # 1. Non-compliance ('No') rows
-    no_rows = [re.sub(r"\s+", " ", line).strip()[:140] for line in tech_md.splitlines() if "| no |" in line.lower()]
+    no_rows = [re.sub(r"\s+", " ", line).strip()[:140] for line in tech_md.splitlines() if _is_non_compliance_row(line)]
     out.append(f"- **Non-Compliance ('No') Rows**: `{len(no_rows)}` found" + (" **⚠️ REVIEW**" if no_rows else ""))
     for r in no_rows[:6]:
         out.append(f"  - `{r}`")
@@ -943,7 +1198,7 @@ def _check_tech_deviations(root: Path) -> list[str]:
         cur_kind = ""
         for ln in dev_block.splitlines():
             s = ln.strip()
-            m_hdr = re.match(r"^\|\s*[^|\n]+?\((\d+)\)\s*$", s)
+            m_hdr = re.match(r"^\|\s*[^|\n]+?\((\d{6,10})\)\s*$", s)
             if m_hdr:
                 cur_id = m_hdr.group(1)
                 cur_kind = ""
@@ -996,7 +1251,7 @@ def _check_tech_deviations(root: Path) -> list[str]:
         cur_pm = ""
         for ln in pm_blk.splitlines():
             s = ln.strip()
-            if "Bank Transfer" in s or "RTGS" in s or "NEFT" in s or "LC" in s:
+            if re.search(r"Bank\s+Transfer|RTGS|NEFT|\bLC\b", s):
                 cur_pm = "RTGS/NEFT" if ("RTGS" in s or "NEFT" in s) else s.strip("| ")[:20]
             m_id = re.search(r"\[(\d+)\]", s)
             if m_id and cur_pm:
@@ -1007,7 +1262,7 @@ def _check_tech_deviations(root: Path) -> list[str]:
     for m_f in re.finditer(r"^\s*\|\s*([^|\n]+?)\s*\[(\d+)\]", tech_md, re.M):
         nm, bid_id = re.sub(r"\s+", " ", m_f.group(1)).strip(), m_f.group(2)
         if not re.match(r"^\d+\s*\|", nm) and bid_id not in all_firms:
-            all_firms[bid_id] = nm.split("-")[0].strip()
+            all_firms[bid_id] = _short_firm_name(nm)
 
     dealers = [f"`{all_firms.get(b, b)}` (`{b}` -> {p})" for b, p in po_placed.items() if "dealer" in p.lower() or "agent" in p.lower()]
     if dealers:
@@ -1030,7 +1285,7 @@ def _check_tech_deviations(root: Path) -> list[str]:
         for bid_id, nm in sorted(all_firms.items(), key=lambda kv: kv[1]):
             devs = "; ".join(firm_devs.get(bid_id, [])) or "None"
             po_on = po_placed.get(bid_id, "?")
-            if "dealer" in po_on.lower():
+            if "dealer" in po_on.lower() or "agent" in po_on.lower():
                 po_on = f"⚠️ {po_on[:45]}"
             out.append(
                 f"| {nm} | `{bid_id}` | {brand_map.get(bid_id, '?')} | {pay_mode.get(bid_id, '?')} | "
@@ -1080,7 +1335,22 @@ def _decode_pdf_qr_url(pdf_path: Path, max_pages: int = 6) -> str:
         return ""
 
     det = cv2.QRCodeDetector()
-    doc = pymupdf.open(pdf_path)
+    try:
+        doc = pymupdf.open(pdf_path)
+    except Exception as exc:
+        _logger.warning("Failed to open PDF %s for QR scan: %s", pdf_path, exc)
+        return ""
+    if doc.is_encrypted and not doc.authenticate(""):
+        doc.close()
+        return ""
+
+    def _scan_image(img: Any) -> str:
+        for val in _decode_qr_candidates(img, det):
+            hit = _accept(val)
+            if hit:
+                return hit
+        return ""
+
     try:
         scan_limit = min(len(doc), 50)
         # Prioritize pages containing UDYAM / MSME / NSIC text before applying max_pages
@@ -1091,38 +1361,46 @@ def _decode_pdf_qr_url(pdf_path: Path, max_pages: int = 6) -> str:
         ]
         prio_set = set(prio_idx)
         ordered_idx = (prio_idx + [i for i in range(scan_limit) if i not in prio_set])[:max_pages]
+        seen_xrefs: set[int] = set()
 
         for page_idx in ordered_idx:
             page = doc[page_idx]
             # Pass A: Embedded images (composite 4-channel RGBA onto white)
             for im in page.get_images(full=True):
-                raw = doc.extract_image(im[0])["image"]
+                xref = im[0]
+                if xref in seen_xrefs:
+                    continue
+                seen_xrefs.add(xref)
+                img_info = doc.extract_image(xref)
+                if not img_info or not img_info.get("image"):
+                    continue
+                raw = img_info["image"]
                 arr = cv2.imdecode(np.frombuffer(raw, np.uint8), cv2.IMREAD_UNCHANGED)
                 if arr is None:
                     continue
                 if arr.ndim == 3 and arr.shape[2] == 4:
                     alpha = arr[:, :, 3:4] / 255.0
                     arr = (arr[:, :, :3] * alpha + 255.0 * (1.0 - alpha)).astype(np.uint8)
-                v = _try_decode_qr_image(arr, det)
-                if _accept(v):
-                    return v
+                hit = _scan_image(arr)
+                if hit:
+                    return hit
                 gray_im = cv2.cvtColor(arr, cv2.COLOR_BGR2GRAY) if arr.ndim == 3 else arr
                 _, otsu_im = cv2.threshold(gray_im, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
-                v = _try_decode_qr_image(otsu_im, det)
-                if _accept(v):
-                    return v
+                hit = _scan_image(otsu_im)
+                if hit:
+                    return hit
 
             # Pass B: 250 DPI page render (raw, Otsu, adaptive)
-            pix = page.get_pixmap(dpi=250)
+            pix = page.get_pixmap(dpi=250, colorspace=pymupdf.csRGB, alpha=False)
             arr = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, pix.n)
-            bgr = cv2.cvtColor(arr, cv2.COLOR_RGBA2BGR if pix.n == 4 else cv2.COLOR_RGB2BGR)
+            bgr = cv2.cvtColor(arr, cv2.COLOR_RGB2BGR)
             gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
             _, otsu = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
             adap = cv2.adaptiveThreshold(gray, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY, 31, 10)
             for img in (bgr, otsu, adap):
-                v = _try_decode_qr_image(img, det)
-                if _accept(v):
-                    return v
+                hit = _scan_image(img)
+                if hit:
+                    return hit
 
             # Pass C: Halves & 45%x45% corners (raw, Otsu, adaptive, + 2x corner upscale)
             h, w = bgr.shape[:2]
@@ -1134,14 +1412,14 @@ def _decode_pdf_qr_url(pdf_path: Path, max_pages: int = 6) -> str:
                 _, co = cv2.threshold(cg, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
                 ca = cv2.adaptiveThreshold(cg, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY, 31, 10)
                 for img in (crop, co, ca):
-                    v = _try_decode_qr_image(img, det)
-                    if _accept(v):
-                        return v
+                    hit = _scan_image(img)
+                    if hit:
+                        return hit
             for crop in corners:
                 up2 = cv2.resize(crop, (0, 0), fx=2, fy=2, interpolation=cv2.INTER_CUBIC)
-                v = _try_decode_qr_image(up2, det)
-                if _accept(v):
-                    return v
+                hit = _scan_image(up2)
+                if hit:
+                    return hit
     finally:
         doc.close()
     return first_url
@@ -1182,10 +1460,10 @@ def _extract_bidder_docs_map(
     m_close = re.search(r"Closing\s*Date/Time\s*\|?\s*(\d{2}/\d{2}/\d{4})", fin_text, re.I) or re.search(
         r"Closing\s*Date/Time[^\d]*(\d{2}/\d{2}/\d{4})", nit_text, re.I
     )
-    closing_dt = datetime.strptime(m_close.group(1), "%d/%m/%Y") if m_close else None
+    closing_dt = _safe_strptime(m_close.group(1)) if m_close else None
     plain_nit_dt = _clean_nit_text(nit_text).replace("**", "") if nit_text else ""
     m_pub = re.search(r"Publishing\s*Date\s*/\s*Time\s*\|\s*(\d{2}/\d{2}/\d{4})", plain_nit_dt, re.I)
-    pub_dt = datetime.strptime(m_pub.group(1), "%d/%m/%Y") if m_pub else None
+    pub_dt = _safe_strptime(m_pub.group(1)) if m_pub else None
     cache_dir = root / "_extracted_bidder"
     ireps_urls = _ireps_doc_url_map(root)
     tech_udyam_hints: dict[str, set[str]] = defaultdict(set)
@@ -1209,11 +1487,12 @@ def _extract_bidder_docs_map(
         bdir = bidder_dir / bid_id
         lc_pct, udin, ent_type, gender, lc_date_note = "?", "?", "?", "?", ""
         pdf_udyam_no = ""
+        lc_cands: list[dict[str, Any]] = []
         lc_src_pdf: Path | None = None
         lc_src_txt = ""
+        udyam_cands: list[dict[str, Any]] = []
         udyam_src_pdf: Path | None = None
         udyam_src_txt = ""
-        udyam_pdfs: list[tuple[Path, str]] = []
         udyam_major_activity = ""
         udyam_has_mfg = False
         emd_src_pdf: Path | None = None
@@ -1258,7 +1537,7 @@ def _extract_bidder_docs_map(
                     and (re.search(r"Transaction\s+Amount|IREPS\s+Ref", txt, re.I) or "receipt" in fn_emd_low)
                 )
                 if is_emd_rcpt:
-                    m_amt = re.search(r"Transaction\s+Amount\s*[:|\s]+([\d,]+(?:\.\d+)?)", txt, re.I)
+                    m_amt = re.search(r"Transaction\s+Amount\s*[:|\s]+(?:Rs\.?|INR|₹)?\s*([\d,]+(?:\.\d+)?)", txt, re.I)
                     cand_amt = _parse_num(m_amt.group(1)) if m_amt else 0.0
                     m_ref = re.search(r"IREPS\s+Ref\.?\s*No\.?\s*[:|\s]+([A-Z0-9]+)", txt, re.I)
                     cand_ref = m_ref.group(1).strip() if m_ref else ""
@@ -1266,50 +1545,46 @@ def _extract_bidder_docs_map(
                     cand_bnk = m_bnk.group(1).strip() if m_bnk else ""
                     m_sts = re.search(r"Transaction\s+Status\s*[:|\s]+([A-Z]+)", txt, re.I)
                     cand_sts = m_sts.group(1).strip().upper() if m_sts else ""
-                    has_url = (bid_id, pdf.name) in ireps_urls
-                    if emd_src_pdf is None or (cand_amt > 0 and emd_amt <= 0) or (has_url and (bid_id, emd_src_pdf.name) not in ireps_urls):
+                    cand_ok = cand_sts in _EMD_OK_STATUSES
+                    cur_ok = emd_status in _EMD_OK_STATUSES
+                    cand_has_url = (bid_id, pdf.name) in ireps_urls
+                    cur_has_url = emd_src_pdf is not None and (bid_id, emd_src_pdf.name) in ireps_urls
+                    cand_rank = (1 if cand_ok else 0, 1 if cand_amt > 0 else 0, 1 if cand_has_url else 0)
+                    cur_rank = (1 if cur_ok else 0, 1 if emd_amt > 0 else 0, 1 if cur_has_url else 0)
+                    if emd_src_pdf is None or cand_rank > cur_rank:
                         emd_src_pdf = pdf
-                        if cand_amt > 0:
-                            emd_amt = cand_amt
-                        if cand_ref:
-                            emd_ref = cand_ref
-                        if cand_bnk:
-                            emd_bank_id = cand_bnk
-                        if cand_sts:
-                            emd_status = cand_sts
+                        emd_amt = cand_amt
+                        emd_ref = cand_ref
+                        emd_bank_id = cand_bnk
+                        emd_status = cand_sts
             if any(k in pdf.name.lower() for k in _LC_DOC_SUBSTRS):
                 is_ded_lc, pct_num, found_udin = _extract_lc_doc_fields(pdf.name, txt)
-                m_pct = pct_num is not None
-                if pct_num is not None and (lc_pct == "?" or is_ded_lc):
-                    lc_pct = f"{pct_num}%"
-                if found_udin and udin == "?":
-                    udin = found_udin
-                    lc_src_pdf = pdf
-                    lc_src_txt = txt
-                    lc_date_note = ""
-                elif lc_src_pdf is None and (
-                    m_pct
-                    or any(k in pdf.name.lower() for k in ("local", "makeinindia", "self_decla", "delcer", "udin"))
-                ):
-                    lc_src_pdf = pdf
-                    lc_src_txt = txt
-                if pdf == lc_src_pdf and (closing_dt or pub_dt):
+                has_lc_txt = bool(re.search(r"local\s+content|make\s+in\s+india|\bmii\b", txt, re.I))
+                date_note = ""
+                if closing_dt or pub_dt:
                     cert_dt, raw_dt = _parse_lc_cert_date(txt, line_anchored=True)
                     if cert_dt is not None:
                         if closing_dt and cert_dt > closing_dt:
-                            lc_date_note = f" ⚠️ Post-opening `{raw_dt}`"
+                            date_note = f" ⚠️ Post-opening `{raw_dt}`"
                         elif pub_dt and cert_dt < pub_dt:
-                            lc_date_note = f" ⚠️ Pre-publishing `{raw_dt}`"
+                            date_note = f" ⚠️ Pre-publishing `{raw_dt}`"
+                lc_cands.append({
+                    "pdf": pdf,
+                    "txt": txt,
+                    "is_ded_lc": is_ded_lc,
+                    "has_lc_txt": has_lc_txt,
+                    "pct_num": pct_num,
+                    "udin": found_udin or "",
+                    "date_note": date_note,
+                    "is_lc_name": any(k in pdf.name.lower() for k in ("local", "makeinindia", "self_decla", "delcer", "udin")),
+                })
             if is_ind_hint or any(k in pdf.name.lower() for k in ("udyam", "uddam", "msme", "nsic")):
                 fn_low = pdf.name.lower()
-                if any(bad in fn_low for bad in ("partnership", "power", "balancesheet")):
+                if re.search(r"partnership|power[\s_-]*of[\s_-]*attorney|\bpoa\b|balance[\s_-]*sheet", fn_low):
                     continue
                 is_explicit_udyam = any(k in fn_low for k in ("udyam", "uddam"))
                 if not is_explicit_udyam and not re.search(r"UDYAM-|Udyam\s+Registration|NSIC|\b(?:Micro|Small)\b", txt, re.I):
                     continue
-                udyam_pdfs.append((pdf, txt))
-                if udyam_src_pdf is None:
-                    udyam_src_pdf, udyam_src_txt = pdf, txt
                 txt_no_hdr = re.sub(
                     r"(?:Ministry\s+of\s+)?(?:MICRO|WOCRO)[,\s]+SMALL\s+(?:and|&|4)\s+MEDIUM\s+ENTERPRISES",
                     " ",
@@ -1320,28 +1595,62 @@ def _extract_bidder_docs_map(
                     re.search(r"Type\s+of\s+Enterprise\s*\|?\s*(MICRO|SMALL|MEDIUM)\b", txt_no_hdr, re.I)
                     or re.search(r"\b(MICRO|SMALL|MEDIUM)\b", txt_no_hdr, re.I)
                 )
-                if m_ent:
-                    ent_type = m_ent.group(1).title()
-                    udyam_src_pdf, udyam_src_txt = pdf, txt
+                c_ent_short = m_ent.group(1).title() if m_ent else ""
                 m_gen = re.search(r"Gender\s*\|\s*(Male|Female)", txt, re.I) or re.search(r"Gender\s+(Male|Female)", txt, re.I)
-                if m_gen:
-                    gender = m_gen.group(1).title()
+                c_gender = m_gen.group(1).title() if m_gen else ""
                 m_udyam = re.search(r"(UDYAM-[A-Z]{2}-\d{2}-\d{7})", txt, re.I)
-                if m_udyam:
-                    pdf_udyam_no = m_udyam.group(1).upper()
-                    ent_type = f"{ent_type} ({pdf_udyam_no})"
-                    udyam_src_pdf, udyam_src_txt = pdf, txt
+                c_udyam_no = m_udyam.group(1).upper() if m_udyam else ""
                 m_act = re.search(r"Major\s*Activity\s*[:|\s]+(Manufacturing|Services|Trading)\b", txt, re.I)
-                if m_act:
-                    udyam_major_activity = m_act.group(1).title()
-                if re.search(r"\bManufacturing\b", txt, re.I):
-                    udyam_has_mfg = True
-                if (udyam_major_activity == "Trading" or re.search(r"Major\s*Activity\s*\|\s*Trading|\bTrading\b", txt, re.I)) and not udyam_has_mfg:
-                    if "[Trading-only!]" not in ent_type:
-                        ent_type += " [Trading-only!]"
-                elif (udyam_major_activity == "Services" or re.search(r"Activity\s*[:|\s]+Services\b", txt, re.I)) and not udyam_has_mfg:
-                    if "[Services-only!]" not in ent_type:
-                        ent_type += " [Services-only!]"
+                c_act = m_act.group(1).title() if m_act else ""
+                c_has_mfg = bool(re.search(r"\bManufacturing\b", txt, re.I))
+                c_is_trd_only = (
+                    c_act == "Trading" or bool(re.search(r"Major\s*Activity\s*\|\s*Trading|\bTrading\b", txt, re.I))
+                ) and not c_has_mfg
+                c_is_srv_only = (
+                    c_act == "Services" or bool(re.search(r"Activity\s*[:|\s]+Services\b", txt, re.I))
+                ) and not c_has_mfg
+                udyam_cands.append({
+                    "pdf": pdf,
+                    "txt": txt,
+                    "is_explicit_udyam": is_explicit_udyam,
+                    "ent_short": c_ent_short,
+                    "pdf_udyam_no": c_udyam_no,
+                    "gender": c_gender,
+                    "major_activity": c_act,
+                    "has_mfg": c_has_mfg,
+                    "is_trading_only": c_is_trd_only,
+                    "is_services_only": c_is_srv_only,
+                })
+
+        if lc_cands:
+            def _lc_rank(c: dict[str, Any]) -> tuple[int, int, int, int, int]:
+                return (
+                    1 if c["is_ded_lc"] else 0,
+                    1 if c["has_lc_txt"] else 0,
+                    1 if c["pct_num"] is not None else 0,
+                    1 if c["udin"] else 0,
+                    1 if c["is_lc_name"] else 0,
+                )
+
+            best_lc = max(lc_cands, key=_lc_rank)
+            if best_lc["pct_num"] is not None or best_lc["udin"] or best_lc["has_lc_txt"] or best_lc["is_lc_name"]:
+                lc_src_pdf = best_lc["pdf"]
+                lc_src_txt = best_lc["txt"]
+                lc_date_note = best_lc["date_note"]
+            if best_lc["pct_num"] is not None:
+                lc_pct = _fmt_lc_pct(best_lc["pct_num"])
+            else:
+                pct_cands = [c for c in lc_cands if c["pct_num"] is not None]
+                if pct_cands:
+                    best_pct = max(pct_cands, key=_lc_rank)
+                    lc_pct = _fmt_lc_pct(best_pct["pct_num"])
+            if best_lc["udin"]:
+                udin = best_lc["udin"]
+            else:
+                udin_cands = [c for c in lc_cands if c["udin"]]
+                if udin_cands:
+                    best_udin = max(udin_cands, key=_lc_rank)
+                    udin = best_udin["udin"]
 
         if lc_src_pdf is None:
             for pdf in sorted(bdir.glob("*.pdf")):
@@ -1360,27 +1669,46 @@ def _extract_bidder_docs_map(
                     lc_src_txt = txt_fb
                     if fb_udin and udin == "?":
                         udin = fb_udin
-                    m_pct_fb = re.search(r"local\s+content[^\d\n]{0,50}(\d{2,3}(?:\.\d+)?)\s*%?", txt_fb, re.I)
-                    if m_pct_fb and lc_pct == "?":
-                        pct_n = round(float(m_pct_fb.group(1)))
-                        if 0 <= pct_n <= 100:
-                            lc_pct = f"{pct_n}%"
+                    if lc_pct == "?":
+                        pct_n = _extract_lc_pct(txt_fb, is_ded_lc=False)
+                        if pct_n is not None:
+                            lc_pct = _fmt_lc_pct(pct_n)
                     break
 
-        qr_rank = {"verified": 4, "mismatch": 4, "offline": 3, "not_found": 3, "non_official": 2, "no_qr": 1}
+        qr_rank = {"verified": 4, "mismatch": 4, "offline": 3, "not_found": 3, "non_official": 2, "no_qr": 1, "cv2_missing": 0}
         qr_res: dict[str, str] = {}
+        best_u: dict[str, Any] | None = None
         ordered_udyam = sorted(
-            udyam_pdfs,
-            key=lambda item: (0 if any(k in item[0].name.lower() for k in ("udyam", "uddam")) else 1, item[0].name.lower()),
+            udyam_cands,
+            key=lambda c: (
+                0 if c["is_explicit_udyam"] else 1,
+                0 if c["pdf_udyam_no"] else 1,
+                c["pdf"].name.lower(),
+            ),
         )
-        for updf, utxt in ordered_udyam:
-            cand_qr = _verify_udyam_qr_cached(updf, cache_dir, bid_id, pdf_udyam_no=pdf_udyam_no)
+        for uc in ordered_udyam:
+            cand_qr = _verify_udyam_qr_cached(uc["pdf"], cache_dir, bid_id, pdf_udyam_no=uc["pdf_udyam_no"])
             cst = cand_qr.get("status", "no_qr")
-            if not qr_res or qr_rank.get(cst, 0) > qr_rank.get(qr_res.get("status", "no_qr"), 0):
+            if best_u is None or qr_rank.get(cst, 0) > qr_rank.get(qr_res.get("status", "no_qr"), -1):
                 qr_res = cand_qr
-                udyam_src_pdf, udyam_src_txt = updf, utxt
+                best_u = uc
             if cst in ("verified", "mismatch"):
                 break
+
+        if best_u is not None:
+            udyam_src_pdf = best_u["pdf"]
+            udyam_src_txt = best_u["txt"]
+            ent_type = best_u["ent_short"] or "?"
+            pdf_udyam_no = best_u["pdf_udyam_no"]
+            if pdf_udyam_no:
+                ent_type = f"{ent_type} ({pdf_udyam_no})"
+            gender = best_u["gender"] or "?"
+            udyam_major_activity = best_u["major_activity"]
+            udyam_has_mfg = best_u["has_mfg"]
+            if best_u["is_trading_only"] and "[Trading-only!]" not in ent_type:
+                ent_type += " [Trading-only!]"
+            elif best_u["is_services_only"] and "[Services-only!]" not in ent_type:
+                ent_type += " [Services-only!]"
 
         qr_status = qr_res.get("status", "")
         qr_url = qr_res.get("qr_url", "")
@@ -1392,12 +1720,19 @@ def _extract_bidder_docs_map(
                 qr_stat_parts.append(qr_res["udyam_no"])
             if qr_res.get("gender"):
                 qr_stat_parts.append(f"/ {qr_res['gender']}")
-            if (
-                qr_res.get("major_activity")
-                and "trading" in qr_res["major_activity"].lower()
-                and "manufacturing" not in qr_res["major_activity"].lower()
-            ):
-                qr_stat_parts.append("[Trading-only!]")
+            live_act_low = qr_res.get("major_activity", "").lower()
+            if live_act_low and "manufacturing" not in live_act_low:
+                if "trading" in live_act_low:
+                    qr_stat_parts.append("[Trading-only!]")
+                    udyam_major_activity = "Trading"
+                    udyam_has_mfg = False
+                elif "services" in live_act_low:
+                    qr_stat_parts.append("[Services-only!]")
+                    udyam_major_activity = "Services"
+                    udyam_has_mfg = False
+            elif live_act_low and "manufacturing" in live_act_low:
+                udyam_major_activity = "Manufacturing"
+                udyam_has_mfg = True
         qr_stat_lbl = " ".join(qr_stat_parts)
 
         bname = bid_names.get(bid_id, "")
@@ -1416,6 +1751,8 @@ def _extract_bidder_docs_map(
             qr_badge = f"[QR: Unverified offline]({qr_url})"
         elif qr_status == "not_found":
             qr_badge = f"[QR ⚠️: Record not found]({qr_url})"
+        elif qr_status == "cv2_missing" and udyam_src_pdf is not None:
+            qr_badge = "QR: Unchecked (cv2 missing)"
         elif qr_status == "no_qr" and udyam_src_pdf is not None:
             qr_badge = "QR: None"
 
@@ -1429,7 +1766,7 @@ def _extract_bidder_docs_map(
         lc_name_badge = ""
         if bname and lc_src_pdf is not None:
             lc_clean = _IREPS_SIG_RE.sub("", re.sub(r"<!--.*?-->", "", lc_src_txt)).strip()
-            if lc_clean:
+            if len(lc_clean) >= 80:
                 lc_name_badge = "✅" if _firm_name_matches(bname, lc_clean) else "⚠️ Name?"
 
         udin_url = ireps_urls.get((bid_id, lc_src_pdf.name), "") if lc_src_pdf else ""
@@ -1499,9 +1836,9 @@ def _extract_inspection_info_by_bid_id(root: Path, tech_md: str) -> dict[str, di
             and ("inspection" in low or "at our works" in low or "ex-works" in low)
             and "95% payment" not in low
         ):
-            pins = re.findall(r"\b(\d{6})\b", line)
+            pins = _PIN_RE.findall(line)
             cells = [re.sub(r"\s+", " ", c).strip() for c in line.split("|") if c.strip()]
-            pin_cells = [c for c in cells if re.search(r"\b\d{6}\b", c)]
+            pin_cells = [c for c in cells if _PIN_RE.search(c)]
             best_addr = max(pin_cells, key=len) if pin_cells else ""
             if best_addr:
                 best_addr = re.sub(r"^(?:INSPECTION\s+ADDRESS|Place\s+of\s+Inspection)\s*[:-]*\s*", "", best_addr, flags=re.I)
@@ -1512,7 +1849,7 @@ def _extract_inspection_info_by_bid_id(root: Path, tech_md: str) -> dict[str, di
     cache_dir = root / "_extracted_bidder"
     if bidder_dir.is_dir():
         for bdir in sorted(bidder_dir.iterdir()):
-            if not bdir.is_dir():
+            if not bdir.is_dir() or not bdir.name.isdigit():
                 continue
             bid_id = bdir.name
             for pdf in sorted(bdir.glob("*.pdf")):
@@ -1532,15 +1869,15 @@ def _extract_inspection_info_by_bid_id(root: Path, tech_md: str) -> dict[str, di
                     ]
                     body = "\n".join(body_lines)
                     m_blk = re.search(
-                        r"(?:PLACE\s+OF\s+INSPECTION[^:]{0,80}:|at\s+our\s+Works)\s*(.{10,220}?\b\d{6}\b[^\n]*)",
+                        r"(?:PLACE\s+OF\s+INSPECTION[^:]{0,80}:|at\s+our\s+Works)\s*(.{10,220}?\b[1-8]\d{5}\b[^\n]*)",
                         body,
                         re.I | re.S,
                     )
                     if m_blk:
                         snippet = re.sub(r"\s+", " ", m_blk.group(1)).strip(" ,:-")
-                        _add(bid_id, re.findall(r"\b(\d{6})\b", snippet), snippet)
+                        _add(bid_id, _PIN_RE.findall(snippet), snippet)
                     else:
-                        _add(bid_id, re.findall(r"\b(\d{6})\b", body))
+                        _add(bid_id, _PIN_RE.findall(body))
     return dict(info_by_bid)
 
 
@@ -1608,7 +1945,7 @@ def _parse_tech_tab_summary(tech_md: str) -> dict[str, Any]:
     if not tech_md:
         return empty
 
-    no_rows = [re.sub(r"\s+", " ", line).strip()[:140] for line in tech_md.splitlines() if "| no |" in line.lower()]
+    no_rows = [re.sub(r"\s+", " ", line).strip()[:140] for line in tech_md.splitlines() if _is_non_compliance_row(line)]
 
     firm_devs: dict[str, list[str]] = defaultdict(list)
     dev_idx = tech_md.find("| Deviations")
@@ -1623,7 +1960,7 @@ def _parse_tech_tab_summary(tech_md: str) -> dict[str, Any]:
         cur_kind = ""
         for ln in dev_block.splitlines():
             s = ln.strip()
-            m_hdr = re.match(r"^\|\s*[^|\n]+?\((\d+)\)\s*$", s)
+            m_hdr = re.match(r"^\|\s*[^|\n]+?\((\d{6,10})\)\s*$", s)
             if m_hdr:
                 cur_id = m_hdr.group(1)
                 cur_kind = ""
@@ -1675,7 +2012,7 @@ def _parse_tech_tab_summary(tech_md: str) -> dict[str, Any]:
         cur_pm = ""
         for ln in pm_blk.splitlines():
             s = ln.strip()
-            if "Bank Transfer" in s or "RTGS" in s or "NEFT" in s or "LC" in s:
+            if re.search(r"Bank\s+Transfer|RTGS|NEFT|\bLC\b", s):
                 cur_pm = "RTGS/NEFT" if ("RTGS" in s or "NEFT" in s) else s.strip("| ")[:20]
             m_id = re.search(r"\[(\d+)\]", s)
             if m_id and cur_pm:
@@ -1685,7 +2022,7 @@ def _parse_tech_tab_summary(tech_md: str) -> dict[str, Any]:
     for m_f in re.finditer(r"^\s*\|\s*([^|\n]+?)\s*\[(\d+)\]", tech_md, re.M):
         nm, bid_id = re.sub(r"\s+", " ", m_f.group(1)).strip(), m_f.group(2)
         if not re.match(r"^\d+\s*\|", nm) and bid_id not in all_firms:
-            all_firms[bid_id] = nm.split("-")[0].strip()
+            all_firms[bid_id] = _short_firm_name(nm)
 
     return {
         "no_rows": no_rows,
@@ -1715,25 +2052,23 @@ def _resolve_uvam_details_by_bid_id(root: Path, fin_text: str, nit_text: str = "
     m_close = re.search(r"Closing\s*Date/Time\s*\|?\s*(\d{2}/\d{2}/\d{4})", fin_text, re.I) or re.search(
         r"Closing\s*Date/Time[^\d]*(\d{2}/\d{2}/\d{4})", nit_text, re.I
     )
-    closing_dt = datetime.strptime(m_close.group(1), "%d/%m/%Y") if m_close else None
-    dev_pos = uvam_text.find("Developmental Vendors")
+    closing_dt = _safe_strptime(m_close.group(1)) if m_close else None
+    uvam_headers = _uvam_header_positions(uvam_text)
     vid_info: dict[str, dict[str, str]] = {}
     uvam_entries: list[tuple[str, dict[str, str], str]] = []
     matches = list(re.finditer(r"\(ID-\s*(\d+)\)", uvam_text))
     for idx, m in enumerate(matches):
         uid = m.group(1).strip()
-        cat = "Developmental" if (dev_pos != -1 and m.start() >= dev_pos) else "Approved"
+        cat = _uvam_category_at(uvam_headers, m.start())
         next_start = matches[idx + 1].start() if idx + 1 < len(matches) else len(uvam_text)
         blk = uvam_text[m.end() : min(next_start, m.end() + 900)]
         m_dt = re.search(r"Current\s+status\s+since\s*-\s*(?:before\s+)?(\d{2}/\d{2}/\d{4})", blk, re.I)
         since_date = m_dt.group(1) if m_dt else ""
         changed_after = ""
         if since_date and closing_dt:
-            try:
-                since_dt = datetime.strptime(since_date, "%d/%m/%Y")
+            since_dt = _safe_strptime(since_date)
+            if since_dt is not None:
                 changed_after = "Yes" if since_dt > closing_dt else "No"
-            except ValueError:
-                pass
         m_regd = re.search(r"Regd\s*Add\.[^\n]+", blk, re.I)
         if m_regd and m_dt:
             fac_seg = blk[m_regd.end() : m_dt.start()]
@@ -1744,9 +2079,9 @@ def _resolve_uvam_details_by_bid_id(root: Path, fin_text: str, nit_text: str = "
         m_stop = re.search(r"(?:Current\s+status\s+since|Capacity\s*\(PA\)|Remarks\s*:|Last\s+Quality\s+Audit|View\s+BoM|M/s\s+)", fac_seg, re.I)
         if m_stop:
             fac_seg = fac_seg[: m_stop.start()]
-        fac_pins = list(dict.fromkeys(re.findall(r"\b(\d{6})\b", fac_seg)))
+        fac_pins = list(dict.fromkeys(_PIN_RE.findall(fac_seg)))
         if not fac_pins:
-            fac_pins = list(dict.fromkeys(re.findall(r"\b(\d{6})\b", blk)))
+            fac_pins = list(dict.fromkeys(_PIN_RE.findall(blk)))
         fac_addr = re.sub(r"\s+", " ", fac_seg).strip(" \t\r\n,|")
         entry = {
             "status": cat,
@@ -1756,7 +2091,8 @@ def _resolve_uvam_details_by_bid_id(root: Path, fin_text: str, nit_text: str = "
             "fac_addr": fac_addr,
         }
         vid_info[uid] = entry
-        ctx_start = max(0, m.start() - 180)
+        prev_end = matches[idx - 1].end() if idx > 0 else 0
+        ctx_start = max(prev_end, m.start() - 180)
         uvam_entries.append((uid, entry, uvam_text[ctx_start : m.end()]))
 
     bid_id_by_name: dict[str, str] = {}
@@ -1832,7 +2168,7 @@ def _scan_attached_commercial_deviations(root: Path) -> dict[str, list[tuple[str
             re.I,
         ),
         "inspection": re.compile(
-            r"\b(self[\s-]*inspection|waive\s+tpi|no\s+third\s+party\s+inspection|inspection\s+by\s+rites)\b",
+            r"\b(self[\s-]*inspection|waive\s+tpi|no\s+third\s+party\s+inspection)\b",
             re.I,
         ),
         "warranty": re.compile(
@@ -1843,26 +2179,10 @@ def _scan_attached_commercial_deviations(root: Path) -> dict[str, list[tuple[str
 
     cache_dir = root / "_extracted_bidder"
     ireps_urls = _ireps_doc_url_map(root)
-    tech_udyam_hints: dict[str, set[str]] = defaultdict(set)
-    tech_md_txt = _read(root / "ireps_tech_tabulation.md")
-    if "Bidder's Name / ID" in tech_md_txt:
-        ind_blk = re.split(
-            r"\n\s*\|\s*(?:---End Of Report|Vendor|Bidder's Name\s*\|\s*Complied)\b",
-            tech_md_txt.split("Bidder's Name / ID", 1)[1],
-            maxsplit=1,
-        )[0]
-        cur_b = ""
-        for ln in ind_blk.splitlines():
-            mb = re.search(r"\[(\d+)\]", ln)
-            if mb:
-                cur_b = mb.group(1)
-            if cur_b:
-                for pfn in re.findall(r"([A-Za-z0-9_.-]+\.pdf)", ln, re.I):
-                    tech_udyam_hints[cur_b].add(Path(pfn).stem.lower()[:18])
     out: dict[str, list[tuple[str, str, str, int, str]]] = {}
 
     for bdir in sorted(bdocs_dir.iterdir()):
-        if not bdir.is_dir():
+        if not bdir.is_dir() or not bdir.name.isdigit():
             continue
         bid_id = bdir.name
         hits: list[tuple[str, str, str, int, str]] = []
@@ -1877,12 +2197,13 @@ def _scan_attached_commercial_deviations(root: Path) -> dict[str, list[tuple[str
             )
             pg = 1
             for line in txt.splitlines():
-                m_pg = re.match(r"<!--\s*Page\s+(\d+)\s*-->", line)
+                m_pg = re.match(r"<!--\s*Page\s+(\d+)\s*-->", line.lstrip())
                 if m_pg:
                     pg = int(m_pg.group(1))
                     continue
                 low = line.lower()
-                if "no deviation" in low or "as per tender" in low or "not ex-works" in low:
+                has_exception = bool(re.search(r"\b(except|but|however|instead|extra)\b", low))
+                if (("no deviation" in low or "as per tender" in low) and not has_exception) or "not ex-works" in low:
                     continue
                 for cat, pat in cat_pats.items():
                     if pat.search(line):
@@ -1894,10 +2215,19 @@ def _scan_attached_commercial_deviations(root: Path) -> dict[str, list[tuple[str
     return out
 
 
-def _try_decode_qr_image(img: Any, det: Any) -> str:
-    """Try zxingcpp (if installed) then OpenCV QRCodeDetector on an image."""
+def _try_decode_qr_images(img: Any, det: Any) -> list[str]:
+    """Return all unique decoded QR strings from an image using zxingcpp then OpenCV."""
     if img is None:
-        return ""
+        return []
+    found: list[str] = []
+    seen: set[str] = set()
+
+    def _add(val: str) -> None:
+        s = val.strip() if val else ""
+        if s and s not in seen:
+            seen.add(s)
+            found.append(s)
+
     try:
         import zxingcpp  # type: ignore
 
@@ -1911,25 +2241,53 @@ def _try_decode_qr_image(img: Any, det: Any) -> str:
                 binarizer=b,
             )
             for r in res:
-                if r.text and r.text.strip():
-                    return r.text.strip()
+                if r.text:
+                    _add(r.text)
     except (ImportError, RuntimeError, ValueError, TypeError) as exc:
         _logger.debug("zxingcpp QR decode failed: %s", exc)
+
+    cv2_errs: tuple[type[BaseException], ...] = (RuntimeError, ValueError, TypeError)
+    try:
+        import cv2
+
+        cv2_errs = (cv2.error, RuntimeError, ValueError, TypeError)
+    except ImportError:
+        pass
+
     try:
         val, _, _ = det.detectAndDecode(img)
-        if val and val.strip():
-            return val.strip()
-    except (ImportError, RuntimeError, ValueError, TypeError) as exc:
-        _logger.debug("zxingcpp QR decode failed: %s", exc)
+        if val:
+            _add(val)
+    except cv2_errs as exc:
+        _logger.debug("OpenCV detectAndDecode QR failed: %s", exc)
     try:
         ok, vals, _, _ = det.detectAndDecodeMulti(img)
         if ok:
             for v in vals:
-                if v and v.strip():
-                    return v.strip()
-    except (ImportError, RuntimeError, ValueError, TypeError) as exc:
-        _logger.debug("zxingcpp QR decode failed: %s", exc)
-    return ""
+                if v:
+                    _add(v)
+    except cv2_errs as exc:
+        _logger.debug("OpenCV detectAndDecodeMulti QR failed: %s", exc)
+    return found
+
+
+def _try_decode_qr_image(img: Any, det: Any) -> str:
+    """Try zxingcpp (if installed) then OpenCV QRCodeDetector on an image."""
+    vals = _try_decode_qr_images(img, det)
+    return vals[0] if vals else ""
+
+
+_DEFAULT_TRY_DECODE_QR_IMAGE = _try_decode_qr_image
+
+
+def _decode_qr_candidates(img: Any, det: Any) -> list[str]:
+    """Decode all QR strings from an image, honoring monkeypatches on _try_decode_qr_image."""
+    if _try_decode_qr_image is _DEFAULT_TRY_DECODE_QR_IMAGE:
+        return _try_decode_qr_images(img, det)
+    val = _try_decode_qr_image(img, det)
+    if isinstance(val, (list, tuple)):
+        return [str(v).strip() for v in val if v and str(v).strip()]
+    return [val.strip()] if isinstance(val, str) and val.strip() else []
 
 
 def _uvam_pdf_url(root: Path) -> str:
@@ -1940,9 +2298,11 @@ def _uvam_pdf_url(root: Path) -> str:
     if uvam_md_path.name.startswith("uvam_directory_"):
         pdf_cand = root / f"{uvam_md_path.stem}.pdf"
         if pdf_cand.is_file():
-            return pdf_cand.name
+            return pdf_cand.resolve().as_uri()
         html_cand = root / f"{uvam_md_path.stem}.html"
-        return html_cand.name if html_cand.is_file() else uvam_md_path.name
+        if html_cand.is_file():
+            return html_cand.resolve().as_uri()
+        return uvam_md_path.resolve().as_uri()
     if "_" not in uvam_md_path.stem:
         return ""
     src_bid, src_stem = uvam_md_path.stem.split("_", 1)
@@ -1963,13 +2323,36 @@ def _verify_udyam_qr_cached(
     """Decode Udyam QR code, enforce official udyamregistration.gov.in host, and verify live."""
     cache_dir.mkdir(parents=True, exist_ok=True)
     qcache = cache_dir / f"{bid_id}_{pdf_path.stem}.qr.json"
+    try:
+        st_info = pdf_path.stat()
+        pdf_meta: dict[str, Any] = {"pdf_mtime_ns": st_info.st_mtime_ns, "pdf_size": st_info.st_size}
+    except OSError:
+        pdf_meta = {}
+
     if qcache.is_file():
         try:
             data = json.loads(qcache.read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                raise ValueError("QR cache root is not a JSON object")
+            meta_matches = True
+            if pdf_meta and ("pdf_mtime_ns" in data or "pdf_size" in data):
+                meta_matches = (
+                    data.get("pdf_mtime_ns") == pdf_meta["pdf_mtime_ns"]
+                    and data.get("pdf_size") == pdf_meta["pdf_size"]
+                )
             st = data.get("status")
             qr_cached_url = str(data.get("qr_url", "")).strip().lower()
-            if (
-                st in ("verified", "mismatch", "not_found")
+            not_found_fresh = False
+            if st == "not_found":
+                cached_at = data.get("cached_at")
+                if cached_at is not None:
+                    try:
+                        not_found_fresh = (time.time() - float(cached_at)) < _NOT_FOUND_TTL_SECS
+                    except (TypeError, ValueError):
+                        not_found_fresh = False
+            if meta_matches and (
+                st in ("verified", "mismatch")
+                or (st == "not_found" and not_found_fresh)
                 or (st == "non_official" and qr_cached_url.startswith(("http://", "https://")))
                 or (st == "no_qr" and data.get("decoder_v") == 2)
             ):
@@ -1985,19 +2368,15 @@ def _verify_udyam_qr_cached(
     if qr_url == "__CV2_MISSING__":
         return {"status": "cv2_missing", "qr_url": ""}
     if not qr_url:
-        res = {"status": "no_qr", "qr_url": "", "decoder_v": 2}
-        qcache.write_text(json.dumps(res), encoding="utf-8")
+        res = {"status": "no_qr", "qr_url": "", "decoder_v": 2, **pdf_meta}
+        _write_json_atomic(qcache, res)
         return res
 
     parsed = urlparse(qr_url)
-    host = (parsed.hostname or "").lower()
-    if (
-        parsed.scheme.lower() != "https"
-        or host not in _OFFICIAL_UDYAM_HOSTS
-        or not parsed.path.lower().startswith("/verifyudyambarcode.aspx")
-    ):
-        res = {"status": "non_official", "host": host or parsed.scheme or "unknown", "qr_url": qr_url}
-        qcache.write_text(json.dumps(res), encoding="utf-8")
+    ok_url, bad_host = _validate_official_udyam_url(qr_url)
+    if not ok_url or not parsed.path.lower().startswith("/verifyudyambarcode.aspx"):
+        res = {"status": "non_official", "host": bad_host, "qr_url": qr_url, **pdf_meta}
+        _write_json_atomic(qcache, res)
         return res
 
     try:
@@ -2010,14 +2389,19 @@ def _verify_udyam_qr_cached(
                 )
             },
         )
-        with urllib.request.urlopen(req, timeout=8) as resp:
-            final_host = (urlparse(resp.geturl()).hostname or "").lower()
-            if final_host not in _OFFICIAL_UDYAM_HOSTS:
-                res = {"status": "non_official", "host": final_host, "qr_url": qr_url}
-                qcache.write_text(json.dumps(res), encoding="utf-8")
+        opener = urllib.request.build_opener(_UdyamRedirectHandler())
+        with opener.open(req, timeout=8) as resp:
+            ok_final, final_host = _validate_official_udyam_url(resp.geturl())
+            if not ok_final:
+                res = {"status": "non_official", "host": final_host, "qr_url": qr_url, **pdf_meta}
+                _write_json_atomic(qcache, res)
                 return res
-            raw_html = resp.read().decode("utf-8", errors="replace")
-    except (OSError, ValueError) as exc:
+            raw_html = resp.read(2_000_000).decode("utf-8", errors="replace")
+    except _BlockedRedirectError as exc:
+        res = {"status": "non_official", "host": exc.host, "qr_url": qr_url, **pdf_meta}
+        _write_json_atomic(qcache, res)
+        return res
+    except (OSError, ValueError, http.client.HTTPException) as exc:
         _logger.warning("Udyam QR live verification failed for %s: %s", qr_url, exc)
         return {"status": "offline", "qr_url": qr_url}
 
@@ -2028,9 +2412,11 @@ def _verify_udyam_qr_cached(
             for td in re.findall(r"<t[hd][^>]*>(.*?)</t[hd]>", tr, re.S | re.I)
         ]
         if len(cells) >= 2 and cells[0]:
-            fields[cells[0].lower()] = cells[1]
+            norm_k = re.sub(r"[^a-z0-9]+", " ", cells[0].lower()).strip()
+            if norm_k:
+                fields[norm_k] = cells[1]
 
-    live_udyam = fields.get("udyam registration no.", "").strip().upper()
+    live_udyam = fields.get("udyam registration no", "").strip().upper()
     live_ent = fields.get("type of enterprise", "").strip()
     m_ent = re.search(r"\b(MICRO|SMALL|MEDIUM)\b", live_ent, re.I)
     live_ent_short = m_ent.group(1).title() if m_ent else ""
@@ -2051,7 +2437,9 @@ def _verify_udyam_qr_cached(
         "enterprise_type": live_ent_short,
         "major_activity": live_act,
         "gender": live_gen if live_gen in ("Male", "Female") else "",
+        "cached_at": time.time(),
+        **pdf_meta,
     }
-    qcache.write_text(json.dumps(res), encoding="utf-8")
+    _write_json_atomic(qcache, res)
     return res
 

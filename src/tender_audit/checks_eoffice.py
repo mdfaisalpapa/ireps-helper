@@ -4,14 +4,17 @@
 from __future__ import annotations
 
 import difflib
+import ipaddress
 import json
 import math
 import re
+import urllib.error
 import urllib.request
 from collections import defaultdict
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 import pymupdf
 import pytesseract
@@ -22,6 +25,7 @@ from tender_audit.checks_bidder_docs import (
     _resolve_uvam_status_by_bid_id,
 )
 from tender_audit.checks_common import (
+    _bidder_cache_dirs,
     _clean_nit_text,
     _extract_nit_pl,
     _find_eoffice_correspondence_pdf,
@@ -35,6 +39,130 @@ from tender_audit.checks_common import (
 from tender_audit.logging_utils import get_logger
 
 logger = get_logger(__name__)
+
+_NIT_SPEC_RE = re.compile(
+    r"\b(?:SPEC\.?\s*NO\.?\s*[:\-]?\s*[A-Z0-9./-]+\d|RDSO/[^\s,;)]+/\d{3,5})",
+    re.I,
+)
+_IREPS_FETCHED_MARKER = "<!-- ireps_fetched -->"
+_RFC1918_NETS = (
+    ipaddress.ip_network("10.0.0.0/8"),
+    ipaddress.ip_network("172.16.0.0/12"),
+    ipaddress.ip_network("192.168.0.0/16"),
+)
+_GENERIC_DSC_ORGS = frozenset(
+    {"PERSONAL", "INDIVIDUAL", "SELF", "NA", "N/A", "NOT APPLICABLE", "NONE", "NIL"}
+)
+_DSC_CA_ORG_RE = re.compile(
+    r"(?:VERASYS|EMUDHRA|SIFY|CAPRICORN|PANTAGON|SIGNX|\(N\)CODE|"
+    r"\b(?:NCODE|GNFC|IDSIGN|SAFESCRYPT|XTRATRUST|PRODIGISIGN|VSIGN|CARESIGN|TCS|NIC|CDAC|IDRBT|NSDL)\b)",
+    re.I,
+)
+_GENERIC_PDF_CREATOR_RE = re.compile(
+    r"(?:Chrome|Chromium|Edge|Firefox|Safari|Mozilla|wkhtmltopdf|Skia/PDF|Quartz\s+PDFContext|"
+    r"Microsoft.*?(?:Word|Excel|Print)|Print\s+to\s+PDF|LibreOffice|OpenOffice|"
+    r"iText|TCPDF|FPDF|ReportLab|PDFium|JasperReports|"
+    r"iLovePDF|Smallpdf|Sejda|DocuSign|Adobe\s+PDF\s+Library|"
+    r"\b(?:IREPS|eOffice|Udyam|NIC)\b|GST\s+Portal)",
+    re.I,
+)
+
+
+def _quote_url_path(path_str: str) -> str:
+    """URL-encode a filename or relative path while preserving '/' separators."""
+    return quote(path_str, safe="/")
+
+
+def _resolve_corr_pdf_page(corr_doc: Any, rec_no: str, p_start: int, has_cover_offset: int) -> int:
+    """Resolve exact 1-based PDF page in correspondence PDF using full rec_no with word boundaries."""
+    if not corr_doc or len(corr_doc) == 0:
+        return max(1, p_start + has_cover_offset)
+    n_pg = len(corr_doc)
+    default_pg = min(n_pg, max(1, p_start + has_cover_offset))
+    rec_clean = rec_no.strip()
+    if rec_clean:
+        pat = re.compile(rf"(?<!\w){re.escape(rec_clean)}(?!\w)")
+        start_idx = max(0, min(n_pg - 1, p_start - 1 + has_cover_offset))
+        end_idx = min(n_pg, start_idx + 6)
+        for cand_idx in range(start_idx, end_idx):
+            if pat.search(corr_doc[cand_idx].get_text("text") or ""):
+                return cand_idx + 1
+    return default_pg
+
+
+def _parse_pvc_status(txt: str) -> str:
+    """Parse PVC applicability from PO text, checking negative phrasing before positive."""
+    lbl = r"(?:PVC|Price\s+Variation\s+Clause)"
+    m_pvc = re.search(rf"\b{lbl}\s*[:|=\-]?\s*(NOT\s+APPLICABLE|N/?A|NO(?!\s+deviation)|APPLICABLE|YES)\b", txt, re.I)
+    if m_pvc:
+        raw = re.sub(r"\s+", " ", m_pvc.group(1)).strip().upper()
+        return "NOT APPLICABLE" if raw in ("NOT APPLICABLE", "N/A", "NO") else "APPLICABLE"
+    if re.search(
+        rf"\b{lbl}\b[^\n]{{0,30}}\b(?:not\s+applicable|n/?a|no\b(?!\s+deviation))\b|\b(?:no|without)\s+{lbl}\b",
+        txt,
+        re.I,
+    ):
+        return "NOT APPLICABLE"
+    if re.search(rf"\b{lbl}\b(?:\s+(?:MODFN|FORMULA|BASE))?|New\s+PVC\s+applicable", txt, re.I):
+        return "APPLICABLE"
+    return "?"
+
+
+def _check_fin_tab_arithmetic(fin_text: str) -> str | None:
+    """Verify Financial Tabulation line-item TUR and All-Incl Value arithmetic."""
+    math_rows = 0
+    math_errs: list[str] = []
+    for m_row in re.finditer(
+        r"\|\s*[^|/]+?/\s*\(\s*(L\d+)\s*\)\s*/\s*\[(\d+)\][^|]*\|\s*([\d,.]+)\s*\|\s*"
+        r"Basic\s*Rate-\s*Rs\.?([\d,.]+),\s*Uncond\.\s*Discount-\s*([\d.]+)%,\s*"
+        r"Packing\s*Charges-\s*Rs\.?([\d,.]+),\s*Forwarding-\s*Rs\.?([\d,.]+)[,]?\s*"
+        r"Freight-\s*Rs\.?([\d,.]+),\s*GST-\s*Extra\s*([\d.]+)%\s*\|\s*([\d,.]+)\s*\|\s*([\d,.]+)",
+        fin_text,
+        re.I,
+    ):
+        math_rows += 1
+        rk, bid_id = m_row.group(1), m_row.group(2)
+        qty = _parse_num(m_row.group(3))
+        basic = _parse_num(m_row.group(4))
+        disc = float(m_row.group(5))
+        pkg = _parse_num(m_row.group(6))
+        fwd = _parse_num(m_row.group(7))
+        fr = _parse_num(m_row.group(8))
+        gst = float(m_row.group(9))
+        tur = _parse_num(m_row.group(10))
+        all_incl_v = _parse_num(m_row.group(11))
+        calc_tur = (basic * (1.0 - disc / 100.0) + pkg + fwd + fr) * (1.0 + gst / 100.0)
+        if abs(calc_tur - tur) > max(0.02, 0.0005 * tur):
+            math_errs.append(f"{rk} (`{bid_id}`): calc TUR `{_fmt_rate(calc_tur)}` != `{_fmt_rate(tur)}`")
+        if all_incl_v > 0 and abs(tur * qty - all_incl_v) > max(1.0, 0.0005 * all_incl_v):
+            math_errs.append(f"{rk} (`{bid_id}`): TUR*Qty `{tur*qty:,.2f}` != All-Incl `{all_incl_v:,.2f}`")
+    if not math_rows:
+        return None
+    if math_errs:
+        return f"- **Financial Tabulation Math Check**: **⚠️ {len(math_errs)} MISMATCH(ES)** — {'; '.join(math_errs[:4])}"
+    return f"- **Financial Tabulation Math Check**: **PASS — All `{math_rows}/{math_rows}` bidder rows verified (TUR & All-Incl Value)**"
+
+
+def _parse_pdf_date_aware(cdate: str) -> datetime | None:
+    """Parse PDF creationDate with explicit timezone offset; return None for timezone-naive dates."""
+    m_dt = re.search(r"D:(\d{14})(?:([Z+\-])(?:(\d{2})'?(\d{2})'?)?)?", cdate)
+    if not m_dt:
+        return None
+    tz_sign = m_dt.group(2)
+    if not tz_sign:
+        return None
+    try:
+        dt = datetime.strptime(m_dt.group(1), "%Y%m%d%H%M%S")
+    except ValueError:
+        return None
+    if tz_sign == "Z":
+        return dt.replace(tzinfo=timezone.utc)
+    hh = int(m_dt.group(3) or "0")
+    mm = int(m_dt.group(4) or "0")
+    if hh > 23 or mm > 59:
+        return None
+    delta = timedelta(hours=hh, minutes=mm) * (1 if tz_sign == "+" else -1)
+    return dt.replace(tzinfo=timezone(delta)).astimezone(timezone.utc)
 
 
 def _compute_sr_security_deposit(contract_value: float) -> dict[str, Any]:
@@ -203,14 +331,32 @@ def _resolve_entry_via_ireps(
 
 
 def _extract_ma_ids_for_po(text: str, po_no: str) -> list[str]:
-    """Extract 4-6 digit Modification Advice IDs associated with a PO number from surrounding text."""
-    if not text:
+    """Extract 4-6 digit Modification Advice IDs scoped specifically to `po_no`."""
+    if not text or not po_no:
         return []
     found: list[str] = []
     for m_pair in re.finditer(rf"{re.escape(po_no)}_(\d{{4,6}})\b", text):
         found.append(m_pair.group(1))
-    for m_ma in re.finditer(r"\bM\.?A\.?\s*(?:No\.?|ID)?\s*[:.-]?\s*(?:\d{12,16}_)?(\d{4,6})\b", text, re.I):
-        found.append(m_ma.group(1))
+    ma_re = re.compile(r"\bM\.?A\.?\s*(?:No\.?|ID)?\s*[:.-]?\s*(?:\d{12,16}_)?(\d{4,6})\b", re.I)
+    po_matches = list(re.finditer(rf"\b{re.escape(po_no)}\b", text))
+    other_pos = [m for m in re.finditer(r"\b(\d{12,16})\b", text) if m.group(1) != po_no]
+    if po_matches:
+        for pm in po_matches:
+            win_end = min(len(text), pm.end() + 300)
+            for op in other_pos:
+                if op.start() >= pm.end() and op.start() < win_end:
+                    win_end = op.start()
+                    break
+            seg = text[pm.start():win_end]
+            for m_ma in ma_re.finditer(seg):
+                prefix = seg[max(0, m_ma.start() - 20):m_ma.end()]
+                m_own = re.search(r"(\d{12,16})_\d{4,6}\b", prefix)
+                if m_own and m_own.group(1) != po_no:
+                    continue
+                found.append(m_ma.group(1))
+    elif not other_pos:
+        for m_ma in ma_re.finditer(text):
+            found.append(m_ma.group(1))
     return list(dict.fromkeys(found))
 
 
@@ -220,9 +366,12 @@ def _extract_item_geometry_tokens(text: str) -> tuple[set[str], set[str]]:
         return set(), set()
     thicknesses: set[str] = set()
     for m_th in re.finditer(r"\b(\d+(?:\.\d+)?)\s*[-\s]*mm\b", text, re.I):
-        val = m_th.group(1).lstrip("0") or "0"
-        if val.endswith(".0"):
-            val = val[:-2]
+        val = m_th.group(1)
+        if "." in val:
+            val = val.rstrip("0").rstrip(".")
+        val = val.lstrip("0") or "0"
+        if val.startswith("."):
+            val = "0" + val
         thicknesses.add(f"{val}mm")
     drawings: set[str] = set()
     for m_drw in re.finditer(r"\b(?:RDSO[/\s-]*)?(?:DRW|DRG|DRAWING)\s*(?:NO\.?\s*)?[:\-]?\s*(T-\d{3,5}(?:[A-Z0-9-]*)?)\b", text, re.I):
@@ -272,7 +421,7 @@ def _analyse_zonal_po_references(
     nit_pl = _extract_nit_pl(plain_nit)
     m_uvam = re.search(r"(?:Item\s*Id|RDSO\s*Item\s*ID)\s*[:-]+\s*(\d{5,9})", plain_nit, re.I)
     nit_uvam = m_uvam.group(1) if m_uvam else ""
-    m_spec = re.search(r"(?:SPEC|RDSO/[^\s,;)]+/\d{3,5})", plain_nit, re.I)
+    m_spec = _NIT_SPEC_RE.search(plain_nit)
     nit_spec_tok = m_spec.group(0).lower() if m_spec else ""
     nit_pvc = bool(
         re.search(
@@ -301,36 +450,37 @@ def _analyse_zonal_po_references(
             p_end = int(pgs.split("-")[-1])
             ckey = f"{p_start}-{p_end}"
             txt = cache.get(ckey, "")
+            pdf_s = max(1, p_start + has_cover_offset)
             if not txt and has_corr_file:
                 if corr_doc is None:
                     corr_doc = pymupdf.open(corr_pdf)
-                pdf_s = p_start + has_cover_offset
-                rec_short = rec.split("/")[0]
-                if rec_short:
-                    for cand_idx in range(max(0, p_start - 1), min(len(corr_doc), p_start + 5)):
-                        if rec_short in (corr_doc[cand_idx].get_text("text") or ""):
-                            pdf_s = cand_idx + 1
-                            break
-                pdf_e = min(len(corr_doc), pdf_s + min(2, p_end - p_start))
-                parts: list[str] = []
-                for pno in range(pdf_s, pdf_e + 1):
-                    native_txt = (corr_doc[pno - 1].get_text("text") or "").strip()
-                    if len(native_txt) >= 80:
-                        parts.append(native_txt)
-                    else:
-                        pix = corr_doc[pno - 1].get_pixmap(dpi=180)
-                        img = Image.frombytes("RGBA" if pix.alpha else "RGB", [pix.width, pix.height], pix.samples)
-                        parts.append(pytesseract.image_to_string(img) or "")
-                txt = "\n".join(parts)
-                cache[ckey] = txt
-                dirty_cache = True
+                pdf_s = _resolve_corr_pdf_page(corr_doc, rec, p_start, has_cover_offset)
+                if len(corr_doc) > 0:
+                    pdf_e = min(len(corr_doc), pdf_s + min(2, p_end - p_start))
+                    parts: list[str] = []
+                    for pno in range(pdf_s, pdf_e + 1):
+                        native_txt = (corr_doc[pno - 1].get_text("text") or "").strip()
+                        if len(native_txt) >= 80:
+                            parts.append(native_txt)
+                        else:
+                            pix = corr_doc[pno - 1].get_pixmap(dpi=180)
+                            img = Image.frombytes("RGBA" if pix.alpha else "RGB", [pix.width, pix.height], pix.samples)
+                            parts.append(pytesseract.image_to_string(img) or "")
+                    txt = "\n".join(parts)
+                    cache[ckey] = txt
+                    dirty_cache = True
+            elif has_corr_file:
+                if corr_doc is None:
+                    corr_doc = pymupdf.open(corr_pdf)
+                pdf_s = _resolve_corr_pdf_page(corr_doc, rec, p_start, has_cover_offset)
 
             po_nos_found, poview_found = _extract_po_and_poview_refs(f"{subj}\n{txt}")
             m_po_no = re.search(r"\b(\d{12,16})\b", f"{subj} {txt}")
             ma_hints = _extract_ma_ids_for_po(f"{subj}\n{txt}", m_po_no.group(1)) if m_po_no else []
 
             ireps_url = ""
-            if (po_nos_found or poview_found) and (not txt or ma_hints or poview_found or not re.search(r"Total\s*Order\s*Value|Basic\s*Rate", txt, re.I)):
+            already_fetched = _IREPS_FETCHED_MARKER in txt
+            if not already_fetched and (po_nos_found or poview_found) and (not txt or ma_hints or poview_found or not re.search(r"Total\s*Order\s*Value|Basic\s*Rate", txt, re.I)):
                 ireps_txt, ireps_url = _resolve_entry_via_ireps(
                     root,
                     subj,
@@ -338,7 +488,10 @@ def _analyse_zonal_po_references(
                     fallback_probe_zones=True,
                 )
                 if ireps_txt:
-                    txt = f"{txt}\n{ireps_txt}".strip() if txt else ireps_txt
+                    if ireps_txt.strip() not in txt:
+                        txt = f"{txt}\n{ireps_txt}\n{_IREPS_FETCHED_MARKER}".strip() if txt else f"{ireps_txt}\n{_IREPS_FETCHED_MARKER}"
+                    else:
+                        txt = f"{txt}\n{_IREPS_FETCHED_MARKER}".strip()
                     cache[ckey] = txt
                     dirty_cache = True
 
@@ -346,12 +499,11 @@ def _analyse_zonal_po_references(
                 continue
             if re.search(r"MA\s+DETAILS|MODIFICATION\s+ADVICE|Purchase\s+Order\s+List|VENDOR\s+PERFORMANCE", txt, re.I) and not re.search(r"Total\s*Order\s*Value|Basic\s*Rate", txt, re.I):
                 continue
-            pdf_pg = p_start + has_cover_offset
+            pdf_pg = pdf_s
             m_val = re.search(r"Total\s*Order\s*Value\s*:\s*Rs\.?\s*([\d,]+\.\d{2})", txt, re.I)
             m_qty = re.search(r"(?:Item\s*Qty|Total\s*Qty|Quantity)\s*[:|]?\s*([\d,]+(?:\.\d+)?)\s*Nos?", txt, re.I)
             m_basic = re.search(r"(?:Basic\s*Rate|Unit\s*Rate|Rate)\s*[:|]?\s*Rs\.?\s*([\d,]+(?:\.\d{1,4})?)", txt, re.I)
             m_gst = re.search(r"GST\s*@?\s*(\d{1,2})\s*%", txt, re.I)
-            m_pvc = re.search(r"PVC\s*[:|]\s*(NOT\s*APPLICABLE|APPLICABLE)", txt, re.I)
             m_for = re.search(r"(F\.?O\.?R\.?\s*Destination|free\s+of\s+incidental\s+charges|Ex[\s-]*Works)", txt, re.I)
             m_insp = re.search(r"Inspection\s*agency\s*:\s*([^\n]+)", txt, re.I)
             m_pl_po = re.search(r"PL\s*No\s*[:|]\s*(\d{8,12})", txt, re.I)
@@ -376,11 +528,11 @@ def _analyse_zonal_po_references(
                 if tot_val and tur:
                     qty = round(tot_val / tur)
 
-            pvc_str = m_pvc.group(1).upper() if m_pvc else "?"
+            pvc_str = _parse_pvc_status(txt)
             pvc_match = (pvc_str == ("APPLICABLE" if nit_pvc else "NOT APPLICABLE"))
             for_str = "FOR Dest." if (m_for and "ex" not in m_for.group(1).lower()) else (m_for.group(1) if m_for else "?")
             insp_str = "TPI" if (m_insp and ("tpi" in m_insp.group(1).lower() or "third party" in m_insp.group(1).lower() or "tuv" in m_insp.group(1).lower() or "rites" in m_insp.group(1).lower())) else "?"
-            comparable = same_item and pvc_match and ("EX" not in for_str.upper())
+            comparable = same_item and pvc_match and for_str != "?" and ("EX" not in for_str.upper())
 
             parsed_pos.append({
                 "subj": subj,
@@ -412,13 +564,13 @@ def _analyse_zonal_po_references(
     vs_l1 = ""
     if l1_tur and turs:
         d_min = (l1_tur - max(turs)) / max(turs) * 100.0
-        vs_l1 = f" (current L1 `Rs.{l1_tur:,.0f}` is `{d_min:+.2f}%` vs. latest Zonal PO `Rs.{max(turs):,.0f}`)"
+        vs_l1 = f" (current L1 `Rs.{l1_tur:,.0f}` is `{d_min:+.2f}%` vs. highest comparable Zonal PO `Rs.{max(turs):,.0f}`)"
 
     def _zonal_src_link(p_item: dict[str, Any], short: bool = True) -> str:
         lbl = p_item["subj"].split(" dated")[0]
         if corr_pdf and corr_pdf.is_file():
             tag = f"F/{p_item['pgs']}" if short else f"p.{p_item['pdf_pg']}"
-            return f"[{lbl} ({tag})]({corr_pdf.name}#page={p_item['pdf_pg']})"
+            return f"[{lbl} ({tag})]({_quote_url_path(corr_pdf.name)}#page={p_item['pdf_pg']})"
         if p_item.get("ireps_url"):
             return f"[{lbl} (F/{p_item['pgs']})]({p_item['ireps_url']})"
         return f"{lbl} (F/{p_item['pgs']})"
@@ -559,6 +711,13 @@ def _build_rate_justification_section(
         m_lpr = re.search(r"Last\s*Purchase\s*Rate\s*\|\s*([\d,]+\.\d{2})", fin_text, re.I)
         if m_lpr:
             est_basic = _parse_num(m_lpr.group(1))
+    has_cover = 1
+    corr_len = 0
+    if corr_pdf and corr_pdf.is_file():
+        with pymupdf.open(corr_pdf) as cd:
+            corr_len = len(cd)
+            has_cover = 1 if (corr_len > 1 and "File No." in (cd[0].get_text("text") or "")) else 0
+
     if est_basic > 0:
         est_incl = est_basic
         est_src = "eOffice"
@@ -567,7 +726,8 @@ def _build_rate_justification_section(
             if m_est_toc:
                 epgs = m_est_toc.group(2)
                 ep_s = int(epgs.split("-")[0])
-                est_src = f"[Estimate (F/{epgs})]({corr_pdf.name}#page={ep_s + 1})"
+                ep_pdf = min(corr_len, max(1, ep_s + has_cover)) if corr_len > 0 else max(1, ep_s + has_cover)
+                est_src = f"[Estimate (F/{epgs})]({_quote_url_path(corr_pdf.name)}#page={ep_pdf})"
         r_est = [
             "Vetted Estimate / LPR (All-Incl)",
             f"Tender Estimate{tqty_lbl}",
@@ -575,7 +735,6 @@ def _build_rate_justification_section(
             "Estimate Benchmark",
             "-",
             f"**`Rs.{_fmt_rate(est_incl)}`**",
-            f"`Rs.{est_incl:,.0f}`",
         ]
         if l1_eligible:
             r_est.append(_pct_vs(est_incl, l1_tur))
@@ -588,7 +747,7 @@ def _build_rate_justification_section(
     nit_pl = _extract_nit_pl(plain_nit)
     m_uvam = re.search(r"(?:Item\s*Id|RDSO\s*Item\s*ID)\s*[:-]+\s*(\d{5,9})", plain_nit, re.I)
     nit_uvam = m_uvam.group(1) if m_uvam else ""
-    m_spec = re.search(r"(?:SPEC|RDSO/[^\s,;)]+/\d{3,5})", plain_nit, re.I)
+    m_spec = _NIT_SPEC_RE.search(plain_nit)
     nit_spec_tok = m_spec.group(0).lower() if m_spec else ""
     nit_pvc = bool(
         re.search(
@@ -606,12 +765,6 @@ def _build_rate_justification_section(
 
     cache = _load_zonal_pos_cache(root)
 
-    has_cover = 1
-    if corr_pdf and corr_pdf.is_file():
-        cd = pymupdf.open(corr_pdf)
-        has_cover = 1 if (len(cd) > 1 and "File No." in (cd[0].get_text("text") or "")) else 0
-        cd.close()
-
     comp_turs: list[float] = []
     comp_qtys: list[float] = []
     unresolved_toc: list[tuple[str, str, str, str]] = []
@@ -626,7 +779,8 @@ def _build_rate_justification_section(
             re.search(r"Total\s*Order\s*Value|Basic\s*Rate|Rate/", txt, re.I)
             and re.search(r"PVC\s*[:|]|PVC\s+MODFN|New\s+PVC\s+applicable", txt, re.I)
         )
-        if not txt or poview_found or (po_nos_found and not has_rate_or_pvc):
+        already_fetched = _IREPS_FETCHED_MARKER in txt
+        if not already_fetched and (not txt or poview_found or (po_nos_found and not has_rate_or_pvc)):
             ireps_txt, _ = _resolve_entry_via_ireps(
                 root,
                 subj,
@@ -634,13 +788,16 @@ def _build_rate_justification_section(
                 fallback_probe_zones=True,
             )
             if ireps_txt:
-                txt = f"{txt}\n{ireps_txt}".strip() if txt else ireps_txt
+                if ireps_txt.strip() not in txt:
+                    txt = f"{txt}\n{ireps_txt}\n{_IREPS_FETCHED_MARKER}".strip() if txt else f"{ireps_txt}\n{_IREPS_FETCHED_MARKER}"
+                else:
+                    txt = f"{txt}\n{_IREPS_FETCHED_MARKER}".strip()
                 cache[ckey] = txt
                 dirty_rj_cache = True
         if not txt:
             unresolved_toc.append((rec, subj, dt_col, pgs))
             continue
-        pdf_pg = p_start + has_cover
+        pdf_pg = min(corr_len, max(1, p_start + has_cover)) if corr_len > 0 else max(1, p_start + has_cover)
         m_val = re.search(r"Total\s*Order\s*Value\s*[:.]?\s*Rs\.?\s*([\d,]+\.\d{2})", txt, re.I)
         m_qty = re.search(r"(?:Item\s*Qty|Total\s*Qty|Quantity)\s*[:|]?\s*([\d,]+(?:\.\d+)?)\s*Nos?", txt, re.I)
         if not m_qty:
@@ -649,9 +806,8 @@ def _build_rate_justification_section(
         if not m_basic:
             m_basic = re.search(r"\b(\d{1,5}(?:\.\d{1,4})?)\s*\|\s*0?0[12]\s*\|", txt)
         m_gst = re.search(r"GST\s*@?\s*(\d{1,2}(?:\.\d+)?)\s*%", txt, re.I)
-        m_pvc = re.search(r"PVC\s*[:|]\s*(NOT\s*APPLICABLE|APPLICABLE)", txt, re.I)
-        if not m_pvc and re.search(r"\bPVC\b(?:\s+(?:MODFN|FORMULA|BASE))?|New\s+PVC\s+applicable", txt, re.I):
-            m_pvc = re.match(r"^(APPLICABLE)$", "APPLICABLE")
+        gst_p = float(m_gst.group(1)) if m_gst else 18.0
+        pvc_str = _parse_pvc_status(txt)
         m_for = re.search(r"(F\.?O\.?R\.?\s*Destination|free\s+of\s+incidental\s+charges|Ex[\s-]*Works)", txt, re.I)
         m_insp = re.search(r"Inspection\s*agency\s*:\s*([^\n]+)", txt, re.I)
         m_dt = re.search(r"dated\s*(\d{2}[-./](?:[A-Za-z]{3}|\d{2})[-./]\d{2,4})", subj + " " + txt, re.I)
@@ -669,17 +825,15 @@ def _build_rate_justification_section(
         tot_val = _parse_num(m_val.group(1)) if m_val else 0.0
         qty = _parse_num(m_qty.group(1)) if m_qty else 0.0
         tur = (tot_val / qty) if (tot_val and qty) else 0.0
-        basic_r = _parse_num(m_basic.group(1)) if m_basic else (tur / 1.18 if tur else 0.0)
+        basic_r = _parse_num(m_basic.group(1)) if m_basic else (tur / (1.0 + gst_p / 100.0) if tur else 0.0)
         if tur == 0.0 and basic_r > 0:
-            gst_p = float(m_gst.group(1)) if m_gst else 18.0
             tur = basic_r * (1.0 + gst_p / 100.0)
             if tot_val and tur and qty == 0.0:
                 qty = round(tot_val / tur)
-        pvc_str = m_pvc.group(1).upper() if m_pvc else "?"
         pvc_match = (pvc_str == ("APPLICABLE" if nit_pvc else "NOT APPLICABLE"))
         for_str = "FOR Dest." if (m_for and "ex" not in m_for.group(1).lower()) else (m_for.group(1) if m_for else "?")
         insp_str = "TPI" if (m_insp and any(k in m_insp.group(1).lower() for k in ("tpi", "third party", "tuv", "rites"))) else "?"
-        cond_badge = "✅" if (same_item and pvc_match and "EX" not in for_str.upper()) else "⚠️"
+        cond_badge = "✅" if (same_item and pvc_match and for_str != "?" and "EX" not in for_str.upper()) else "⚠️"
         if cond_badge == "✅" and tur > 0:
             comp_turs.append(tur)
             if qty > 0:
@@ -688,7 +842,7 @@ def _build_rate_justification_section(
         item_status = "Same Item" if same_item else "Diff Item/Spec"
         dt_qty = f"{m_dt.group(1) if m_dt else ''} · `{int(qty)}` nos."
         qty_ratio = f"`{tender_qty / qty:.1f}x`" if (tender_qty and qty) else "-"
-        src_lnk = f"[F/{pgs}]({corr_pdf.name}#page={pdf_pg})" if corr_pdf else f"F/{pgs}"
+        src_lnk = f"[F/{pgs}]({_quote_url_path(corr_pdf.name)}#page={pdf_pg})" if corr_pdf else f"F/{pgs}"
         r_po = [
             f"{cond_badge} {po_lbl}",
             dt_qty,
@@ -714,75 +868,21 @@ def _build_rate_justification_section(
         ]
     for r in rows:
         out.append(f"| {' | '.join(r)} |")
-    if not l1_eligible:
+    math_line = _check_fin_tab_arithmetic(fin_text)
+    if math_line:
         out.append("")
-
-        # Financial Tabulation Line-Item Arithmetic Check
-        math_rows = 0
-        math_errs: list[str] = []
-        for m_row in re.finditer(
-            r"\|\s*[^|/]+?/\s*\(\s*(L\d+)\s*\)\s*/\s*\[(\d+)\][^|]*\|\s*([\d,.]+)\s*\|\s*Basic\s*Rate-\s*Rs\.?([\d,.]+),\s*Uncond\.\s*Discount-\s*([\d.]+)%,\s*Packing\s*Charges-\s*Rs\.?([\d,.]+),\s*Forwarding-\s*Rs\.?([\d,.]+)\s*Freight-\s*Rs\.?([\d,.]+),\s*GST-\s*Extra\s*([\d.]+)%\s*\|\s*([\d,.]+)\s*\|\s*([\d,.]+)",
-            fin_text,
-            re.I,
-        ):
-            math_rows += 1
-            rk, bid_id = m_row.group(1), m_row.group(2)
-            qty = _parse_num(m_row.group(3))
-            basic = _parse_num(m_row.group(4))
-            disc = float(m_row.group(5))
-            pkg = _parse_num(m_row.group(6))
-            fwd = _parse_num(m_row.group(7))
-            fr = _parse_num(m_row.group(8))
-            gst = float(m_row.group(9))
-            tur = _parse_num(m_row.group(10))
-            all_incl_v = _parse_num(m_row.group(11))
-            calc_tur = (basic * (1.0 - disc / 100.0) + pkg + fwd + fr) * (1.0 + gst / 100.0)
-            if abs(calc_tur - tur) > max(0.02, 0.0005 * tur):
-                math_errs.append(f"{rk} (`{bid_id}`): calc TUR `{_fmt_rate(calc_tur)}` != `{_fmt_rate(tur)}`")
-            if all_incl_v > 0 and abs(tur * qty - all_incl_v) > max(1.0, 0.0005 * all_incl_v):
-                math_errs.append(f"{rk} (`{bid_id}`): TUR*Qty `{tur*qty:,.2f}` != All-Incl `{all_incl_v:,.2f}`")
-        if math_rows:
-            if math_errs:
-                out.append(f"- **Financial Tabulation Math Check**: **⚠️ {len(math_errs)} MISMATCH(ES)** — {'; '.join(math_errs[:4])}")
-            else:
-                out.append(f"- **Financial Tabulation Math Check**: **PASS — All `{math_rows}/{math_rows}` bidder rows verified (TUR & All-Incl Value)**")
+        out.append(math_line)
+    if not l1_eligible:
+        if not math_line:
+            out.append("")
         out.append(f"- **Ineligible L1 Excluded**: Overall `L1` (`{l1_name.split('-')[0].strip()}`, `Rs.{l1_tur:,.0f}`) is **Not in UVAM** and excluded from Rate Justification.")
     if dirty_rj_cache:
         cache_path.parent.mkdir(parents=True, exist_ok=True)
         cache_path.write_text(json.dumps(cache, indent=2), encoding="utf-8")
     if unresolved_toc and not corr_pdf:
         po_toc_lbls = [f"`{s}` (F/{p})" for _, s, _, p in unresolved_toc]
-        out.append("")
-
-        # Financial Tabulation Line-Item Arithmetic Check
-        math_rows = 0
-        math_errs: list[str] = []
-        for m_row in re.finditer(
-            r"\|\s*[^|/]+?/\s*\(\s*(L\d+)\s*\)\s*/\s*\[(\d+)\][^|]*\|\s*([\d,.]+)\s*\|\s*Basic\s*Rate-\s*Rs\.?([\d,.]+),\s*Uncond\.\s*Discount-\s*([\d.]+)%,\s*Packing\s*Charges-\s*Rs\.?([\d,.]+),\s*Forwarding-\s*Rs\.?([\d,.]+)\s*Freight-\s*Rs\.?([\d,.]+),\s*GST-\s*Extra\s*([\d.]+)%\s*\|\s*([\d,.]+)\s*\|\s*([\d,.]+)",
-            fin_text,
-            re.I,
-        ):
-            math_rows += 1
-            rk, bid_id = m_row.group(1), m_row.group(2)
-            qty = _parse_num(m_row.group(3))
-            basic = _parse_num(m_row.group(4))
-            disc = float(m_row.group(5))
-            pkg = _parse_num(m_row.group(6))
-            fwd = _parse_num(m_row.group(7))
-            fr = _parse_num(m_row.group(8))
-            gst = float(m_row.group(9))
-            tur = _parse_num(m_row.group(10))
-            all_incl_v = _parse_num(m_row.group(11))
-            calc_tur = (basic * (1.0 - disc / 100.0) + pkg + fwd + fr) * (1.0 + gst / 100.0)
-            if abs(calc_tur - tur) > max(0.02, 0.0005 * tur):
-                math_errs.append(f"{rk} (`{bid_id}`): calc TUR `{_fmt_rate(calc_tur)}` != `{_fmt_rate(tur)}`")
-            if all_incl_v > 0 and abs(tur * qty - all_incl_v) > max(1.0, 0.0005 * all_incl_v):
-                math_errs.append(f"{rk} (`{bid_id}`): TUR*Qty `{tur*qty:,.2f}` != All-Incl `{all_incl_v:,.2f}`")
-        if math_rows:
-            if math_errs:
-                out.append(f"- **Financial Tabulation Math Check**: **⚠️ {len(math_errs)} MISMATCH(ES)** — {'; '.join(math_errs[:4])}")
-            else:
-                out.append(f"- **Financial Tabulation Math Check**: **PASS — All `{math_rows}/{math_rows}` bidder rows verified (TUR & All-Incl Value)**")
+        if not math_line and l1_eligible:
+            out.append("")
         out.append(
             f"- **⚠️ Reference POs Found in eOffice TOC (`eoffice_correspondence.pdf` not captured locally)**: "
             f"{', '.join(po_toc_lbls)} — run `tender-audit capture-eoffice` to pull & compare rates/PVC/FOR."
@@ -835,34 +935,59 @@ def _check_bid_rigging(root: Path, fin_text: str, tech_md: str = "") -> list[str
         "Email": defaultdict(list),
         "Corporate Email Domain": defaultdict(list),
     }
-    free_email_domains = {"gmail.com", "yahoo.com", "yahoo.co.in", "rediffmail.com", "outlook.com", "hotmail.com"}
+    free_email_domains = {
+        "gmail.com", "yahoo.com", "yahoo.co.in", "yahoo.in", "ymail.com",
+        "rediffmail.com", "outlook.com", "outlook.in", "hotmail.com",
+        "live.com", "icloud.com", "protonmail.com", "proton.me", "zoho.com", "bsnl.in",
+    }
 
-    def _scan_submission_blob(label: str, txt: str) -> None:
-        # Strip DSC Issuer / Certifying Authority segment so CA addresses/orgs never trigger false positives
-        subj_txt = re.split(r"\|\s*CN\s*=[^|]*?(?:Sub[-\s]*CA|Certifying\s*Authority)", txt, maxsplit=1, flags=re.I)[0]
+    def _is_public_ipv4(ip_str: str) -> bool:
+        try:
+            addr = ipaddress.IPv4Address(ip_str)
+        except ValueError:
+            return False
+        if addr.is_loopback or addr.is_link_local or addr.is_multicast or addr.is_unspecified or addr.is_reserved:
+            return False
+        if any(addr in net for net in _RFC1918_NETS):
+            return False
+        if ip_str.startswith(("2.5.4.", "1.2.840.", "1.3.6.", "2.16.840.")):
+            return False
+        return True
 
-        ips = {
-            ip for ip in re.findall(r"\b(\d{1,3}(?:\.\d{1,3}){3})\b", subj_txt)
-            if not ip.startswith(("2.5.4.", "127.0.", "0.0.", "1.2.840."))
-            and all(0 <= int(o) <= 255 for o in ip.split("."))
-        }
+    def _scan_submission_blob(bid_key: str, txt: str) -> None:
+        # Strip DSC Issuer / Certifying Authority segment (with or without '|') so CA addresses/orgs never trigger false positives
+        subj_txt = re.split(
+            r"(?:\||,)\s*CN\s*=\s*[^,|]*?(?:Sub[-\s]*CA|Certifying\s*Authority)|\bIssuer(?:\s+DN)?\s*[:=]\s*CN\s*=",
+            txt,
+            maxsplit=1,
+            flags=re.I,
+        )[0]
+
+        labeled_ips = re.findall(
+            r"(?:IP\s*(?:Address|Addr\.?)?|Submitted\s*(?:From|IP)|Client\s*IP)\s*[:=\-]?\s*(?<!\d\.)(\d{1,3}(?:\.\d{1,3}){3})(?!\.\d)\b",
+            subj_txt,
+            re.I,
+        )
+        raw_ips = labeled_ips if labeled_ips else re.findall(r"(?<!\d\.)\b(\d{1,3}(?:\.\d{1,3}){3})\b(?!\.\d)", subj_txt)
+        ips = {ip for ip in raw_ips if _is_public_ipv4(ip)}
         for ip in ips:
-            shared["IP Address"][ip].append(label)
-            shared["IP /24 Subnet"][".".join(ip.split(".")[:3]) + ".*"].append(label)
+            shared["IP Address"][ip].append(bid_key)
+            shared["IP /24 Subnet"][".".join(ip.split(".")[:3]) + ".*"].append(bid_key)
 
         for ser in set(re.findall(r"SERIAL\s*NUMBER\s*=\s*([0-9A-Fa-f]{12,})", subj_txt, re.I)):
-            shared["DSC Serial"][ser.upper()].append(label)
+            shared["DSC Serial"][ser.upper()].append(bid_key)
         for cn in set(re.findall(r"SERIAL\s*NUMBER\s*=\s*[0-9A-Fa-f]{12,}\s*,\s*CN\s*=\s*([^,]+)", subj_txt, re.I)):
-            shared["DSC Signer"][cn.strip().upper()].append(label)
+            shared["DSC Signer"][cn.strip().upper()].append(bid_key)
         for org in set(re.findall(r",\s*O\s*=\s*([^,|]+)", subj_txt, re.I)):
             org_u = org.strip().upper()
-            if org_u and not any(ca in org_u for ca in ("VERASYS", "EMUDHRA", "SIFY", "CAPRICORN", "PANTAGON", "SIGNX")):
-                shared["DSC Organization"][org_u].append(label)
+            org_norm = re.sub(r"\s+", " ", org_u.strip("., "))
+            if org_norm and org_norm not in _GENERIC_DSC_ORGS and not _DSC_CA_ORG_RE.search(org_norm):
+                shared["DSC Organization"][org_norm].append(bid_key)
         for st in set(re.findall(r'STREET\s*=\s*(?:"([^"]{10,})"|([^,|]{10,}))', subj_txt, re.I)):
             raw_st = st[0] or st[1]
             st_norm = re.sub(r"[^A-Z0-9]+", " ", raw_st.upper()).strip()
             if st_norm:
-                shared["Sister-Concern Street/Address"][st_norm[:60]].append(label)
+                shared["Sister-Concern Street/Address"][st_norm[:60]].append(bid_key)
 
         rail_phones = {
             m.group(1)[-10:]
@@ -875,33 +1000,48 @@ def _check_bid_rigging(root: Path, fin_text: str, tech_md: str = "") -> list[str
         for m_mob in re.finditer(r"(?:Mobile|Cell)\s*No\.?\s*[:\s]*(\d{10,12})", subj_txt, re.I):
             ph = m_mob.group(1)[-10:]
             if ph not in rail_phones:
-                shared["Mobile No"][ph].append(label)
+                shared["Mobile No"][ph].append(bid_key)
         for m_land in re.finditer(r"(?:Landline|Phone)\s*No\.?\s*[:\s]*([\d,\s-]{8,25})", subj_txt, re.I):
             for num in re.findall(r"\d{8,12}", m_land.group(1)):
                 ph = num[-10:]
                 if ph not in rail_phones:
-                    shared["Landline No"][ph].append(label)
+                    shared["Landline No"][ph].append(bid_key)
         for m_mail in re.finditer(r"(?:E-?Mail(?:\s*ID)?|EMAILADDRESS)\s*[:=]\s*([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})", subj_txt, re.I):
             em = m_mail.group(1).lower()
-            shared["Email"][em].append(label)
+            shared["Email"][em].append(bid_key)
             dom = em.split("@")[-1]
             if dom not in free_email_domains:
-                shared["Corporate Email Domain"][dom].append(label)
+                shared["Corporate Email Domain"][dom].append(bid_key)
 
     sources_checked: list[str] = []
+    # Map normalized display name -> canonical bid_id(s) for resolving Vendor ID `(12345)` in tech_md DSC table
+    norm_name_to_ids: dict[str, list[str]] = defaultdict(list)
+    for _bid, _nm in bid_names.items():
+        _n = re.sub(r"[^A-Z0-9]+", " ", _nm.upper()).strip()
+        if _n and _bid not in norm_name_to_ids[_n]:
+            norm_name_to_ids[_n].append(_bid)
+
     # 1. Parse Bidder Submission / DSC table at bottom of ireps_tech_tabulation.md
     if tech_md:
-        blocks = re.split(r"(?=\|\s*[A-Z0-9][^|\n]+\(\d{3,7}\)\s*\n)", tech_md)
+        blocks = re.split(r"(?=\|\s*[A-Z0-9][^|\n]+\(\d{3,12}\)\s*\n)", tech_md)
         tech_bidders = 0
         for blk in blocks:
-            m_hdr = re.match(r"^\|\s*([A-Z0-9][^|\n]+?)\s*\((\d{3,7})\)\s*\n", blk)
+            m_hdr = re.match(r"^\|\s*([A-Z0-9][^|\n]+?)\s*\((\d{3,12})\)\s*\n", blk)
             if not m_hdr:
                 continue
-            if "SERIAL NUMBER" not in blk.upper() and "Email:" not in blk:
+            if "SERIAL NUMBER" not in blk.upper() and "email:" not in blk.lower():
                 continue
             tech_bidders += 1
+            raw_id = m_hdr.group(2)
             firm_label = re.sub(r"\s+", " ", m_hdr.group(1).split("-")[0]).strip()
-            _scan_submission_blob(firm_label, re.sub(r"\s+", " ", blk))
+            canon_id = raw_id
+            if raw_id not in bid_names:
+                firm_norm = re.sub(r"[^A-Z0-9]+", " ", firm_label.upper()).strip()
+                matched_bids = norm_name_to_ids.get(firm_norm, [])
+                if len(matched_bids) == 1:
+                    canon_id = matched_bids[0]
+            bid_names.setdefault(canon_id, firm_label)
+            _scan_submission_blob(canon_id, re.sub(r"\s+", " ", blk))
         if tech_bidders:
             tech_src = "[ireps_tech_tabulation.html](ireps_tech_tabulation.html)" if (root / "ireps_tech_tabulation.html").is_file() else "[ireps_tech_tabulation.md](ireps_tech_tabulation.md)"
             sources_checked.append(f"{tech_src} ({tech_bidders} bidders)")
@@ -911,13 +1051,16 @@ def _check_bid_rigging(root: Path, fin_text: str, tech_md: str = "") -> list[str
     offer_files = sorted(offers_dir.glob("*_offer.md")) if offers_dir.is_dir() else []
     for of in offer_files:
         bid_id = of.stem.split("_")[0]
-        label = re.sub(r"\s+", " ", bid_names.get(bid_id, bid_id)).strip()
-        _scan_submission_blob(label, re.sub(r"\s+", " ", of.read_text(encoding="utf-8", errors="replace")))
+        bid_names.setdefault(bid_id, bid_id)
+        _scan_submission_blob(bid_id, re.sub(r"\s+", " ", of.read_text(encoding="utf-8", errors="replace")))
     if offer_files:
         sources_checked.append(f"[bidder_offers/](bidder_offers/) ({len(offer_files)} offer views)")
 
     if not sources_checked:
         return ["- Neither `ireps_tech_tabulation.md` DSC/IP block nor `bidder_offers/` present."]
+
+    def _fmt_bid(bid_key: str) -> str:
+        return bid_names.get(bid_key, bid_key)
 
     out: list[str] = [f"- **Bid-Rigging & Sister-Concern Sources Checked**: {', '.join(sources_checked)}"]
     exact_ip_pairs: set[tuple[str, str]] = set()
@@ -950,24 +1093,65 @@ def _check_bid_rigging(root: Path, fin_text: str, tech_md: str = "") -> list[str
                         if field != "IP /24 Subnet":
                             non_subnet_pairs.add(pair)
 
-    corrob, corrob_pairs = _corroborate_flagged_bidder_docs(root, flagged_pairs, bid_names) if flagged_pairs else ([], set())
+    name_to_ids: dict[str, set[str]] = defaultdict(set)
+    for b_id, b_nm in bid_names.items():
+        name_to_ids[b_nm].add(b_id)
+    flagged_name_pairs: set[tuple[str, str]] = set()
+    for b1, b2 in flagged_pairs:
+        n1, n2 = _fmt_bid(b1), _fmt_bid(b2)
+        if n1 != n2:
+            flagged_name_pairs.add((n1, n2) if n1 < n2 else (n2, n1))
+    corrob, corrob_name_pairs = (
+        _corroborate_flagged_bidder_docs(root, flagged_name_pairs, bid_names)
+        if flagged_name_pairs
+        else ([], set())
+    )
+    corrob_pairs: set[tuple[str, str]] = set()
+    for n1, n2 in corrob_name_pairs:
+        for id1 in name_to_ids.get(n1, (n1,)):
+            for id2 in name_to_ids.get(n2, (n2,)):
+                if id1 != id2:
+                    corrob_pairs.add((id1, id2) if id1 < id2 else (id2, id1))
+
     alerts: list[str] = []
     info_notes: list[str] = []
     for field, val, uniq_firms in candidates:
         if field == "IP /24 Subnet":
-            has_corrob = any(
-                (uniq_firms[i], uniq_firms[j]) in non_subnet_pairs or (uniq_firms[i], uniq_firms[j]) in corrob_pairs
-                for i in range(len(uniq_firms))
-                for j in range(i + 1, len(uniq_firms))
-            )
-            if not has_corrob:
-                info_notes.append(
-                    f"  - ℹ️ **INFO — SHARED IP /24 SUBNET (UNCORROBORATED)** (`{field}={val}`): {', '.join(uniq_firms)} "
-                    f"— no corroborating CA/partner/email/PDF overlap found; likely shared ISP pool."
+            # Evaluate /24 corroboration per bidder rather than any() over the entire group
+            corrob_members: set[str] = set()
+            uncorrob_members: set[str] = set()
+            for i, fi in enumerate(uniq_firms):
+                fi_corrob = False
+                has_new_with_fi = False
+                for j, fj in enumerate(uniq_firms):
+                    if i == j:
+                        continue
+                    pair = (fi, fj) if fi < fj else (fj, fi)
+                    if pair in exact_ip_pairs:
+                        continue
+                    has_new_with_fi = True
+                    if pair in non_subnet_pairs or pair in corrob_pairs:
+                        fi_corrob = True
+                if has_new_with_fi:
+                    if fi_corrob:
+                        corrob_members.add(fi)
+                    else:
+                        uncorrob_members.add(fi)
+            if len(corrob_members) >= 2:
+                tag = "POTENTIAL SISTER CONCERN / COLLUSION"
+                alerts.append(
+                    f"  - ⚠️ **{tag}** (`{field}={val}`): {', '.join(_fmt_bid(b) for b in sorted(corrob_members))}"
                 )
-                continue
+            if uncorrob_members:
+                shown_uncorrob = sorted(uncorrob_members | (corrob_members if len(corrob_members) == 1 else set()))
+                if len(shown_uncorrob) >= 2 or (shown_uncorrob and corrob_members):
+                    info_notes.append(
+                        f"  - ℹ️ **INFO — SHARED IP /24 SUBNET (UNCORROBORATED)** (`{field}={val}`): {', '.join(_fmt_bid(b) for b in shown_uncorrob)} "
+                        f"— no corroborating CA/partner/email/PDF overlap found; likely shared ISP pool."
+                    )
+            continue
         tag = "POTENTIAL SISTER CONCERN / COLLUSION" if field in ("IP /24 Subnet", "DSC Organization", "Sister-Concern Street/Address", "Corporate Email Domain") else f"SHARED {field.upper()}"
-        alerts.append(f"  - ⚠️ **{tag}** (`{field}={val}`): {', '.join(uniq_firms)}")
+        alerts.append(f"  - ⚠️ **{tag}** (`{field}={val}`): {', '.join(_fmt_bid(b) for b in uniq_firms)}")
 
     if alerts:
         out.append(f"- **Bid-Rigging & Sister-Concern Check**: **⚠️ {len(alerts)} OVERLAP(S) DETECTED**")
@@ -992,8 +1176,8 @@ def _corroborate_flagged_bidder_docs(
     """For bidder pairs already flagged in bid-rigging alerts, scan _extracted_bidder/*.md
     and bidder_docs/*.pdf for shared CA/auditor emails, CA Membership Nos., GST Annexure-B
     partners, W/o-S/o relative links, filename patterns, and PDF metadata proximity."""
-    ext_dir = root / "_extracted_bidder"
-    if not flagged_pairs or not ext_dir.is_dir():
+    cache_dirs = _bidder_cache_dirs(root, existing_only=True)
+    if not flagged_pairs or not cache_dirs:
         return [], set()
 
     flagged_firms = {f for pair in flagged_pairs for f in pair}
@@ -1020,20 +1204,29 @@ def _corroborate_flagged_bidder_docs(
         return " ".join(tokens) if len(tokens) >= 2 else ""
 
     bdir = root / "bidder_docs"
-    # Resolve display stem -> markdown link (prefer raw PDF in bidder_docs/, else _extracted_bidder/)
+    # Resolve display stem -> markdown link (prefer raw PDF in bidder_docs/, else cache dir)
     doc_links: dict[tuple[str, str], str] = {}
 
-    def _reg_doc_link(firm: str, bid_id: str, clean_stem: str, md_name: str = "", pdf_rel: str = "") -> None:
+    def _reg_doc_link(
+        firm: str,
+        bid_id: str,
+        clean_stem: str,
+        md_name: str = "",
+        md_rel: str = "",
+        pdf_rel: str = "",
+    ) -> None:
         key = (firm, clean_stem)
         if pdf_rel:
-            doc_links[key] = f"[`{clean_stem}`]({pdf_rel})"
+            doc_links[key] = f"[`{clean_stem}`]({_quote_url_path(pdf_rel)})"
             return
         if key not in doc_links:
             cand_pdf = bdir / bid_id / f"{md_name[len(bid_id)+1:-3]}.pdf" if md_name.endswith(".md") else None
             if cand_pdf is not None and cand_pdf.is_file():
-                doc_links[key] = f"[`{clean_stem}`](bidder_docs/{bid_id}/{cand_pdf.name})"
+                doc_links[key] = f"[`{clean_stem}`]({_quote_url_path(f'bidder_docs/{bid_id}/{cand_pdf.name}')})"
+            elif md_rel:
+                doc_links[key] = f"[`{clean_stem}`]({_quote_url_path(md_rel)})"
             elif md_name:
-                doc_links[key] = f"[`{clean_stem}`](_extracted_bidder/{md_name})"
+                doc_links[key] = f"[`{clean_stem}`]({_quote_url_path(f'_extracted_bidder/{md_name}')})"
 
     def _fmt_doc(firm: str, stem: str) -> str:
         return doc_links.get((firm, stem), f"`{stem}`")
@@ -1049,17 +1242,27 @@ def _corroborate_flagged_bidder_docs(
     # firm -> list of (person_norm, rel_tag, related_norm, doc_stem) from W/o, S/o, D/o, H/o
     rel_links: dict[str, list[tuple[str, str, str, str]]] = defaultdict(list)
 
-    for md_file in sorted(ext_dir.glob("*.md")):
-        m_fn = re.match(r"^(\d+)_(.+)\.md$", md_file.name)
-        if not m_fn:
-            continue
-        bid_id, doc_slug = m_fn.group(1), m_fn.group(2)
+    seen_md_keys: set[tuple[str, str]] = set()
+    md_entries: list[tuple[Path, str, str, str]] = []
+    for cdir in cache_dirs:
+        for md_file in sorted(cdir.glob("*.md")):
+            m_fn = re.match(r"^(\d+)_(.+)\.md$", md_file.name)
+            if not m_fn:
+                continue
+            bid_id, doc_slug = m_fn.group(1), m_fn.group(2)
+            dedup_key = (bid_id, md_file.name)
+            if dedup_key in seen_md_keys:
+                continue
+            seen_md_keys.add(dedup_key)
+            md_entries.append((md_file, bid_id, doc_slug, cdir.relative_to(root).as_posix()))
+
+    for md_file, bid_id, doc_slug, cdir_rel in md_entries:
         firm = flagged_ids.get(bid_id)
         if not firm:
             continue
         # Strip leading IREPS numeric doc-id prefix (e.g. 83348392-LOCALCONTENT...)
         clean_stem = re.sub(r"^\d+[-_]", "", doc_slug).strip()
-        _reg_doc_link(firm, bid_id, clean_stem, md_name=md_file.name)
+        _reg_doc_link(firm, bid_id, clean_stem, md_name=md_file.name, md_rel=f"{cdir_rel}/{md_file.name}")
         norm_stem = re.sub(r"[^A-Z0-9]+", "", clean_stem.upper())
         if len(norm_stem) >= 12 and norm_stem not in generic_stems:
             firm_doc_stems[firm].append((clean_stem, norm_stem))
@@ -1076,10 +1279,17 @@ def _corroborate_flagged_bidder_docs(
         for mno in re.findall(r"\b(?:M\.?\s*No\.?|Membership\s*No\.?)\s*[:.\-#]?\s*(\d{5,7})\b", txt, re.I):
             ca_mno_hits[mno][firm].add(clean_stem)
 
-        # GST Annexure-B Partner/Director/Proprietor extraction
+        # GST Annexure-B Partner/Director/Proprietor extraction (bounded to Annexure-B section)
         m_ann = re.search(r"Annexure\s*-?\s*B\b|Details\s+of\s+(?:Managing|Authorized|Proprietor|Partner|Director)", txt, re.I)
         if m_ann:
             ann_txt = txt[m_ann.start():]
+            m_next_sec = re.search(
+                r"\n[ \t]*(?:#+\s*)?(?:Annexure\s*-?\s*[A-Z0-9]|Signature\b|Verification\b|Terms\s+and\s+Conditions\b|Page\s+\d+\s+of\s+\d+)",
+                ann_txt[len(m_ann.group(0)):],
+                re.I,
+            )
+            if m_next_sec:
+                ann_txt = ann_txt[: len(m_ann.group(0)) + m_next_sec.start()]
             for m_nm in re.finditer(r"(?:^|\n)[ \t]*Name[ \t]*(?:[:|]|[ \t]{2,})[ \t]*([A-Za-z][A-Za-z. \t]{3,55})", ann_txt):
                 raw_nm = m_nm.group(1).strip()
                 if re.search(r"\b(?:LEGAL|TRADE|ADDITIONAL|ENTERPRISES|INDUSTRIES|PRIVATE|LIMITED|PVT|LTD|STATE)\b", raw_nm, re.I):
@@ -1177,84 +1387,76 @@ def _corroborate_flagged_bidder_docs(
 
     # Raw PDF creation-time & creator/author proximity in bidder_docs/
     if bdir.is_dir():
-        try:
-            import pymupdf  # type: ignore
-        except ImportError:
-            pymupdf = None
-        if pymupdf is not None:
-            firm_pdfs: dict[str, list[tuple[str, datetime, str, str]]] = defaultdict(list)
-            for bid_id, firm in flagged_ids.items():
-                cand_dir = bdir / bid_id
-                pdf_list = sorted(cand_dir.glob("*.pdf")) if cand_dir.is_dir() else []
-                for pdf_path in pdf_list:
-                    try:
-                        with pymupdf.open(pdf_path) as doc:
-                            meta = doc.metadata or {}
-                    except (OSError, RuntimeError, ValueError) as exc:
-                        logger.warning("Failed to inspect PDF metadata for %s: %s", pdf_path, exc)
-                        continue
-                    cdate = str(meta.get("creationDate") or "")
-                    m_dt = re.search(r"D:(\d{14})", cdate)
-                    if not m_dt:
-                        continue
-                    try:
-                        dt = datetime.strptime(m_dt.group(1), "%Y%m%d%H%M%S")
-                    except ValueError:
-                        continue
-                    author = str(meta.get("author") or "").strip()
-                    creator = str(meta.get("creator") or "").strip()
-                    if not author and not creator:
-                        continue
-                    stem = re.sub(r"^\d+[-_]", "", pdf_path.stem).strip()
-                    _reg_doc_link(firm, bid_id, stem, pdf_rel=f"bidder_docs/{bid_id}/{pdf_path.name}")
-                    firm_pdfs[firm].append((stem, dt, author, creator))
+        firm_pdfs: dict[str, list[tuple[str, datetime, str, str]]] = defaultdict(list)
+        for bid_id, firm in flagged_ids.items():
+            cand_dir = bdir / bid_id
+            pdf_list = sorted(cand_dir.glob("*.pdf")) if cand_dir.is_dir() else []
+            for pdf_path in pdf_list:
+                try:
+                    with pymupdf.open(pdf_path) as doc:
+                        meta = doc.metadata or {}
+                except (OSError, RuntimeError, ValueError) as exc:
+                    logger.warning("Failed to inspect PDF metadata for %s: %s", pdf_path, exc)
+                    continue
+                cdate = str(meta.get("creationDate") or "")
+                dt = _parse_pdf_date_aware(cdate)
+                if dt is None:
+                    continue
+                author = str(meta.get("author") or "").strip()
+                creator = str(meta.get("creator") or "").strip()
+                if creator and _GENERIC_PDF_CREATOR_RE.search(creator):
+                    creator = ""
+                if not author and not creator:
+                    continue
+                stem = re.sub(r"^\d+[-_]", "", pdf_path.stem).strip()
+                _reg_doc_link(firm, bid_id, stem, pdf_rel=f"bidder_docs/{bid_id}/{pdf_path.name}")
+                firm_pdfs[firm].append((stem, dt, author, creator))
 
-            grouped_pdf: dict[tuple[str, str, str], dict[tuple[str, str], int]] = defaultdict(dict)
-            for f1, f2 in sorted(flagged_pairs):
-                for s1, dt1, a1, c1 in firm_pdfs.get(f1, []):
-                    for s2, dt2, a2, c2 in firm_pdfs.get(f2, []):
-                        gap_sec = int(abs((dt1 - dt2).total_seconds()))
-                        if gap_sec > 900:
-                            continue
-                        matched_tool = ""
-                        if c1 and c1 == c2:
-                            short_c = c1
-                            m_ch = re.search(r"(Chrome/[\d.]+|Edge/[\d.]+|Firefox/[\d.]+)", c1)
-                            if m_ch and len(c1) > 45:
-                                short_c = m_ch.group(1)
-                            elif len(c1) > 45:
-                                short_c = c1[:42] + "..."
-                            matched_tool = f"creator={short_c}"
-                        elif a1 and a1 == a2:
-                            matched_tool = f"author={a1[:42]}"
-                        if not matched_tool:
-                            continue
-                        gkey = (f1, f2, matched_tool)
-                        skey = (s1, s2)
-                        prev_gap = grouped_pdf[gkey].get(skey)
-                        if prev_gap is None or gap_sec < prev_gap:
-                            grouped_pdf[gkey][skey] = gap_sec
+        grouped_pdf: dict[tuple[str, str, str], dict[tuple[str, str], int]] = defaultdict(dict)
+        for f1, f2 in sorted(flagged_pairs):
+            for s1, dt1, a1, c1 in firm_pdfs.get(f1, []):
+                for s2, dt2, a2, c2 in firm_pdfs.get(f2, []):
+                    gap_sec = int(abs((dt1 - dt2).total_seconds()))
+                    if gap_sec > 900:
+                        continue
+                    matched_tool = ""
+                    if c1 and c1 == c2:
+                        short_c = c1[:42] + "..." if len(c1) > 45 else c1
+                        matched_tool = f"creator={short_c}"
+                    elif a1 and a1 == a2:
+                        matched_tool = f"author={a1[:42]}"
+                    if not matched_tool:
+                        continue
+                    gkey = (f1, f2, matched_tool)
+                    skey = (s1, s2)
+                    prev_gap = grouped_pdf[gkey].get(skey)
+                    if prev_gap is None or gap_sec < prev_gap:
+                        grouped_pdf[gkey][skey] = gap_sec
 
-            for (f1, f2, matched_tool), pair_gaps in sorted(grouped_pdf.items()):
-                ranked = sorted(pair_gaps.items(), key=lambda kv: (kv[1], kv[0][0], kv[0][1]))
-                min_gap = ranked[0][1]
-                mins, secs = divmod(min_gap, 60)
-                gap_str = f"{mins}m {secs}s" if mins else f"{secs}s"
-                sample_str = ", ".join(f"{_fmt_doc(f1, s1)} ↔ {_fmt_doc(f2, s2)}" for (s1, s2), _ in ranked[:2])
-                extra = f" (+{len(ranked) - 2} more pairs)" if len(ranked) > 2 else ""
-                corrob_pairs.add((f1, f2))
-                _add_sig((f1, f2), "near-simultaneous PDF creation using identical tools/scanners")
-                findings.append(
-                    f"  - 🔎 **CORROBORATING PDF METADATA PROXIMITY** (`{matched_tool}`, min `{gap_str}` apart): "
-                    f"{f1} ↔ {f2}: {sample_str}{extra}"
-                )
+        for (f1, f2, matched_tool), pair_gaps in sorted(grouped_pdf.items()):
+            ranked = sorted(pair_gaps.items(), key=lambda kv: (kv[1], kv[0][0], kv[0][1]))
+            min_gap = ranked[0][1]
+            mins, secs = divmod(min_gap, 60)
+            gap_str = f"{mins}m {secs}s" if mins else f"{secs}s"
+            sample_str = ", ".join(f"{_fmt_doc(f1, s1)} ↔ {_fmt_doc(f2, s2)}" for (s1, s2), _ in ranked[:2])
+            extra = f" (+{len(ranked) - 2} more pairs)" if len(ranked) > 2 else ""
+            corrob_pairs.add((f1, f2))
+            _add_sig((f1, f2), "near-simultaneous PDF creation using identical tools/scanners")
+            findings.append(
+                f"  - 🔎 **CORROBORATING PDF METADATA PROXIMITY** (`{matched_tool}`, min `{gap_str}` apart): "
+                f"{f1} ↔ {f2}: {sample_str}{extra}"
+            )
 
     # Descriptive inference summary per corroborated pair
     for (f1, f2), sigs in sorted(pair_signals.items()):
         sig_text = ", ".join(sigs[:-1]) + (f", and {sigs[-1]}" if len(sigs) > 1 else sigs[0])
+        if len(sigs) == 1:
+            sig_lead = f"An independent corroborating indicator — {sig_text} — points"
+        else:
+            sig_lead = f"Multiple independent corroborating indicators — {sig_text} — point"
         findings.append(
             f"  - 📋 **Bid-Rigging / Sister-Concern Inference ({f1} ↔ {f2})**: "
-            f"Multiple independent corroborating indicators — {sig_text} — point to probable common control, "
+            f"{sig_lead} to probable common control, "
             f"related-party association, or coordinated bid preparation/submission from a shared back-office. "
             f"Tender Committee should verify allied/sister-concern disclosures and evaluate potential conflict of interest "
             f"under **IRS Conditions of Contract Clause 20 (Code of Integrity)** before finalizing award."
@@ -1280,9 +1482,9 @@ def _check_eoffice(
     m_comp = re.search(r"Computer No:\s*(\d+)\s+File No:\s*([^\s]+)", eo_text)
     file_links: list[str] = []
     if notings_pdf.is_file():
-        file_links.append(f"[eoffice_notings.pdf]({notings_pdf.name})")
+        file_links.append(f"[eoffice_notings.pdf]({_quote_url_path(notings_pdf.name)})")
     if corr_pdf:
-        file_links.append(f"[{corr_pdf.name}]({corr_pdf.name})")
+        file_links.append(f"[{corr_pdf.name}]({_quote_url_path(corr_pdf.name)})")
     if (root / "eoffice_file_text.md").is_file():
         file_links.append("[eoffice_file_text.md](eoffice_file_text.md)")
     if m_comp:
@@ -1302,81 +1504,76 @@ def _check_eoffice(
             corr_entries.append((m_c.group(1), re.sub(r"\s+", " ", m_c.group(2)).strip(), m_c.group(3), m_c.group(4)))
 
     corr_doc = pymupdf.open(corr_pdf) if corr_pdf else None
-    has_cover_offset = 1 if (corr_doc and len(corr_doc) > 1 and "File No." in (corr_doc[0].get_text("text") or "")) else 0
-
-    def _corr_link(rec_no: str, subj: str, pgs: str) -> str:
-        p_start = int(pgs.split("-")[0])
-        if not corr_pdf or not corr_doc:
-            return f"{subj} (F/{pgs})"
-        pdf_pg = min(len(corr_doc), p_start + has_cover_offset)
-        rec_short = rec_no.split("/")[0]
-        if rec_short:
-            for cand_idx in range(max(0, p_start - 1), min(len(corr_doc), p_start + 5)):
-                if rec_short in (corr_doc[cand_idx].get_text("text") or ""):
-                    pdf_pg = cand_idx + 1
-                    break
-        return f"[{subj} (F/{pgs})]({corr_pdf.name}#page={pdf_pg})"
-
-    # Parse Notings with exact page numbers
-    notes_by_num: dict[int, tuple[int, str, str]] = {}
-    if notings_text:
-        cur_pg = 1
-        cur_num: int | None = None
-        cur_note_pg = 1
-        cur_lines: list[str] = []
-        cur_meta = ""
-
-        def _flush_note() -> None:
-            nonlocal cur_meta
-            if cur_num is None:
-                return
-            body = re.sub(r"<[^>]+>|\*+", "", " ".join(cur_lines))
-            body = re.sub(r"\s+", " ", body).replace("|", "/").strip()
-            notes_by_num[cur_num] = (cur_note_pg, cur_meta, body)
-            cur_meta = ""
-
-        for ln in notings_text.splitlines():
-            m_pg = re.match(r"^<!--\s*Page\s+(\d+)\s*-->$", ln.strip())
-            if m_pg:
-                cur_pg = int(m_pg.group(1))
-                continue
-            m_note = re.match(
-                r"^#{0,3}\s*\*{0,2}(?:\d{2}/\d{2}/\d{4}\s+\d{1,2}:\d{2}\s+[AP]M\s+)?Note\s+No\.?\s*#(\d+)\*{0,2}(.*)$",
-                ln.strip(),
-                re.I,
-            )
-            if m_note:
-                _flush_note()
-                cur_num = int(m_note.group(1))
-                cur_note_pg = cur_pg
-                cur_lines = [m_note.group(2).strip()] if m_note.group(2).strip() else []
-                m_inline_dt = re.search(r"(\d{2}/\d{2}/\d{4}\s+\d{1,2}:\d{2}\s+[AP]M)", ln)
-                if m_inline_dt:
-                    cur_meta = m_inline_dt.group(1)
-                continue
-            m_meta = re.match(r"^\*{0,2}(\d{2}/\d{2}/\d{4}\s+\d{1,2}:\d{2}\s+[AP]M(?:\s+[^*\n]+)?)\*{0,2}$", ln.strip())
-            if m_meta and cur_num is not None:
-                cur_meta = m_meta.group(1).strip()
-                continue
-            if cur_num is not None and ln.strip():
-                cur_lines.append(ln.strip())
-        _flush_note()
-
-    def _note_link(num: int) -> str:
-        if num in notes_by_num and notings_pdf.is_file():
-            pg = notes_by_num[num][0]
-            return f"[Note #{num} (p.{pg})]({notings_pdf.name}#page={pg})"
-        return f"Note #{num}"
-
-    def _find_notes(kw_pat: str) -> list[int]:
-        return [n for n, (_, _, b) in sorted(notes_by_num.items()) if re.search(kw_pat, b, re.I)]
-
-    def _find_corrs(kw_pat: str) -> list[tuple[str, str, str]]:
-        return [(r, s, p) for r, s, _, p in corr_entries if re.search(kw_pat, s, re.I)]
-
     rows: list[tuple[str, str, str]] = []
+    hist_bullets: list[str] = []
 
     try:
+        has_cover_offset = 1 if (corr_doc and len(corr_doc) > 1 and "File No." in (corr_doc[0].get_text("text") or "")) else 0
+
+        def _corr_link(rec_no: str, subj: str, pgs: str) -> str:
+            p_start = int(pgs.split("-")[0])
+            if not corr_pdf or not corr_doc or len(corr_doc) == 0:
+                return f"{subj} (F/{pgs})"
+            pdf_pg = _resolve_corr_pdf_page(corr_doc, rec_no, p_start, has_cover_offset)
+            return f"[{subj} (F/{pgs})]({_quote_url_path(corr_pdf.name)}#page={pdf_pg})"
+
+        # Parse Notings with exact page numbers
+        notes_by_num: dict[int, tuple[int, str, str]] = {}
+        if notings_text:
+            cur_pg = 1
+            cur_num: int | None = None
+            cur_note_pg = 1
+            cur_lines: list[str] = []
+            cur_meta = ""
+
+            def _flush_note() -> None:
+                nonlocal cur_meta
+                if cur_num is None:
+                    return
+                body = re.sub(r"<[^>]+>|\*+", "", " ".join(cur_lines))
+                body = re.sub(r"\s+", " ", body).replace("|", "/").strip()
+                notes_by_num[cur_num] = (cur_note_pg, cur_meta, body)
+                cur_meta = ""
+
+            for ln in notings_text.splitlines():
+                m_pg = re.match(r"^<!--\s*Page\s+(\d+)\s*-->$", ln.strip())
+                if m_pg:
+                    cur_pg = int(m_pg.group(1))
+                    continue
+                m_note = re.match(
+                    r"^#{0,3}\s*\*{0,2}(?:\d{2}/\d{2}/\d{4}\s+\d{1,2}:\d{2}\s+[AP]M\s+)?Note\s+No\.?\s*#(\d+)\*{0,2}(.*)$",
+                    ln.strip(),
+                    re.I,
+                )
+                if m_note:
+                    _flush_note()
+                    cur_num = int(m_note.group(1))
+                    cur_note_pg = cur_pg
+                    cur_lines = [m_note.group(2).strip()] if m_note.group(2).strip() else []
+                    m_inline_dt = re.search(r"(\d{2}/\d{2}/\d{4}\s+\d{1,2}:\d{2}\s+[AP]M)", ln)
+                    if m_inline_dt:
+                        cur_meta = m_inline_dt.group(1)
+                    continue
+                m_meta = re.match(r"^\*{0,2}(\d{2}/\d{2}/\d{4}\s+\d{1,2}:\d{2}\s+[AP]M(?:\s+[^*\n]+)?)\*{0,2}$", ln.strip())
+                if m_meta and cur_num is not None:
+                    cur_meta = m_meta.group(1).strip()
+                    continue
+                if cur_num is not None and ln.strip():
+                    cur_lines.append(ln.strip())
+            _flush_note()
+
+        def _note_link(num: int) -> str:
+            if num in notes_by_num and notings_pdf.is_file():
+                pg = notes_by_num[num][0]
+                return f"[Note #{num} (p.{pg})]({_quote_url_path(notings_pdf.name)}#page={pg})"
+            return f"Note #{num}"
+
+        def _find_notes(kw_pat: str) -> list[int]:
+            return [n for n, (_, _, b) in sorted(notes_by_num.items()) if re.search(kw_pat, b, re.I)]
+
+        def _find_corrs(kw_pat: str) -> list[tuple[str, str, str]]:
+            return [(r, s, p) for r, s, _, p in corr_entries if re.search(kw_pat, s, re.I)]
+
         # 1. AAC Vetting & Quantity Review (Proposed vs. Vetted vs. Procured)
         aac_vet_notes = _find_notes(r"AAC\s+(?:vetted|approved)|quantity\s+review")
         aac_c = _find_corrs(r"aac\s+vett|vetting\s+proposed\s+qty")
@@ -1435,27 +1632,30 @@ def _check_eoffice(
                     if lbl not in approvers:
                         approvers.append(lbl)
             by_str = f" by {', '.join(approvers[:2])}" if approvers else ""
+            call_details: list[str] = []
+            if float_notes:
+                call_details.append("tender floated")
+            if mii_notes:
+                call_details.append("Class-I MII noted")
+            if any(re.search(r"Tender Schedule.*authorised", notes_by_num[n][2], re.I) for n in call_notes):
+                call_details.append("Tender Schedule authorised")
+            det_str = f" ({', '.join(call_details)})" if call_details else ""
             rows.append((
                 "Approval for Calling Tender & Class-I MII",
-                f"✅ Approved{by_str} (Open Tender RDSO, Class-I LC corrected, Tender Schedule authorised)",
+                f"✅ Approved{by_str}{det_str}",
                 ", ".join(_note_link(n) for n in call_notes[:5]),
             ))
 
         # 4. History Sheet (Previous Rates, Stock, Delivery & Surplus)
         hist_c = _find_corrs(r"history\s+sheet")
-        hist_bullets: list[str] = []
         if hist_c:
             hist_status = "✅ Linked for LPR/previous rates check" if corr_pdf else "⚠️ Capture correspondence PDF to extract previous PO rates"
-            if corr_doc is not None and corr_pdf is not None:
+            if corr_doc is not None and corr_pdf is not None and len(corr_doc) > 0:
+                corr_url = _quote_url_path(corr_pdf.name)
                 r0, _, p0 = hist_c[0]
                 p_s = int(p0.split("-")[0])
                 p_e = int(p0.split("-")[-1])
-                pdf_s = min(len(corr_doc), p_s + has_cover_offset)
-                rec_short0 = r0.split("/")[0]
-                for ci in range(max(0, p_s - 1), min(len(corr_doc), p_s + 5)):
-                    if rec_short0 and rec_short0 in (corr_doc[ci].get_text("text") or ""):
-                        pdf_s = ci + 1
-                        break
+                pdf_s = _resolve_corr_pdf_page(corr_doc, r0, p_s, has_cover_offset)
                 span = max(1, p_e - p_s + 1)
                 h_txt = "\n".join(
                     (corr_doc[idx].get_text("text") or "")
@@ -1471,7 +1671,7 @@ def _check_eoffice(
                     c24, c25, c26, c27, gaac, dstock, dmths = m_cons.groups()
                     hs_parts.append(f"Depot Stock `{dstock}` ({dmths}); Global AAC `{gaac}`")
                     hist_bullets.append(
-                        f"- **History Sheet Stock & Consumption ([`{corr_pdf.name}` p.{pdf_s}]({corr_pdf.name}#page={pdf_s}))**: "
+                        f"- **History Sheet Stock & Consumption ([`{corr_pdf.name}` p.{pdf_s}]({corr_url}#page={pdf_s}))**: "
                         f"Consumption `23-24={c24}`, `24-25={c25}`, `25-26={c26}`, `26-27={c27}` | Global AAC=`{gaac}` | Depot Stock=`{dstock}` ({dmths})"
                     )
                 m_udm = re.search(r"Stock Qty\s+([\d.]+)\s*Nos\..*?Stock Value\s+([\d.]+)", h_txt, re.S | re.I)
@@ -1480,7 +1680,7 @@ def _check_eoffice(
                     hs_parts.append(f"UDM Stock `{u_qty:,.0f}`")
                     udm_pg = min(len(corr_doc), pdf_s + 1)
                     hist_bullets.append(
-                        f"- **UDM User/Consignee Ledger Stock ([`{corr_pdf.name}` p.{udm_pg}]({corr_pdf.name}#page={udm_pg}))**: `{u_qty:,.0f}` nos. (`Rs.{u_val:,.0f}`)"
+                        f"- **UDM User/Consignee Ledger Stock ([`{corr_pdf.name}` p.{udm_pg}]({corr_url}#page={udm_pg}))**: `{u_qty:,.0f}` nos. (`Rs.{u_val:,.0f}`)"
                     )
 
                 # Same-Railway depot stock/months over-stock & closed-depot check
@@ -1505,11 +1705,11 @@ def _check_eoffice(
                     if closed_with_stock:
                         hs_parts.append(f"⚠️ Closed-depot stock ({len(closed_with_stock)})")
                         hist_bullets.append(
-                            f"- **⚠️ Same-Rly Closed Depot with Stock ([`{corr_pdf.name}` p.{pdf_s}]({corr_pdf.name}#page={pdf_s}))**: {', '.join(closed_with_stock)}"
+                            f"- **⚠️ Same-Rly Closed Depot with Stock ([`{corr_pdf.name}` p.{pdf_s}]({corr_url}#page={pdf_s}))**: {', '.join(closed_with_stock)}"
                         )
                     if high_mths:
                         hist_bullets.append(
-                            f"- **Same-Rly Depot High-Month Stock (>=6 mths, [`{corr_pdf.name}` p.{pdf_s}]({corr_pdf.name}#page={pdf_s}))**: {', '.join(high_mths)} "
+                            f"- **Same-Rly Depot High-Month Stock (>=6 mths, [`{corr_pdf.name}` p.{pdf_s}]({corr_url}#page={pdf_s}))**: {', '.join(high_mths)} "
                             "(check inter-depot balancing)"
                         )
 
@@ -1538,7 +1738,7 @@ def _check_eoffice(
                     sts = {r[5] for r in prows}
                     vshort = vend.split("-")[0].strip()[:26]
                     ma_note = ""
-                    if "OX" in sts or (pqty >= 10 and (rqty / pqty) < 0.5):
+                    if "OX" in sts or ("OP" in sts and pqty >= 10 and (rqty / pqty) < 0.5):
                         hs_mas = _extract_ma_ids_for_po(blk, po_no)
                         if re.fullmatch(r"\d{14}", po_no):
                             _, parsed_hs_po, parsed_hs_mas = _fetch_ireps_po_and_mas_text(
@@ -1555,7 +1755,7 @@ def _check_eoffice(
                                 ma_note = " [IREPS PO verified, 0 cited MAs]"
                     if "OX" in sts:
                         ox_list.append(f"`{po_no}` ({vshort}, `{pqty}` nos. @ `Rs.{rate:,.0f}`{ma_note})")
-                    elif pqty >= 10 and (rqty / pqty) < 0.5:
+                    elif "OP" in sts and pqty >= 10 and (rqty / pqty) < 0.5:
                         low_deliv.append(f"`{po_no}` ({vshort}, `{rqty}/{pqty}` = `{rqty/pqty*100:.1f}%` @ `Rs.{rate:,.0f}`{ma_note})")
                     if len(po_summ) < 4:
                         po_summ.append(f"`{po_no}` ({dt}, {vshort}: `Rs.{rate:,.0f}`, `{rqty}/{pqty}` {','.join(sorted(sts))})")
@@ -1563,18 +1763,18 @@ def _check_eoffice(
                 last_pg = min(len(corr_doc), pdf_s + span - 1)
                 if po_summ:
                     hist_bullets.append(
-                        f"- **History Sheet SR POs (Last 3 Yrs, [`{corr_pdf.name}` p.{ord_pg}]({corr_pdf.name}#page={ord_pg}))**: {'; '.join(po_summ)}"
+                        f"- **History Sheet SR POs (Last 3 Yrs, [`{corr_pdf.name}` p.{ord_pg}]({corr_url}#page={ord_pg}))**: {'; '.join(po_summ)}"
                     )
                 if ox_list:
                     hs_parts.append(f"⚠️ {len(ox_list)} `OX` PO(s)")
                     hist_bullets.append(
-                        f"- **⚠️ Cancelled/Expired (`OX`) POs in History Sheet ([`{corr_pdf.name}` p.{last_pg}]({corr_pdf.name}#page={last_pg}))**: {'; '.join(ox_list)} "
+                        f"- **⚠️ Cancelled/Expired (`OX`) POs in History Sheet ([`{corr_pdf.name}` p.{last_pg}]({corr_url}#page={last_pg}))**: {'; '.join(ox_list)} "
                         "— *Inference: Prior non-supply/cancellation on these vendors; verify any Risk Purchase/LD or adverse performance before considering them, and note unexecuted qty carried into current demand.*"
                     )
                 if low_deliv:
                     hs_parts.append(f"⚠️ {len(low_deliv)} low-delivery PO(s)")
                     hist_bullets.append(
-                        f"- **⚠️ Low-Delivery (<50%) Open POs ([`{corr_pdf.name}` p.{ord_pg + 1 if ord_pg < last_pg else ord_pg}]({corr_pdf.name}#page={ord_pg + 1 if ord_pg < last_pg else ord_pg}))**: {'; '.join(low_deliv)} "
+                        f"- **⚠️ Low-Delivery (<50%) Open POs ([`{corr_pdf.name}` p.{ord_pg + 1 if ord_pg < last_pg else ord_pg}]({corr_url}#page={ord_pg + 1 if ord_pg < last_pg else ord_pg}))**: {'; '.join(low_deliv)} "
                         "— *Inference: Slow supply against open dues; verify delivery progress & validity of dues (and exercise caution before operating +30% Option Clause).* "
                     )
 
@@ -1588,7 +1788,7 @@ def _check_eoffice(
                     top_sur = ", ".join(f"{r[0]} {r[1].strip()}: `{float(r[2]):,.0f}`" for r in sur_rows[:5])
                     hs_parts.append(f"⚠️ Other-Rly Surplus `{sur_tot:,.0f}`")
                     hist_bullets.append(
-                        f"- **⚠️ Over-Stock/Surplus in Other Railways ([`{corr_pdf.name}` p.{last_pg}]({corr_pdf.name}#page={last_pg}))**: `{sur_tot:,.0f}` nos. ({top_sur}) "
+                        f"- **⚠️ Over-Stock/Surplus in Other Railways ([`{corr_pdf.name}` p.{last_pg}]({corr_url}#page={last_pg}))**: `{sur_tot:,.0f}` nos. ({top_sur}) "
                         "— *Inference: Surplus stock is available on other Zonal Railways; TC/Finance may verify whether inter-railway transfer can offset part of the fresh procurement.*"
                     )
 
@@ -1664,32 +1864,50 @@ def _check_finance_and_capacity_risks(
     if not fin_text:
         return out
 
-    # 1. Parse bidder Basic & min TUR from fin_text
+    # 1. Parse bidder Basic & min TUR from fin_text (track per item so multi-item tenders don't overwrite earlier items)
     bid_basic: dict[str, tuple[str, float]] = {}
     bid_tur: dict[str, tuple[str, float]] = {}
+    by_basic: dict[tuple[str, float], list[str]] = defaultdict(list)
+    by_tur: dict[tuple[str, float], list[str]] = defaultdict(list)
+    seen_item_bid: set[tuple[str, str]] = set()
+    item_hdr_re = re.compile(r"\|\s*([0-9A-Z]+)\s*/\s*[YN]\s*\|")
     row_re = re.compile(
-        r"\|\s*([^|/]+?)\s*/\s*\(\s*(L\d+)\s*\)\s*/\s*\[(\d+)\][^|]*\|\s*([\d.]+)\s*\|\s*"
-        r"Basic Rate-\s*Rs\.([\d.]+),.*?\|\s*([\d.]+)",
-        re.S,
+        r"\|\s*([^|/\n]+?)\s*/\s*\(\s*(L\d+(?:/L\d+)*)\s*\)\s*/\s*\[(\d+)\][^|]*\|\s*([\d,.]+)\s*\|\s*"
+        r"Basic\s*Rate-\s*Rs\.?\s*([\d,.]+),[^|]*\|\s*([\d,.]+)",
+        re.I,
     )
-    for m in row_re.finditer(fin_text):
-        nm, bid_id, basic, tur = m.group(1).split("-")[0].strip(), m.group(3), float(m.group(5)), float(m.group(6))
-        bid_basic[bid_id] = (nm, basic)
+    events: list[tuple[int, str, Any]] = []
+    for hm in item_hdr_re.finditer(fin_text):
+        events.append((hm.start(), "item", hm.group(1)))
+    for rm in row_re.finditer(fin_text):
+        events.append((rm.start(), "row", rm))
+    events.sort(key=lambda e: e[0])
+    cur_item = "default"
+    for _, kind, payload in events:
+        if kind == "item":
+            cur_item = payload
+            continue
+        m = payload
+        nm = m.group(1).split("-")[0].strip()
+        bid_id = m.group(3)
+        basic = _parse_num(m.group(5))
+        tur = _parse_num(m.group(6))
+        if bid_id not in bid_basic or basic < bid_basic[bid_id][1]:
+            bid_basic[bid_id] = (nm, basic)
         if bid_id not in bid_tur or tur < bid_tur[bid_id][1]:
             bid_tur[bid_id] = (nm, tur)
+        ikey = (cur_item, bid_id)
+        if ikey not in seen_item_bid:
+            seen_item_bid.add(ikey)
+            by_basic[(cur_item, basic)].append(f"{nm} (`{bid_id}`)")
+            by_tur[(cur_item, tur)].append(f"{nm} (`{bid_id}`)")
 
     # Cartel / Identical Rates Check (Part B Para 4.1)
-    by_basic: dict[float, list[str]] = defaultdict(list)
-    by_tur: dict[float, list[str]] = defaultdict(list)
-    for bid_id, (nm, b) in bid_basic.items():
-        by_basic[b].append(f"{nm} (`{bid_id}`)")
-    for bid_id, (nm, t) in bid_tur.items():
-        by_tur[t].append(f"{nm} (`{bid_id}`)")
-    dup_basic = {r: fs for r, fs in by_basic.items() if len(fs) > 1}
-    dup_tur = {r: fs for r, fs in by_tur.items() if len(fs) > 1}
+    dup_basic = {k: fs for k, fs in by_basic.items() if len(fs) > 1}
+    dup_tur = {k: fs for k, fs in by_tur.items() if len(fs) > 1}
     if dup_basic or dup_tur:
-        parts = [f"Basic `Rs.{r:,.0f}`: {', '.join(fs)}" for r, fs in dup_basic.items()] + [
-            f"TUR `Rs.{r:,.0f}`: {', '.join(fs)}" for r, fs in dup_tur.items()
+        parts = [f"Basic `Rs.{r:,.0f}`" + (f" [{it}]" if it != "default" else "") + f": {', '.join(fs)}" for (it, r), fs in dup_basic.items()] + [
+            f"TUR `Rs.{r:,.0f}`" + (f" [{it}]" if it != "default" else "") + f": {', '.join(fs)}" for (it, r), fs in dup_tur.items()
         ]
         out.append(f"- **Cartel / Identical Rates (`Part B Para 4.1`)**: **⚠️ IDENTICAL RATES DETECTED** — {'; '.join(parts[:4])}")
     elif bid_tur:
@@ -1741,6 +1959,8 @@ def _check_finance_and_capacity_risks(
         cap_issues: list[str] = []
         audit_issues: list[str] = []
         checked_uv = 0
+        cap_checked = 0
+        qa_checked = 0
         today = datetime.now().date()
         for vid, vname in vids:
             m_blk = re.search(rf"\(ID-\s*{re.escape(vid)}\)(.*?)(?=\(ID-\s*\d+\)|\Z)", uvam_txt, re.S)
@@ -1751,17 +1971,28 @@ def _check_finance_and_capacity_risks(
             short_v = vname.split("-")[0].strip()
             m_cap = re.search(r"Capacity\s*\(PA\)\s*[:-]+\s*([\d,]+)", blk, re.I)
             if m_cap and total_qty > 0:
+                cap_checked += 1
                 cap = _parse_num(m_cap.group(1))
                 if cap < total_qty:
                     cap_issues.append(f"`{short_v}` (`ID-{vid}`): Capacity `{int(cap)}` < Tender Qty `{int(total_qty)}`")
             m_qa = re.search(r"Next\s*Quality\s*Audit\s*Date\s*:\s*(\d{2}/\d{2}/\d{4})", blk, re.I)
             if m_qa:
-                qa_dt = datetime.strptime(m_qa.group(1), "%d/%m/%Y").date()
-                if qa_dt < today:
-                    audit_issues.append(f"`{short_v}` (`ID-{vid}`): Quality Audit expired `{m_qa.group(1)}`")
+                try:
+                    qa_dt = datetime.strptime(m_qa.group(1), "%d/%m/%Y").date()
+                except ValueError:
+                    audit_issues.append(f"`{short_v}` (`ID-{vid}`): invalid Quality Audit date `{m_qa.group(1)}`")
+                else:
+                    qa_checked += 1
+                    if qa_dt < today:
+                        audit_issues.append(f"`{short_v}` (`ID-{vid}`): Quality Audit expired `{m_qa.group(1)}`")
         if checked_uv:
             if cap_issues or audit_issues:
                 out.append(f"- **UVAM Capacity & Quality Audit**: **⚠️ REVIEW** — {'; '.join(cap_issues + audit_issues)}")
+            elif qa_checked < checked_uv or (total_qty > 0 and cap_checked < checked_uv):
+                out.append(
+                    f"- **UVAM Capacity & Quality Audit**: **ℹ️ PARTIAL** — Checked `{checked_uv}` UVAM-matched bidder(s) "
+                    f"(Capacity present for `{cap_checked}/{checked_uv}`, QA date present for `{qa_checked}/{checked_uv}`); manual check needed for missing field(s)"
+                )
             else:
                 out.append(f"- **UVAM Capacity & Quality Audit**: **PASS — All `{checked_uv}` UVAM-matched bidders have valid Quality Audit dates and Capacity (PA) >= Tender Qty**")
 
@@ -1781,14 +2012,21 @@ def _check_quantity_review(root: Path, eo_text: str, nit_text: str, tc_text: str
             "- **⚠️ TECHNICAL MEMBER CERTIFICATION REQUIRED**: Automated Quantity Review could not be performed — Technical Member must certify the Quantity Review.",
         ]
 
-    # Parse TOC lines in eoffice_file_text.md that have page ranges like "151-152"
+    # Parse TOC lines in eoffice_file_text.md that have folio numbers/ranges (avoiding FY like 2025-26)
     qty_keywords = re.compile(r"(aac|vetting|qws|sps|indent|draft\s*proposal|quantity)", re.I)
     toc_hits: list[tuple[str, int, int]] = []
     for line in eo_text.splitlines():
-        m_pg = re.search(r"\b(\d{1,4})-(\d{1,4})\b", line)
-        if not m_pg or not qty_keywords.search(line):
+        if not qty_keywords.search(line):
             continue
-        p_start, p_end = int(m_pg.group(1)), int(m_pg.group(2))
+        m_pg = re.search(r"\d{2}/\d{2}/\d{2}\s+\d{2}:\d{2}\s+[AP]M\s+(\d{1,4})(?:-(\d{1,4}))?\b", line)
+        if not m_pg:
+            m_pg = re.search(r"\s+(\d{1,4})(?:-(\d{1,4}))?\s*$", line)
+            if m_pg and re.fullmatch(r"(?:19|20)\d{2}-\d{2}", m_pg.group(0).strip()):
+                continue
+        if not m_pg:
+            continue
+        p_start = int(m_pg.group(1))
+        p_end = int(m_pg.group(2) or m_pg.group(1))
         if 1 <= p_start <= p_end:
             cols = [c.strip() for c in re.split(r"\t+|\s{2,}", line.strip()) if c.strip()]
             title = next((c for c in cols if qty_keywords.search(c) and not re.match(r"^\d+/\d{4}/", c)), line.strip()[:80])
@@ -1803,11 +2041,12 @@ def _check_quantity_review(root: Path, eo_text: str, nit_text: str, tc_text: str
             "- **⚠️ TECHNICAL MEMBER CERTIFICATION REQUIRED**: Automated Quantity Review could not be performed — Technical Member must certify the Quantity Review.",
         ]
 
+    complete_url = _quote_url_path(complete_pdf.name)
     out.append(
         "- **eOffice Quantity Review Index**: Found "
         f"`{len(toc_hits)}` relevant TOC folio(s): "
         + ", ".join(
-            f"[{t} (F/{s}-{e})]({complete_pdf.name}#page={s + 1 if s > 0 else 1})"
+            f"[{t} ({f'F/{s}' if s == e else f'F/{s}-{e}'})]({complete_url}#page={s + 1 if s > 0 else 1})"
             for t, s, e in toc_hits[:6]
         )
     )
@@ -1855,17 +2094,18 @@ def _check_quantity_review(root: Path, eo_text: str, nit_text: str, tc_text: str
                         vetted_found = True
                         m_qv = re.search(r"Q\.V\.NO[:\s]*([^\n]+)", txt, re.I)
                         m_dt = re.search(r"DATE[:\s]*(\d{2}\.\d{2}\.\d{4})", txt, re.I)
-                        m_tot = re.search(r"TOTAL\s+(\d+)\s+Numbers", txt, re.I)
+                        m_tot = re.search(r"TOTAL\s+([\d,]+(?:\.\d+)?)\s+Numbers", txt, re.I)
                         qv_s = re.sub(r"\s+", " ", m_qv.group(1)).strip() if m_qv else "?"
                         dt_s = m_dt.group(1) if m_dt else "?"
-                        tot_s = m_tot.group(1) if m_tot else "?"
+                        tot_val = int(round(_parse_num(m_tot.group(1)))) if m_tot else None
+                        tot_s = str(tot_val) if tot_val is not None else "?"
                         if (qv_s, tot_s) in seen_qv:
                             continue
                         seen_qv.add((qv_s, tot_s))
-                        if m_tot:
-                            vetted_aac_val = int(m_tot.group(1))
+                        if tot_val is not None:
+                            vetted_aac_val = tot_val
                         out.append(
-                            f"- **Finance Quantity Vetting ([`{complete_pdf.name}` p.{pno}]({complete_pdf.name}#page={pno}))**: "
+                            f"- **Finance Quantity Vetting ([`{complete_pdf.name}` p.{pno}]({complete_url}#page={pno}))**: "
                             f"`Q.V.No {qv_s}`, Date=`{dt_s}`, Vetted AAC Total=`{tot_s}` nos."
                         )
 
@@ -1875,14 +2115,16 @@ def _check_quantity_review(root: Path, eo_text: str, nit_text: str, tc_text: str
                     if "quantity working sheet" in txt.lower():
                         # Find 7-number summary row (AAC, AAC_NCP, IP, CP, STOCK, DUES, NPQ)
                         # Prefer the last row where IP + CP - (STOCK + DUES) == NPQ (the Total row before LPR)
+                        num_tok = r"([\d,]+(?:\.\d+)?)"
                         all_7 = re.findall(
-                            r"(?=\n(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s*\n)",
+                            rf"^[ \t]*{num_tok}\s+{num_tok}\s+{num_tok}\s+{num_tok}\s+{num_tok}\s+{num_tok}\s+{num_tok}[ \t]*$",
                             txt,
+                            re.M,
                         )
                         valid_7 = [
-                            [int(x) for x in grp]
+                            [int(round(_parse_num(x))) for x in grp]
                             for grp in all_7
-                            if int(grp[2]) + int(grp[3]) - (int(grp[4]) + int(grp[5])) == int(grp[6])
+                            if abs(_parse_num(grp[2]) + _parse_num(grp[3]) - (_parse_num(grp[4]) + _parse_num(grp[5])) - _parse_num(grp[6])) < 0.5
                         ]
                         if valid_7:
                             aac, aac_ncp, ip_q, cp_q, stk, dues, npq = valid_7[-1]
@@ -1914,7 +2156,7 @@ def _check_quantity_review(root: Path, eo_text: str, nit_text: str, tc_text: str
                     # Sum consignee quantities like "70 Nos." in Schedule of Requirements (before Delivery Schedule text)
                     sched_part = joined_ns.split("Schedule of Requirements")[-1]
                     sched_part = re.split(r"(?:Delivery\s+Schedule|For\s+Non-Stock|Consignee\s+wise\s+Delivery)", sched_part, maxsplit=1, flags=re.I)[0]
-                    qtys = [int(x) for x in re.findall(r"\b(\d+)\s+Nos\.", sched_part, re.I)]
+                    qtys = [int(round(_parse_num(x))) for x in re.findall(r"\b([\d,]+(?:\.\d+)?)\s+Nos\.", sched_part, re.I)]
                     if qtys:
                         ns_indent_qty = sum(qtys)
 
@@ -1935,9 +2177,8 @@ def _check_quantity_review(root: Path, eo_text: str, nit_text: str, tc_text: str
             if stock_qty:
                 stk_res = "**PASS**" if npq == int(stock_qty) else f"**⚠️ MISMATCH ({npq} vs {int(stock_qty)})**"
                 stk_match = f", NIT Stock match={stk_res}"
-            ns_match = ""
             out.append(
-                f"- **Stock Quantity Working Sheet ([`{complete_pdf.name}` p.{qws_page}]({complete_pdf.name}#page={qws_page}))**: "
+                f"- **Stock Quantity Working Sheet ([`{complete_pdf.name}` p.{qws_page}]({complete_url}#page={qws_page}))**: "
                 f"`IP({ip_q}) + CP({cp_q}) - [Stock({stk}) + Dues({dues})] = NPQ({npq})` ({math_flag}{aac_match}{stk_match})"
             )
 
@@ -1946,7 +2187,7 @@ def _check_quantity_review(root: Path, eo_text: str, nit_text: str, tc_text: str
             if ns_qty:
                 ns_match = f" — NIT Non-Stock match={'**PASS**' if ns_indent_qty == int(ns_qty) else f'**⚠️ MISMATCH ({ns_indent_qty} vs {int(ns_qty)})**'}"
             out.append(
-                f"- **Non-Stock Demand/Indent ([`{complete_pdf.name}` p.{ns_indent_page}]({complete_pdf.name}#page={ns_indent_page}))**: "
+                f"- **Non-Stock Demand/Indent ([`{complete_pdf.name}` p.{ns_indent_page}]({complete_url}#page={ns_indent_page}))**: "
                 f"`{ns_indent_no or 'NS Indent'}` summed qty=`{ns_indent_qty}` nos.{ns_match}"
             )
 
@@ -1956,7 +2197,8 @@ def _check_quantity_review(root: Path, eo_text: str, nit_text: str, tc_text: str
             tot_flag = "**PASS**" if src_total == nit_total else f"**⚠️ MISMATCH (`{src_total} != {nit_total}`)**"
             out.append(f"- **Total Quantity Reconciliation**: `eOffice NPQ({qws_summary['npq']}) + NS Indent({ns_indent_qty}) = {src_total}` vs `NIT Total({nit_total})` -> {tot_flag}")
 
-        stock_ok = (stock_qty == 0) or (qws_summary is not None and qws_summary["npq"] == int(stock_qty) and vetted_found)
+        aac_ok = (vetted_aac_val is None) or (qws_summary is not None and qws_summary["aac_ncp"] == vetted_aac_val)
+        stock_ok = (stock_qty == 0) or (qws_summary is not None and qws_summary["npq"] == int(stock_qty) and vetted_found and aac_ok)
         ns_ok = (ns_qty == 0) or (ns_indent_qty is not None and ns_indent_qty == int(ns_qty))
         if not (stock_ok and ns_ok) or (qws_summary is None and ns_indent_qty is None):
             out.append(
@@ -1982,7 +2224,8 @@ def _extract_complete_eoffice_highlights(root: Path) -> list[str]:
             for idx, pg in enumerate(ndoc):
                 t = (pg.get_text("text") or "").strip()
                 for m in re.finditer(r"(Note\s*(?:No\.?)?\s*#?\s*\d+[^\n]{0,100})", t, re.I):
-                    nhits.append(f"p.{idx+1}: `{re.sub(r'\\s+', ' ', m.group(1)).strip()}`")
+                    hit_s = re.sub(r"\s+", " ", m.group(1)).strip()
+                    nhits.append(f"p.{idx+1}: `{hit_s}`")
             out.append(f"- **eOffice Notings (`eoffice_notings.pdf`)**: `{len(ndoc)}` pages" + (f" ({', '.join(nhits[-8:])})" if nhits else ""))
         finally:
             ndoc.close()
@@ -2001,7 +2244,8 @@ def _extract_complete_eoffice_highlights(root: Path) -> list[str]:
             if not txt:
                 continue
             for m in re.finditer(r"(Note\s*(?:No\.?)?\s*#?\s*\d+[^\n]{0,100})", txt, re.I):
-                noting_hits.append(f"p.{idx+1}: `{re.sub(r'\\s+', ' ', m.group(1)).strip()}`")
+                hit_s = re.sub(r"\s+", " ", m.group(1)).strip()
+                noting_hits.append(f"p.{idx+1}: `{hit_s}`")
         if noting_hits:
             out.append(f"  - Noting references: {', '.join(noting_hits[:10])}")
         # Scan key recent correspondence/noting pages generically
@@ -2036,8 +2280,11 @@ def _hidden_eoffice_notings_digest(root: Path) -> str:
         nonlocal cur_meta
         if cur_num is None:
             return
-        body = re.sub(r"<[^>]+>|\*+", "", " ".join(cur_lines))
-        body = re.sub(r"Generated from eOffice by[^\n]+", "", body, flags=re.I)
+        cleaned_lines = [
+            re.sub(r"Generated from eOffice by.*$", "", x, flags=re.I).strip()
+            for x in cur_lines
+        ]
+        body = re.sub(r"<[^>]+>|\*+", "", " ".join(x for x in cleaned_lines if x))
         body = re.sub(r"\s+", " ", body).strip()
         if body:
             notes.append((cur_num, cur_pg_num, cur_meta, body[:200]))
@@ -2075,7 +2322,8 @@ def _hidden_eoffice_notings_digest(root: Path) -> str:
         f"- Note #{n} (p.{pg}" + (f", {meta}" if meta else "") + f"): {txt}"
         for n, pg, meta, txt in notes
     ]
-    return "<!--\nEOFFICE_NOTINGS_DIGEST (for LLM History of the Case review; hidden in HTML):\n" + "\n".join(lines) + "\n-->"
+    digest_body = "\n".join(lines).replace("-->", "-- >")
+    return "<!--\nEOFFICE_NOTINGS_DIGEST (for LLM History of the Case review; hidden in HTML):\n" + digest_body + "\n-->"
 
 
 def _notings_qty_fallback(root: Path, has_corr_pdf: bool = False) -> list[str]:
@@ -2087,6 +2335,7 @@ def _notings_qty_fallback(root: Path, has_corr_pdf: bool = False) -> list[str]:
     nit_tot_q = _parse_num(m_nit_q.group(1)) if m_nit_q else 0.0
     cur_pg = 1
     cur_note = ""
+    cur_note_pg = 1
     note_blocks: list[tuple[str, int, str]] = []
     buf: list[str] = []
     for ln in notings_md.splitlines():
@@ -2097,13 +2346,14 @@ def _notings_qty_fallback(root: Path, has_corr_pdf: bool = False) -> list[str]:
         m_n = re.match(r"^#\s*\*?\*?Note\s*(?:No\.?)?\s*#?\s*(\d+)", ln.strip(), re.I)
         if m_n:
             if cur_note and buf:
-                note_blocks.append((cur_note, cur_pg, "\n".join(buf)))
+                note_blocks.append((cur_note, cur_note_pg, "\n".join(buf)))
             cur_note = m_n.group(1)
+            cur_note_pg = cur_pg
             buf = []
         elif cur_note:
             buf.append(ln)
     if cur_note and buf:
-        note_blocks.append((cur_note, cur_pg, "\n".join(buf)))
+        note_blocks.append((cur_note, cur_note_pg, "\n".join(buf)))
 
     qty_hits: list[str] = []
     for n_no, n_pg, blk in note_blocks:

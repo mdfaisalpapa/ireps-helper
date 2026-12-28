@@ -16,6 +16,8 @@ from tender_audit.checks import (
     _resolve_uvam_status_by_bid_id,
     build_verified_facts,
 )
+from tender_audit.checks_common import _atomic_write_text, _parse_num
+from tender_audit.ireps_parser import parse_ireps_folder
 from tender_audit.logging_utils import attach_tender_log, get_logger
 
 logger = get_logger(__name__)
@@ -42,6 +44,15 @@ def generate_draft_tcm(root: Path) -> Path:
     root = Path(root).expanduser().resolve()
     with attach_tender_log(root):
         return _generate_draft_tcm_impl(root)
+
+
+def _rank_sort_key(rank: str) -> tuple[int, str]:
+    m = re.fullmatch(r"L(\d+)", rank.strip(), re.I)
+    return (int(m.group(1)), rank) if m else (9999, rank)
+
+
+def _fmt_qty(qty: float) -> str:
+    return f"{int(qty)}" if abs(qty - round(qty)) < 1e-6 else f"{qty:g}"
 
 
 def _generate_draft_tcm_impl(root: Path) -> Path:
@@ -91,29 +102,66 @@ def _generate_draft_tcm_impl(root: Path) -> Path:
                     return f"- **{key}**: {parts[1]}"
         return ""
 
-    # Parse bidders from ireps_fin_tabulation.md
+    # Parse bidders via HTML-first ParsedIreps (handles group tenders & commas), fallback to MD regex
     uvam_status = _resolve_uvam_status_by_bid_id(root, fin_text)
-    row_re = re.compile(
-        r"\|\s*([^|/]+?)\s*/\s*\(\s*(L\d+)\s*\)\s*/\s*\[(\d+)\][^|]*\|\s*([\d.]+)\s*\|\s*"
-        r"Basic Rate-\s*Rs\.([\d.]+),\s*Uncond\. Discount-\s*([\d.]+)%,\s*"
-        r"Packing Charges-\s*Rs\.([\d.]+),\s*Forwarding-\s*Rs\.([\d.]+)\s*"
-        r"Freight-\s*Rs\.([\d.]+),\s*GST-\s*Extra\s*([\d.]+)%\s*\|\s*([\d.]+)",
-        re.S,
-    )
     bidders: dict[str, dict] = {}
-    for m in row_re.finditer(fin_text):
-        nm, rk, bid_id = m.group(1).strip(), m.group(2), m.group(3)
-        qty, basic, fr, gst, tur = float(m.group(4)), float(m.group(5)), float(m.group(9)), float(m.group(10)), float(m.group(11))
-        b = bidders.setdefault(
-            bid_id,
-            {"name": nm, "ranks": set(), "qty": 0.0, "basic": basic, "freights": set(), "gst": gst, "turs": set()},
+    parsed = parse_ireps_folder(root)
+    if parsed.financial_quotes:
+        for q in parsed.financial_quotes:
+            if not q.bid_id:
+                continue
+            val = q.group_value if (q.is_group and q.group_value is not None) else (q.tur if q.tur is not None else 0.0)
+            b = bidders.setdefault(
+                q.bid_id,
+                {
+                    "name": q.bidder_name,
+                    "ranks": set(),
+                    "qty": 0.0,
+                    "basic": q.basic_rate or 0.0,
+                    "freights": set(),
+                    "gst": q.gst_pct or 0.0,
+                    "turs": set(),
+                    "is_group": q.is_group,
+                },
+            )
+            if q.rank:
+                b["ranks"].add(q.rank)
+            if q.qty is not None:
+                b["qty"] += q.qty
+            if q.freight is not None:
+                b["freights"].add(q.freight)
+            if val > 0:
+                b["turs"].add(val)
+    if not bidders:
+        row_re = re.compile(
+            r"\|\s*([^|/]+?)\s*/\s*\(\s*(L\d+(?:/L\d+)*)\s*\)\s*/\s*\[(\d+)\][^|]*\|\s*([\d,.]+)\s*\|\s*"
+            r"Basic\s*Rate-\s*Rs\.?\s*([\d,.]+),\s*Uncond\.\s*Discount-\s*([\d,.]+)%,\s*"
+            r"(?:Packing\s*Charges-\s*Rs\.?\s*([\d,.]+),\s*)?"
+            r"(?:Forwarding-\s*Rs\.?\s*([\d,.]+)[,]?\s*)?"
+            r"(?:Freight-\s*Rs\.?\s*([\d,.]+),\s*)?"
+            r"GST-\s*(?:Extra\s*)?([\d,.]+)%\s*\|\s*([\d,.]+)",
+            re.S | re.I,
         )
-        b["ranks"].add(rk)
-        b["qty"] += qty
-        b["freights"].add(fr)
-        b["turs"].add(tur)
+        for m in row_re.finditer(fin_text):
+            nm, rk, bid_id = m.group(1).strip(), m.group(2), m.group(3)
+            qty = _parse_num(m.group(4))
+            basic = _parse_num(m.group(5))
+            fr = _parse_num(m.group(9)) if m.group(9) else 0.0
+            gst = _parse_num(m.group(10))
+            tur = _parse_num(m.group(11))
+            b = bidders.setdefault(
+                bid_id,
+                {"name": nm, "ranks": set(), "qty": 0.0, "basic": basic, "freights": set(), "gst": gst, "turs": set(), "is_group": False},
+            )
+            b["ranks"].add(rk)
+            b["qty"] += qty
+            b["freights"].add(fr)
+            b["turs"].add(tur)
 
-    sorted_bidders = sorted(bidders.items(), key=lambda kv: min(kv[1]["turs"]))
+    sorted_bidders = sorted(
+        bidders.items(),
+        key=lambda kv: min(kv[1]["turs"]) if kv[1]["turs"] else float("inf"),
+    )
 
     # Map Make/Brand from tech_md (stop before PO to be placed table)
     brand_map: dict[str, str] = {}
@@ -159,7 +207,7 @@ def _generate_draft_tcm_impl(root: Path) -> Path:
         f"| **Tendered Quantity Split** | {_fact_line('- **NIT Tendered Qty Split').replace('- **NIT Tendered Qty Split**: ', '') or '?'} |",
         f"| **Eligibility Basis** | {_fact_line('- **NIT Eligibility Basis').replace('- **NIT Eligibility Basis**: ', '') or '?'} |",
         f"| **MII / MSE Parameters** | {_fact_line('- **Procurement Class Restrictions').replace('- **Procurement Class Restrictions**: ', '') or '?'} |",
-        f"| **Payment / F.O.R. / Inspection** | {_fact_line('- **Tender Payment Terms').replace('- **Tender Payment Terms**: ', '')} \\| {_fact_line('- **NIT F.O.R.').replace('- **NIT F.O.R. Delivery Condition**: ', '')} \\| {_fact_line('- **NIT Inspection').replace('- **NIT Inspection Clause**: ', '')} |",
+        f"| **Payment / F.O.R. / Inspection** | {_fact_line('- **Tender Payment Terms').replace('- **Tender Payment Terms**: ', '')} \\| {_fact_line('- **NIT F.O.R. Delivery Condition').replace('- **NIT F.O.R. Delivery Condition**: ', '')} \\| {_fact_line('- **NIT Inspection Clause').replace('- **NIT Inspection Clause**: ', '')} |",
         f"| **Delivery & Warranty** | {_fact_line('- **NIT Delivery Schedule').replace('- **NIT Delivery Schedule**: ', '')} \\| {_fact_line('- **Guarantee / Warranty Requirement').replace('- **Guarantee / Warranty Requirement**: ', '')} |",
         "",
         "## 2. Quantity Review & Funds / Indent Verification",
@@ -176,11 +224,14 @@ def _generate_draft_tcm_impl(root: Path) -> Path:
         "| :--- | :--- | :--- | ---: | ---: | ---: | ---: | :--- |",
     ])
     for bid_id, info in sorted_bidders:
-        rks = "/".join(sorted(info["ranks"], key=lambda r: int(r[1:])))
+        rks = "/".join(sorted(info["ranks"], key=_rank_sort_key))
         st = uvam_status.get(bid_id, "?")
         turs = ", ".join(f"{t:,.0f}" for t in sorted(info["turs"]))
+        qty_str = "Group" if info.get("is_group") and info["qty"] == 0 else _fmt_qty(info["qty"])
+        basic_str = "—" if info.get("is_group") and info["basic"] == 0 else f"{info['basic']:,.0f}"
+        gst_str = "—" if info.get("is_group") and info["gst"] == 0 else f"{info['gst']:.0f}%"
         lines.append(
-            f"| {rks} | {info['name']} (`{bid_id}`) | {st} | {int(info['qty'])} | {info['basic']:,.0f} | {info['gst']:.0f}% | {turs} | {brand_map.get(bid_id, '?')} |"
+            f"| {rks} | {info['name']} (`{bid_id}`) | {st} | {qty_str} | {basic_str} | {gst_str} | {turs or '?'} | {brand_map.get(bid_id, '?')} |"
         )
 
     lines.append("")
@@ -209,15 +260,43 @@ def _generate_draft_tcm_impl(root: Path) -> Path:
         "## 4. Deliberation on Shortlisted / Zone-of-Consideration Offers",
     ])
     # Include top 4 offers + first Approved offer + any MSE within 15% band
-    shortlist = sorted_bidders[:5]
+    min_tur = min((min(i["turs"]) for i in bidders.values() if i["turs"]), default=0.0)
+    shortlist_ids: list[str] = [bid_id for bid_id, _ in sorted_bidders[:4]]
+    for bid_id, _info in sorted_bidders:
+        if bid_id in shortlist_ids:
+            continue
+        if uvam_status.get(bid_id, "") == "Approved":
+            shortlist_ids.append(bid_id)
+            break
+    for bid_id, info in sorted_bidders:
+        if bid_id in shortlist_ids:
+            continue
+        if min_tur > 0 and info["turs"] and min(info["turs"]) <= min_tur * 1.15:
+            shortlist_ids.append(bid_id)
+    shortlist = [(bid_id, bidders[bid_id]) for bid_id in shortlist_ids]
+    # Pull actual per-bidder remarks from VERIFIED_FACTS.md instead of hardcoding compliance
+    bid_land_border: dict[str, str] = {}
+    bid_deviations: dict[str, str] = {}
+    for ln in facts_text.splitlines():
+        if not ln.startswith("| L"):
+            continue
+        parts = [c.strip() for c in re.split(r"(?<!\\)\|", ln.strip().strip("|"))]
+        if len(parts) >= 15:
+            m_bid = re.search(r"`(\d{5,12})`", parts[3])
+            if m_bid:
+                bid_deviations[m_bid.group(1)] = parts[14] or "[Verify]"
+    lb_line = _fact_line("- **Land Border Declaration")
+    default_lb = lb_line.replace("- **Land Border Declaration**: ", "") if lb_line else "[Verify]"
     for idx, (bid_id, info) in enumerate(shortlist, 1):
-        rks = "/".join(sorted(info["ranks"], key=lambda r: int(r[1:])))
+        rks = "/".join(sorted(info["ranks"], key=_rank_sort_key))
         st = uvam_status.get(bid_id, "?")
         uv_info = bid_uvam_details.get(bid_id, f"UVAM=`{st}`")
         doc_info = bid_doc_details.get(bid_id, "See attached Udyam / Local Content certificates")
+        lb_val = bid_land_border.get(bid_id, default_lb)
+        dev_val = bid_deviations.get(bid_id, "[Verify from Tech Tabulation]")
         lines.extend([
             f"### 4.{idx} Offer of M/s. {info['name']} (`BidId: {bid_id}`, `{rks}`, UVAM: `{st}`)",
-            f"- **Eligibility / UVAM / Make**: {uv_info} | Make/Brand=`{brand_map.get(bid_id, '?')}` | Land Border=`Complied=Yes` | Deviations=`None`.",
+            f"- **Eligibility / UVAM / Make**: {uv_info} | Make/Brand=`{brand_map.get(bid_id, '?')}` | Land Border: {lb_val} | Deviations/Remarks: {dev_val}.",
             f"- **MII / Udyam / UDIN**: {doc_info}.",
             "- **TC Conclusion**: `[TC Decision: Recommended for Bulk / Developmental / MSE order / Passover]`",
             "",
@@ -259,9 +338,9 @@ def _generate_draft_tcm_impl(root: Path) -> Path:
 
     md_out = root / "DRAFT_TCM.md"
     md_text = "\n".join(lines)
-    md_out.write_text(md_text, encoding="utf-8")
+    _atomic_write_text(md_out, md_text)
     html_out = root / "DRAFT_TCM.html"
-    html_out.write_text(render_markdown_html(md_text, title=f"Draft TC Minutes — {tender_no}"), encoding="utf-8")
+    _atomic_write_text(html_out, render_markdown_html(md_text, title=f"Draft TC Minutes — {tender_no}"))
     return md_out
 
 
@@ -306,11 +385,15 @@ def _learn_from_tcm_impl(root: Path) -> Path:
         "recommended_firms": rec_firms,
         "learned_at": datetime.now().isoformat(timespec="seconds"),
     }
-    existing_lessons = set(kb.get("lessons_learned", []))
+    existing_lessons: list[str] = list(kb.get("lessons_learned", []))
+    seen_lessons = set(existing_lessons)
     for w in warnings:
-        existing_lessons.add(f"[{tender_no}] {w}")
-    kb["lessons_learned"] = sorted(existing_lessons)[-50:]
+        entry = f"[{tender_no}] {w}"
+        if entry not in seen_lessons:
+            existing_lessons.append(entry)
+            seen_lessons.add(entry)
+    kb["lessons_learned"] = existing_lessons[-50:]
 
     kb_file = _kb_path(root)
-    kb_file.write_text(json.dumps(kb, indent=2), encoding="utf-8")
+    _atomic_write_text(kb_file, json.dumps(kb, indent=2))
     return kb_file
