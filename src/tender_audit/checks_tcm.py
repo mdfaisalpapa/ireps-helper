@@ -1801,6 +1801,7 @@ def _check_tcm_pvc_updation_math(tc_text: str, fin_text: str, tender_dir: Path |
         return []
 
     mismatches: list[str] = []
+    eq_meta_by_p0: dict[float, dict[str, Any]] = {}
     checked = 0
     for m in matches:
         p0 = float(m.group(1))
@@ -1816,6 +1817,16 @@ def _check_tcm_pvc_updation_math(tc_text: str, fin_text: str, tender_dir: Path |
         w_sum = fixed + sum(float(w) for w, _, _ in terms)
         if abs(w_sum - 100.0) > 0.05:
             mismatches.append(f"P0={p0}: weight sum `{w_sum:.2f}` != `100`")
+        eq_ctx = norm[max(0, m.start() - 600) : min(len(norm), m.end() + 400)]
+        m_by = re.search(r"\b(2011-12|2022-23)\b", eq_ctx)
+        eq_meta_by_p0.setdefault(
+            p0,
+            {
+                "fixed_weight": fixed,
+                "variable_weights": sorted(float(w) for w, _, _ in terms),
+                "base_year": m_by.group(1) if m_by else None,
+            },
+        )
         factor = fixed + sum(float(w) * (float(n) / float(d)) for w, n, d in terms if float(d) > 0)
         calc_p1 = (p0 / 100.0) * factor
         tail = norm[m.end() : m.end() + 450]
@@ -1869,6 +1880,7 @@ def _check_tcm_pvc_updation_math(tc_text: str, fin_text: str, tender_dir: Path |
                 comp_higher_pcts.append(calc_pct)
 
     po_checked = 0
+    po_formula_checked = 0
     po_total = 0
     po_open_dates: dict[str, str] = {}
     if tender_dir is not None:
@@ -1897,6 +1909,27 @@ def _check_tcm_pvc_updation_math(tc_text: str, fin_text: str, tender_dir: Path |
                             )
                         if parsed_po.get("tender_no") and parsed_po.get("tender_open_date"):
                             po_open_dates[parsed_po["tender_no"]] = parsed_po["tender_open_date"]
+                        # Cross-check PO PDF's embedded PVC clause/formula against TCM equation
+                        po_pvc = parsed_po.get("pvc") or {}
+                        tcm_meta = eq_meta_by_p0.get(p0)
+                        if po_pvc.get("pvc_applicable") is False:
+                            mismatches.append(f"PO `{po_no}`: PO PDF states `PVC : NOT APPLICABLE` but TCM updates it via PVC")
+                        elif po_pvc.get("variable_weights") and tcm_meta:
+                            po_formula_checked += 1
+                            po_fix = po_pvc.get("fixed_weight")
+                            po_vw = sorted(float(x) for x in po_pvc["variable_weights"])
+                            tcm_fix = tcm_meta["fixed_weight"]
+                            tcm_vw = tcm_meta["variable_weights"]
+                            fix_diff = po_fix is not None and abs(po_fix - tcm_fix) > 0.05
+                            vw_diff = len(po_vw) != len(tcm_vw) or any(abs(a - b) > 0.05 for a, b in zip(po_vw, tcm_vw, strict=True))
+                            if fix_diff or vw_diff:
+                                mismatches.append(
+                                    f"PO `{po_no}`: PDF PVC weights `[{po_fix}, {po_vw}]` != TCM weights `[{tcm_fix}, {tcm_vw}]`"
+                                )
+                            if po_pvc.get("base_year") and tcm_meta.get("base_year") and po_pvc["base_year"] != tcm_meta["base_year"]:
+                                mismatches.append(
+                                    f"PO `{po_no}`: PDF PVC base year `{po_pvc['base_year']}` != TCM `{tcm_meta['base_year']}`"
+                                )
                         # Check any Modification Advices cited in TCM context scoped to this PO
                         ma_ids = _extract_ma_ids_for_po(ctx_pre, po_no)
                         for raw_ma in ma_ids:
@@ -1964,13 +1997,25 @@ def _check_tcm_pvc_updation_math(tc_text: str, fin_text: str, tender_dir: Path |
             f"All `{len(comp_higher_pcts)}` PVC-updated reference rates are >25% lower than L1 (`+{min(comp_higher_pcts):.2f}%` to `+{max(comp_higher_pcts):.2f}%`) — assess negotiation/discharge justification"
         )
 
-    if not checked and not mismatches:
+    # Verify labeled WPI / CPI-IW index values against offline-cached pvc_indices.json (when populated)
+    idx_checked = 0
+    if tender_dir is not None:
+        from tender_audit.pvc_indices import verify_tcm_indices_against_cache
+
+        idx_checked, idx_mm = verify_tcm_indices_against_cache(tc_text, tender_dir)
+        mismatches.extend(idx_mm)
+
+    if not checked and not idx_checked and not mismatches:
         return []
     parts_lbl = [f"`{checked}` eqs"]
     if comp_rows:
         parts_lbl.append(f"`{comp_rows}` comparison row(s)")
     if po_total:
         parts_lbl.append(f"`{po_checked}/{po_total}` PO PDFs verified")
+    if po_formula_checked:
+        parts_lbl.append(f"`{po_formula_checked}` PO formula(s) checked")
+    if idx_checked:
+        parts_lbl.append(f"`{idx_checked}` index value(s) checked")
     lbl_str = ", ".join(parts_lbl)
     if mismatches:
         lines_out = [f"- **TCM Section 6.2 PVC Updation Math**: **⚠️ {len(mismatches)} ISSUE(S)** ({lbl_str})"]

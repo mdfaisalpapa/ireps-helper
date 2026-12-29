@@ -406,17 +406,74 @@ def parse_po_pdf_text(text: str) -> dict[str, Any]:
     return out
 
 
+def extract_po_pvc_terms(text: str) -> dict[str, Any]:
+    """Extract PVC applicability, formula weights, base year, and lag wording from full PO PDF text."""
+    out: dict[str, Any] = {
+        "pvc_applicable": None,
+        "formula_in_annexure": False,
+        "formula_raw": None,
+        "fixed_weight": None,
+        "variable_weights": [],
+        "base_year": None,
+        "lag_months": None,
+    }
+    if not text:
+        return out
+    norm = re.sub(r"\s+", " ", text)
+
+    m_app = re.search(r"\bPVC\s*:\s*(NOT\s+APPLICABLE|APPLICABLE)\b", norm, re.I)
+    if m_app:
+        out["pvc_applicable"] = "NOT" not in m_app.group(1).upper()
+    elif re.search(r"Price\s*Variation\s*Clause\s+is\s+not\s+applicable", norm, re.I):
+        out["pvc_applicable"] = False
+    elif re.search(r"Price\s*Variation\s*Clause\s+is\s+applicable", norm, re.I):
+        out["pvc_applicable"] = True
+
+    m_f = re.search(
+        r"P\s*1\s*=\s*[\[\(\{]*\s*P\s*[0O]\s*/\s*100\s*[\]\)\}]?\s*[xX×\*]\s*[\[\(\{]([^\]\}]{5,180})[\]\}]",
+        norm,
+        re.I,
+    )
+    if m_f:
+        raw_eq = m_f.group(0).strip()
+        body = m_f.group(1)
+        out["formula_raw"] = raw_eq
+        m_fix = re.match(r"^\s*([\d.]+)\s*\+", body)
+        if m_fix:
+            out["fixed_weight"] = float(m_fix.group(1))
+        var_w: list[float] = []
+        for w_str in re.findall(r"\(\s*([\d.]+)\s*[xX×\*]\s*[A-Za-zIl]\s*[1Il]\s*/\s*[A-Za-z]\s*[0O]\s*\)", body):
+            var_w.append(float(w_str))
+        out["variable_weights"] = var_w
+
+        ctx = norm[max(0, m_f.start() - 250) : min(len(norm), m_f.end() + 1400)]
+        m_by = re.search(r"\b(2011-12|2022-23)\b", ctx)
+        if m_by:
+            out["base_year"] = m_by.group(1)
+        if re.search(r"preceding\s+(?:the\s+)?(?:two|2)\s+months?", ctx, re.I):
+            out["lag_months"] = 2
+        elif re.search(r"month\s+just\s+preceding\s+the\s+month", ctx, re.I):
+            out["lag_months"] = 1
+    elif re.search(r"as\s+per\s+PVC\s+annexure", norm, re.I):
+        out["formula_in_annexure"] = True
+
+    return out
+
+
 def parse_po_pdf_rates(pdf_path: str | Path) -> dict[str, Any]:
-    """Extract text from a signed IREPS PO PDF using pymupdf and parse structured rate fields."""
+    """Extract text from a signed IREPS PO PDF using pymupdf and parse structured rate & PVC fields."""
     import pymupdf
 
     p = Path(pdf_path).expanduser().resolve()
     doc = pymupdf.open(p)
     try:
-        txt = "\n".join(pg.get_text("text") or "" for pg in doc[:3])
+        head_txt = "\n".join(pg.get_text("text") or "" for pg in doc[:3])
+        full_txt = "\n".join(pg.get_text("text") or "" for pg in doc[:15])
     finally:
         doc.close()
-    return parse_po_pdf_text(txt)
+    out = parse_po_pdf_text(head_txt)
+    out["pvc"] = extract_po_pvc_terms(full_txt)
+    return out
 
 
 def extract_pdf_text_with_ocr(pdf_path: str | Path, max_pages: int = 5) -> tuple[str, str]:

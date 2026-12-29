@@ -681,6 +681,44 @@ def scan_tcm_cmd(
     console.print(f"[bold green]Saved:[/bold green] {md_out} & {html_out}")
 
 
+@app.command("sync-indices")
+def sync_indices_cmd(
+    out: Path | None = typer.Option(None, "--out", help="Directory to save pvc_indices.json (default: ~/tenders/_common_docs)."),
+    import_wpi: Path | None = typer.Option(None, "--import-wpi", help="Import a downloaded DPIIT / data.gov.in WPI CSV file."),
+    series: str = typer.Option("2022-23", "--series", help="WPI base-year series label for --import-wpi or API sync (2022-23 or 2011-12)."),
+    import_cpi: Path | None = typer.Option(None, "--import-cpi", help="Import a downloaded Labour Bureau All-India CPI-IW CSV file."),
+    api_key: str | None = typer.Option(None, "--api-key", help="Personal api.data.gov.in key (or set DATA_GOV_API_KEY env var)."),
+) -> None:
+    """Cache WPI (2022-23 / 2011-12) and CPI-IW monthly indices offline for PVC verification."""
+    from tender_audit.pvc_indices import (
+        import_cpi_iw_csv,
+        import_wpi_csv,
+        sync_wpi_from_data_gov,
+    )
+
+    out_dir = out if out is not None else (Path.home() / "tenders" / "_common_docs")
+    did_work = False
+    if import_wpi is not None:
+        st = import_wpi_csv(import_wpi, out_dir=out_dir, series=series)
+        console.print(f"[bold green]Imported WPI ({series}):[/bold green] {st['points']} point(s) across {st['keys']} index series")
+        did_work = True
+    if import_cpi is not None:
+        st = import_cpi_iw_csv(import_cpi, out_dir=out_dir)
+        console.print(f"[bold green]Imported CPI-IW:[/bold green] {st['points']} point(s)")
+        did_work = True
+    if api_key is not None or (not did_work):
+        try:
+            st = sync_wpi_from_data_gov(out_dir=out_dir, api_key=api_key, series=series)
+            console.print(
+                f"[bold green]Synced WPI ({series}) from api.data.gov.in:[/bold green] "
+                f"{st['points']} point(s) across {st['keys']} -> {st['path']}"
+            )
+        except ValueError as exc:
+            console.print(f"[yellow]{exc}[/yellow]")
+            console.print("Tip: download CSVs manually and pass [cyan]--import-wpi <file.csv>[/cyan] or [cyan]--import-cpi <file.csv>[/cyan].")
+            raise typer.Exit(code=1) from None
+
+
 @app.callback(invoke_without_command=True)
 def main_callback(ctx: typer.Context) -> None:
     """Launch the interactive menu when called without a subcommand."""
