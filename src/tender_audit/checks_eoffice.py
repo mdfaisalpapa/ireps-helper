@@ -397,6 +397,21 @@ def _is_item_match_consistent(
     return True
 
 
+def _strip_eoffice_stamp(text: str) -> str:
+    """Strip eOffice running footers and digital signature stamps before native-text length checks."""
+    cleaned = re.sub(
+        r"Digitally\s+signed\s+by[\s\S]{0,240}?Signature\s+Not\s+Verified",
+        " ",
+        text,
+        flags=re.I,
+    )
+    cleaned = re.sub(r"File\s+No\.?\s+[^\n]+", " ", cleaned, flags=re.I)
+    cleaned = re.sub(r"Receipt\s+No\.?\s*:[^\n]+", " ", cleaned, flags=re.I)
+    cleaned = re.sub(r"Generated\s+from\s+eOffice\s+by[^\n]+", " ", cleaned, flags=re.I)
+    cleaned = re.sub(r"(?m)^\s*\d{1,5}\s*$", " ", cleaned)
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
 def _analyse_zonal_po_references(
     root: Path,
     corr_pdf: Path | None,
@@ -460,12 +475,14 @@ def _analyse_zonal_po_references(
                     parts: list[str] = []
                     for pno in range(pdf_s, pdf_e + 1):
                         native_txt = (corr_doc[pno - 1].get_text("text") or "").strip()
-                        if len(native_txt) >= 80:
+                        meaningful_txt = _strip_eoffice_stamp(native_txt)
+                        if len(meaningful_txt) >= 80:
                             parts.append(native_txt)
                         else:
                             pix = corr_doc[pno - 1].get_pixmap(dpi=180)
                             img = Image.frombytes("RGBA" if pix.alpha else "RGB", [pix.width, pix.height], pix.samples)
-                            parts.append(pytesseract.image_to_string(img) or "")
+                            ocr_txt = (pytesseract.image_to_string(img) or "").strip()
+                            parts.append(ocr_txt or native_txt)
                     txt = "\n".join(parts)
                     cache[ckey] = txt
                     dirty_cache = True
@@ -498,6 +515,11 @@ def _analyse_zonal_po_references(
             if not txt:
                 continue
             if re.search(r"MA\s+DETAILS|MODIFICATION\s+ADVICE|Purchase\s+Order\s+List|VENDOR\s+PERFORMANCE", txt, re.I) and not re.search(r"Total\s*Order\s*Value|Basic\s*Rate", txt, re.I):
+                continue
+            # Skip non-PO tender/NIT documents or pure eOffice footer/signature stamps
+            if re.search(r"invites\s+E-?Tenders\s+against\s+Tender\s+No", txt, re.I) and not re.search(r"Total\s*Order\s*Value|Basic\s*Rate", txt, re.I):
+                continue
+            if not _strip_eoffice_stamp(txt):
                 continue
             pdf_pg = pdf_s
             m_val = re.search(r"Total\s*Order\s*Value\s*:\s*Rs\.?\s*([\d,]+\.\d{2})", txt, re.I)
@@ -534,6 +556,10 @@ def _analyse_zonal_po_references(
             insp_str = "TPI" if (m_insp and ("tpi" in m_insp.group(1).lower() or "third party" in m_insp.group(1).lower() or "tuv" in m_insp.group(1).lower() or "rites" in m_insp.group(1).lower())) else "?"
             comparable = same_item and pvc_match and for_str != "?" and ("EX" not in for_str.upper())
 
+            # Skip unparsed pages where neither rate nor qty could be extracted
+            if tur <= 0 and qty <= 0:
+                continue
+
             parsed_pos.append({
                 "subj": subj,
                 "pgs": pgs,
@@ -560,11 +586,11 @@ def _analyse_zonal_po_references(
         return None, []
 
     turs = [p["tur"] for p in comp_list]
-    rng_str = f"`Rs.{min(turs):,.0f}`–`Rs.{max(turs):,.0f}`" if turs else "N/A"
+    rng_str = f"`Rs.{_fmt_rate(min(turs))}`–`Rs.{_fmt_rate(max(turs))}`" if turs else "N/A"
     vs_l1 = ""
     if l1_tur and turs:
         d_min = (l1_tur - max(turs)) / max(turs) * 100.0
-        vs_l1 = f" (current L1 `Rs.{l1_tur:,.0f}` is `{d_min:+.2f}%` vs. highest comparable Zonal PO `Rs.{max(turs):,.0f}`)"
+        vs_l1 = f" (current L1 `Rs.{_fmt_rate(l1_tur)}` is `{d_min:+.2f}%` vs. highest comparable Zonal PO `Rs.{_fmt_rate(max(turs))}`)"
 
     def _zonal_src_link(p_item: dict[str, Any], short: bool = True) -> str:
         lbl = p_item["subj"].split(" dated")[0]
@@ -588,7 +614,7 @@ def _analyse_zonal_po_references(
         + _format_multi_items(
             [
                 f"{_zonal_src_link(p, short=False)}: "
-                f"`Rs.{p['tur']:,.0f}` (`{int(p['qty'])}` nos., PVC={p['pvc']}, {p['for']}, {p['insp']})"
+                f"`Rs.{_fmt_rate(p['tur'])}` (`{int(p['qty'])}` nos., PVC={p['pvc']}, {p['for']}, {p['insp']})"
                 for p in parsed_pos
             ],
             indent="  ",
@@ -629,6 +655,23 @@ def _build_rate_justification_section(
             bname, bid_id, tur_v = re.sub(r"\s+", " ", m.group(1)).strip(), m.group(2), _parse_num(m.group(3))
             if tur_v > 0 and (bid_id not in bidder_turs or tur_v < bidder_turs[bid_id][2]):
                 bidder_turs[bid_id] = (bname, 0.0, tur_v)
+
+    if not bidder_turs:
+        # Group-wise financial tabulation fallback (e.g. All Inclusive Value (Group))
+        try:
+            from tender_audit.ireps_parser import parse_ireps_folder
+
+            parsed_ireps = parse_ireps_folder(root)
+            for fq in parsed_ireps.financial_quotes:
+                val = fq.tur if (fq.tur and fq.tur > 0) else (fq.group_value or 0.0)
+                if val > 0 and (fq.bid_id not in bidder_turs or val < bidder_turs[fq.bid_id][2]):
+                    bidder_turs[fq.bid_id] = (
+                        re.sub(r"\s+", " ", fq.bidder_name).strip(),
+                        fq.basic_rate or 0.0,
+                        val,
+                    )
+        except (OSError, ValueError, KeyError, AttributeError) as exc:
+            logger.warning("ParsedIreps group fallback failed for %s: %s", root.name, exc)
 
     if not bidder_turs:
         tur_vals = sorted({_parse_num(m) for m in re.findall(r"\d+(?:\.\d+)?%\s*\|\s*([\d,]+\.\d{2,4})\s*\|", fin_text) if _parse_num(m) > 0})
@@ -1236,6 +1279,7 @@ def _corroborate_flagged_bidder_docs(
 
     email_hits: dict[str, dict[str, set[str]]] = defaultdict(lambda: defaultdict(set))
     ca_mno_hits: dict[str, dict[str, set[str]]] = defaultdict(lambda: defaultdict(set))
+    din_hits: dict[str, dict[str, set[str]]] = defaultdict(lambda: defaultdict(set))
     firm_doc_stems: dict[str, list[tuple[str, str]]] = defaultdict(list)
     # firm -> norm_person -> set(doc_stem) from GST Annexure-B
     gst_partners: dict[str, dict[str, set[str]]] = defaultdict(lambda: defaultdict(set))
@@ -1278,6 +1322,8 @@ def _corroborate_flagged_bidder_docs(
             email_hits[em_l][firm].add(clean_stem)
         for mno in re.findall(r"\b(?:M\.?\s*No\.?|Membership\s*No\.?)\s*[:.\-#]?\s*(\d{5,7})\b", txt, re.I):
             ca_mno_hits[mno][firm].add(clean_stem)
+        for din in re.findall(r"\bDIN\s*[:.\-#]?\s*(\d{8})\b", txt, re.I):
+            din_hits[din][firm].add(clean_stem)
 
         # GST Annexure-B Partner/Director/Proprietor extraction (bounded to Annexure-B section)
         m_ann = re.search(r"Annexure\s*-?\s*B\b|Details\s+of\s+(?:Managing|Authorized|Proprietor|Partner|Director)", txt, re.I)
@@ -1332,6 +1378,13 @@ def _corroborate_flagged_bidder_docs(
                 _add_sig((f1, f2), f"same certifying CA (`M. No. {mno}`)")
                 detail = f"{f1} ({_fmt_docs(f1, fmap[f1])}), {f2} ({_fmt_docs(f2, fmap[f2])})"
                 findings.append(f"  - 🔎 **CORROBORATING SHARED CA M. NO.** (`M. No. {mno}`): {detail}")
+    for din, fmap in sorted(din_hits.items()):
+        for f1, f2 in sorted(flagged_pairs):
+            if f1 in fmap and f2 in fmap:
+                corrob_pairs.add((f1, f2))
+                _add_sig((f1, f2), f"common Director DIN (`{din}`)")
+                detail = f"{f1} ({_fmt_docs(f1, fmap[f1])}), {f2} ({_fmt_docs(f2, fmap[f2])})"
+                findings.append(f"  - 🔎 **CORROBORATING COMMON DIRECTOR DIN** (`DIN {din}`): {detail}")
 
     # Common GST Annexure-B Partner/Director & W/o-S/o Relative-Link cross-checks (IRS Clause 20)
     seen_rel: set[tuple[str, str, str, str]] = set()
@@ -1532,7 +1585,9 @@ def _check_eoffice(
                     return
                 body = re.sub(r"<[^>]+>|\*+", "", " ".join(cur_lines))
                 body = re.sub(r"\s+", " ", body).replace("|", "/").strip()
-                notes_by_num[cur_num] = (cur_note_pg, cur_meta, body)
+                # Preserve the first real note heading; do not overwrite with repeated attachment headers
+                if cur_num not in notes_by_num:
+                    notes_by_num[cur_num] = (cur_note_pg, cur_meta, body)
                 cur_meta = ""
 
             for ln in notings_text.splitlines():
@@ -1546,10 +1601,16 @@ def _check_eoffice(
                     re.I,
                 )
                 if m_note:
+                    note_rest = m_note.group(2).strip()
+                    if re.match(r"^Attachment\s*:", note_rest, re.I):
+                        continue
+                    cand_num = int(m_note.group(1))
+                    if cand_num in notes_by_num:
+                        continue
                     _flush_note()
-                    cur_num = int(m_note.group(1))
+                    cur_num = cand_num
                     cur_note_pg = cur_pg
-                    cur_lines = [m_note.group(2).strip()] if m_note.group(2).strip() else []
+                    cur_lines = [note_rest] if note_rest else []
                     m_inline_dt = re.search(r"(\d{2}/\d{2}/\d{4}\s+\d{1,2}:\d{2}\s+[AP]M)", ln)
                     if m_inline_dt:
                         cur_meta = m_inline_dt.group(1)
@@ -2301,10 +2362,16 @@ def _hidden_eoffice_notings_digest(root: Path) -> str:
             re.I,
         )
         if m_note:
+            note_rest = m_note.group(2).strip()
+            if re.match(r"^Attachment\s*:", note_rest, re.I):
+                continue
+            cand_num = int(m_note.group(1))
+            if cur_num == cand_num and cur_pg != cur_pg_num and not re.sub(r"[\s*_#]+", "", note_rest):
+                continue
             _flush()
-            cur_num = int(m_note.group(1))
+            cur_num = cand_num
             cur_pg_num = cur_pg
-            cur_lines = [m_note.group(2).strip()] if m_note.group(2).strip() else []
+            cur_lines = [note_rest] if note_rest else []
             m_dt = re.search(r"(\d{2}/\d{2}/\d{4}\s+\d{1,2}:\d{2}\s+[AP]M)", ln)
             if m_dt:
                 cur_meta = m_dt.group(1)

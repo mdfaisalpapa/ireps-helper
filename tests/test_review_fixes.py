@@ -253,3 +253,206 @@ def test_atomic_write_text_roundtrip(tmp_path: Path) -> None:
     target = tmp_path / "out.json"
     checks_common._atomic_write_text(target, json.dumps({"ok": True}))
     assert json.loads(target.read_text(encoding="utf-8")) == {"ok": True}
+
+
+def test_parse_offer_emd_payment_and_exemption() -> None:
+    paid_offer = (
+        "| Payments Made/ Exemptions Claimed |\n"
+        "| Pay Type | Amount (Tender) Rs | Amount Rs | Mode of Payment | IREPS Ref Id / Bank Trans ID / Date |\n"
+        "| EMD | 2000000 | 2000000 | Online-NB | PE259532713870 / 2639626600155 / 23/09/2026 16:27 \n |\n"
+    )
+    info = checks_bidder_docs._parse_offer_emd_payment(paid_offer)
+    assert info["amt"] == "2000000.00"
+    assert info["mode"] == "Online-NB"
+    assert info["ref"] == "PE259532713870"
+    assert info["bank_id"] == "2639626600155"
+
+    exempt_offer = (
+        "| Payments Made/ Exemptions Claimed |\n"
+        "| Pay Type | Amount (Tender) Rs | Amount Rs | Mode of Payment | IREPS Ref Id / Bank Trans ID / Date |\n"
+        "| EMD | 2000000 | 2000000 | Exemption | XE475133117590 / - / 26/10/2026 10:48 |\n"
+    )
+    assert checks_bidder_docs._parse_offer_emd_payment(exempt_offer) == {}
+
+
+def test_collect_non_compliance_rows_skips_emd_exemption() -> None:
+    tech_md = (
+        "| 12 | Have you paid the Earnest Money Deposit? If No, have you attached proof for exemption from EMD |\n"
+        "| Bidder's Name | Complied | Bidder's Remarks | Docs. Attached |\n"
+        "| HYT ENGINEERING [21066090] | No | we have submitted online EMD payment | N/A |\n"
+        "| TECHMA [20735027] | No | exempted as being MSME unit | NIL |\n"
+        "| 13 | Technical specification compliance |\n"
+        "| Bidder's Name | Complied | Bidder's Remarks | Docs. Attached |\n"
+        "| BAD FIRM [11111111] | No | Deviating spec | NIL |\n"
+    )
+    rows = checks_bidder_docs._collect_non_compliance_rows(tech_md)
+    assert len(rows) == 1
+    assert "BAD FIRM [11111111]" in rows[0]
+
+
+def test_tabulate_section_lines_preserves_bold_with_suffix(tmp_path: Path) -> None:
+    from tender_audit.checks import _tabulate_section_lines
+
+    lines = [
+        "- **Inspection Clause Compliance**: **PASS**",
+        "- **Guarantee / Warranty Requirement** (`Part B Para 11.0(b)`): 24 months",
+        "- **Local Content & MII Class Compliance**: **PASS**",
+    ]
+    tbl = _tabulate_section_lines(lines, tmp_path)
+    joined = "\n".join(tbl)
+    assert "**Guarantee / Warranty Requirement (`Part B Para 11.0(b)`)**" in joined
+    for ln in tbl:
+        assert ln.count("**") % 2 == 0, f"Unbalanced ** in line: {ln}"
+
+
+def test_split_chain_ignores_passover_l1() -> None:
+    # L1 (b1) passed over (0 qty); L2 (b2) and L4 (b4) awarded 60:40 within 3% diff
+    bid_turs = [("b1", 30.0), ("b2", 31.93), ("b3", 32.10), ("b4", 32.63)]
+    rec_by_bid = {"b2": 5425666.0, "b4": 3617110.0}
+    res = checks_tcm._split_chain_status("", bid_turs, rec_by_bid)
+    assert res == "**PASS**"
+
+
+def test_find_sec7_idx_is_anchored() -> None:
+    tcm = "1.0 Intro: rate is 7.0% higher.\n6.0 Comparison\n7.0 Recommendations\n"
+    idx = checks_tcm._find_sec7_idx(tcm)
+    assert tcm[idx:].startswith("7.0 Recommendations")
+
+
+def test_strip_eoffice_stamp_removes_footer() -> None:
+    stamp = (
+        "Digitally signed by\nRENJITH\nDate: 2026.11.20\n12:03:54 IST\n"
+        "Signature Not\nVerified\n"
+        "File No. SR-HQ0MM(MMPW)/14/2026\nReceipt No : 7495254/2026\n"
+        "Generated from eOffice by USER on 23/12/26 12:16 PM\n4145\n"
+    )
+    assert checks_eoffice._strip_eoffice_stamp(stamp) == ""
+
+
+def test_udyam_medium_3yr_retention_rule() -> None:
+    from datetime import datetime
+
+    tod = datetime(2026, 9, 24)
+    # Small in 2025-26 -> Medium in 2026-27 (within 3 yrs -> eligible)
+    hist_ok = checks_bidder_docs._parse_udyam_class_history(
+        "1 2026-27 Medium 22/04/2026\n2 2025-26 Small 01/04/2025\n"
+    )
+    sts, det = checks_bidder_docs._eval_udyam_medium_retention(hist_ok, tod)
+    assert sts == "eligible_3yr"
+    assert "01/04/2025" in det
+
+    # Medium continuously since 2022 (JEKAY pattern -> ineligible)
+    hist_bad = checks_bidder_docs._parse_udyam_class_history(
+        "1 2025-26 Medium 01/04/2025\n2 2022-23 Medium 26/06/2022\n"
+    )
+    sts_b, det_b = checks_bidder_docs._eval_udyam_medium_retention(hist_bad, tod)
+    assert sts_b == "ineligible_medium"
+    assert "26/06/2022" in det_b
+
+    # No classification history table -> verify_online
+    sts_v, _ = checks_bidder_docs._eval_udyam_medium_retention([], tod)
+    assert sts_v == "verify_online"
+
+
+def test_bidirectional_mse_ownership_catches_male_claiming_women(tmp_path: Path) -> None:
+    cache = tmp_path / "_extracted_bidder"
+    cache.mkdir()
+    (cache / "20924217_udyam.md").write_text("Gender Male\nSocial Category General\n", encoding="utf-8")
+    (cache / "20924217_udyam.qr.json").write_text(
+        json.dumps({"status": "verified", "gender": "Male", "enterprise_type": "Small"}),
+        encoding="utf-8",
+    )
+    tech_md = (
+        "| Bidder's Name / ID | Type | Industry Type | Owned by SC/ST | Owned by Women |\n"
+        "| SHETH AND COMPANY-MUMBAI [20924217] | Bidder | MSE | No | Yes |\n"
+        "| ---End Of Report |\n"
+    )
+    tc_text = "x" * 600 + "\nOffer of M/s. SHETH AND COMPANY (Women MSE)\n"
+    lines = checks_tcm._check_mse_scst_women_benefits(tmp_path, "", tech_md, "", tc_text)
+    joined = "\n".join(lines)
+    assert "IREPS claims `Women-owned`, but Udyam QR Gender=`Male`" in joined
+
+
+def test_npq_deduction_rc_validity_and_sec8_lcc_clause(tmp_path: Path) -> None:
+    tc_text = (
+        "Revised requirement as per letter at F/633 = 40,20,000 Nos\n"
+        "Minus, proposed option clause quantity = 2,22,473 Nos\n"
+        "Net Procurement Qty = 37,97,527 Nos.\n"
+        "Validity of Rate Contract: till 31/12/2027\n"
+        "8.0 TERMS & CONDITIONS\n"
+        "FIRM - [Bid Id : 11111111]\n"
+        "100 Numbers\n"
+        "Completion : On or Before 31/03/2028\n"
+    )
+    hdr = "\n".join(checks_tcm._check_tcm_header_and_quantities(tc_text, ""))
+    assert "NPQ Deduction Math" in hdr and "**MATCH**" in hdr
+    assert "Rate Contract Validity Date" in hdr and "MISMATCH" in hdr
+
+    s8 = "\n".join(checks_tcm._check_tcm_section8_draft_po(tmp_path, tc_text, "", fin_text="Total value | 200,000,000"))
+    assert "MII > Rs. 10 Cr" in s8 and "Local Content Certificate" in s8
+
+
+def test_pvc_index_lag_and_discharge_alert() -> None:
+    tc_bad_lag = (
+        "P1 = (100.00/100) x [20 + (80 x 120 / 100)] = 116.00\n"
+        "Item Price index as on Jan 2026 (1 Month Prior to TOD 11/08/2026)\n"
+    )
+    lines = "\n".join(checks_tcm._check_tcm_pvc_updation_math(tc_bad_lag, ""))
+    assert "PVC index lag mismatch" in lines
+    assert "expected `07/2026`" in lines
+
+    tc_ok_lag = (
+        "P1 = (100.00/100) x [20 + (80 x 120 / 100)] = 116.00\n"
+        "Item Price index as on Jul 2026 (1 Month Prior to TOD 11/08/2026)\n"
+    )
+    assert "PASS" in "\n".join(checks_tcm._check_tcm_pvc_updation_math(tc_ok_lag, ""))
+
+    # Also catches lag mismatch in WPI/index-only text without P1 = (...) equation
+    tc_lag_only = "Item Price index as on Feb 2026 (1 Month Prior to opening 11/08/2026)\n"
+    assert "PVC index lag mismatch" in "\n".join(checks_tcm._check_tcm_pvc_updation_math(tc_lag_only, ""))
+
+
+def test_bid_capacity_is_strictly_nit_gated() -> None:
+    # Non-ERC tender without bid capacity clause -> skipped completely
+    assert checks_tcm._check_tcm_bid_capacity("NIT for HVN liners", "", "some text") == []
+
+    # ERC tender with bid capacity clause -> verifies (X * 1.25) - Y = R
+    nit_erc = "Available bid capacity must be >= 5% of the tendered quantity for an approved vendor and 1% of the tendered quantity for a developmental vendor."
+    tc_ok = "(13,82,400*1.25) - 0 = 17,28,000"
+    assert "PASS" in "\n".join(checks_tcm._check_tcm_bid_capacity(nit_erc, "", tc_ok))
+
+    tc_bad = "(13,82,400*1.25) - 100,000 = 17,28,000"
+    res_bad = "\n".join(checks_tcm._check_tcm_bid_capacity(nit_erc, "", tc_bad))
+    assert "ARITHMETIC MISMATCH" in res_bad
+
+    # Percentage immediately after '=' (e.g. missing result before "5% of 1,08,00,000") must not be read as stated=5
+    tc_pct = "(16,60,777*1.25) - 6,50,000 = 5% of 1,08,00,000"
+    assert "!= stated `5`" not in "\n".join(checks_tcm._check_tcm_bid_capacity(nit_erc, "", tc_pct))
+
+
+def test_post_opening_banning_skips_boilerplate(tmp_path: Path) -> None:
+    bp = (
+        "Failure to comply may lead to banning etc. after opening. Firm declared neither banned nor debarred. "
+        "A bidder can be debarred for upto two years as per Rule 151 (iii) of GFR. "
+        "A supplier who has been debarred by any procuring entity for violation of this clause."
+    )
+    assert checks_tcm._check_post_opening_banning(tmp_path, bp, "") == []
+
+    real = "M/s ABC Ltd was temporarily delisted by RDSO w.e.f. 12.11.2026 for quality failure."
+    lines = "\n".join(checks_tcm._check_post_opening_banning(tmp_path, "", real))
+    assert "Post-Opening Banning / Debarment / Delisting Alert" in lines
+    assert "temporarily delisted" in lines
+
+
+def test_corroborate_flagged_bidder_docs_detects_shared_din(tmp_path: Path) -> None:
+    cache = tmp_path / "_extracted_bidder"
+    cache.mkdir()
+    (cache / "11111111_800001-MOA.md").write_text("Director: Rajesh Kumar, DIN: 01234567", encoding="utf-8")
+    (cache / "22222222_800002-AOA.md").write_text("Director: Rajesh Kumar, DIN: 01234567", encoding="utf-8")
+    findings, pairs = checks_eoffice._corroborate_flagged_bidder_docs(
+        tmp_path,
+        {("FIRM A", "FIRM B")},
+        {"11111111": "FIRM A", "22222222": "FIRM B"},
+    )
+    assert ("FIRM A", "FIRM B") in pairs
+    assert any("DIN 01234567" in f for f in findings)

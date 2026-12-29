@@ -45,7 +45,7 @@ from tender_audit.models import ParsedIreps
 _logger = logging.getLogger(__name__)
 
 _DED_LC_SUBSTRS = ("local", "makeinindia", "-lc", "_lc", "self_decla", "delcer", "cacert")
-_EMD_OK_STATUSES = frozenset({"SUCCESS", "SUCCESSFUL", "COMPLETED", "PAID"})
+_EMD_OK_STATUSES = frozenset({"SUCCESS", "SUCCESSFUL", "COMPLETED", "PAID", "PAID (IREPS OFFER)"})
 _PIN_RE = re.compile(r"\b([1-8]\d{5})\b")
 _NOT_FOUND_TTL_SECS = 86400.0
 
@@ -97,6 +97,126 @@ def _is_non_compliance_row(line: str) -> bool:
         re.match(r"^\|\s*(?:\d+\s*\|\s*)?[^|\n]+\[\d+\]\s*\|\s*(?:No|Not\s+Complied)\s*\|", s, re.I)
         or re.search(r"\|\s*Not\s+Complied\s*\|", s, re.I)
     )
+
+
+_EMD_EXEMPTION_ROW_RE = re.compile(
+    r"\b(?:emd|earnest\s+money|bid\s+secur\w*|msme|mse\s+unit|udyam|exempt(?:ed|ion)?|online\s+emd)\b",
+    re.I,
+)
+
+
+def _collect_non_compliance_rows(tech_md: str) -> list[str]:
+    """Collect true non-compliance ('No') rows while excluding EMD/BSD exemption declaration rows."""
+    rows: list[str] = []
+    in_emd_section = False
+    for line in tech_md.splitlines():
+        s = line.strip()
+        if not s.startswith("|"):
+            continue
+        low = s.lower()
+        if re.search(r"\[\d+\]", s):
+            if _is_non_compliance_row(s):
+                # Skip EMD/BSD exemption rows (e.g., "No | we have submitted online EMD payment",
+                # "No | exempted as being MSME unit", or rows under the EMD exemption question).
+                if in_emd_section or _EMD_EXEMPTION_ROW_RE.search(s):
+                    continue
+                rows.append(re.sub(r"\s+", " ", line).strip()[:140])
+            continue
+        # Track clause/question header rows preceding bidder response tables
+        if any(k in low for k in ("earnest money", "bid securing", "emd", "exemption from emd")):
+            in_emd_section = True
+        elif re.match(r"^\|\s*(?:\d+\s*\|\s*)?[a-z]", low) and "bidder's name" not in low:
+            in_emd_section = False
+    return rows
+
+
+def _parse_udyam_class_history(txt: str) -> list[tuple[str, str, datetime | None]]:
+    """Parse Udyam 'Classification Year | Enterprise Type | Classification Date' history rows."""
+    rows: list[tuple[str, str, datetime | None]] = []
+    if not txt:
+        return rows
+    for m in re.finditer(
+        r"\b(20\d{2}-\d{2})\s+(Micro|Small|Medium)\s+(\d{2}/\d{2}/20\d{2})\b",
+        txt,
+        re.I,
+    ):
+        fy = m.group(1)
+        ent = m.group(2).title()
+        dt = _safe_strptime(m.group(3), "%d/%m/%Y")
+        rows.append((fy, ent, dt))
+    return rows
+
+
+def _eval_udyam_medium_retention(
+    history: list[tuple[str, str, datetime | None]],
+    tod_dt: datetime | None,
+) -> tuple[str, str]:
+    """Evaluate S.O. 4926(E) 3-year upward-reclassification retention for a Medium enterprise."""
+    if not history:
+        return (
+            "verify_online",
+            "No classification history in PDF — check 3-yr upward retention per S.O. 4926(E)",
+        )
+    ms_rows = [(fy, ent, dt) for fy, ent, dt in history if ent in ("Micro", "Small") and dt is not None]
+    if ms_rows:
+        # Sort newest first
+        ms_rows.sort(key=lambda r: r[2], reverse=True)
+        last_fy, last_ent, last_dt = ms_rows[0]
+        ref_dt = tod_dt or datetime.now()
+        days_since = (ref_dt - last_dt).days
+        if days_since <= 3 * 366:
+            return (
+                "eligible_3yr",
+                f"{last_ent} on {last_dt.strftime('%d/%m/%Y')} ({last_fy}) — within 3-yr S.O. 4926(E) window",
+            )
+        return (
+            "ineligible_medium",
+            f"Last {last_ent} on {last_dt.strftime('%d/%m/%Y')} ({last_fy}) — >3 yrs before opening",
+        )
+    med_dts = sorted(dt for _, ent, dt in history if ent == "Medium" and dt is not None)
+    if med_dts:
+        return (
+            "ineligible_medium",
+            f"Medium continuously since {med_dts[0].strftime('%d/%m/%Y')} (no Micro/Small history)",
+        )
+    return ("verify_online", "Classification dates unparsed — verify 3-yr retention online")
+
+
+def _parse_offer_emd_payment(offer_md: str) -> dict[str, str]:
+    """Extract official EMD payment details from the IREPS 'Payments Made/ Exemptions Claimed' table."""
+    result: dict[str, str] = {}
+    if not offer_md:
+        return result
+    m_sec = re.search(r"Payments\s+Made\s*/\s*Exemptions\s+Claimed", offer_md, re.I)
+    if not m_sec:
+        return result
+    snippet = offer_md[m_sec.start() : m_sec.start() + 900]
+    m_row = re.search(
+        r"\|\s*EMD\s*\|\s*([\d,.]+)\s*\|\s*([\d,.]+)\s*\|\s*([^|\n]+?)\s*\|\s*([^|\n]+?)(?:\s*\||\Z)",
+        snippet,
+        re.I,
+    )
+    if not m_row:
+        return result
+    mode = re.sub(r"\s+", " ", m_row.group(3)).strip()
+    if not mode or "exemption" in mode.lower():
+        return result
+    amt = _parse_num(m_row.group(2)) or _parse_num(m_row.group(1))
+    if amt <= 0:
+        return result
+    ref_cell = re.sub(r"\s+", " ", m_row.group(4)).strip()
+    parts = [p.strip() for p in ref_cell.split("/") if p.strip() and p.strip() != "-"]
+    ireps_ref = parts[0] if parts else ""
+    bank_id = parts[1] if len(parts) > 1 else ""
+    pay_date = " / ".join(parts[2:]) if len(parts) > 2 else ""
+    result = {
+        "amt": f"{amt:.2f}",
+        "mode": mode,
+        "ref": ireps_ref,
+        "bank_id": bank_id,
+        "date": pay_date,
+    }
+    return result
 
 
 def _uvam_header_positions(uvam_text: str) -> list[tuple[int, str]]:
@@ -843,14 +963,28 @@ def _check_financial_tabulation(
                         review_notes.append(note)
 
             emd_url = dinfo.get("emd_url", "")
+            emd_pdf_name = dinfo.get("emd_pdf_name", "")
             emd_amt_str = dinfo.get("emd_amt", "")
             emd_amt_val = _safe_float(emd_amt_str) if emd_amt_str else 0.0
             emd_ref = dinfo.get("emd_ref", "")
             emd_status = dinfo.get("emd_status", "")
+            emd_offer_mode = dinfo.get("emd_offer_mode", "")
             emd_online_decl = bool(dinfo.get("emd_online_declared"))
+            emd_is_verified_paid = bool(
+                (emd_url and (not emd_status or emd_status in _EMD_OK_STATUSES))
+                or (emd_amt_val > 0 and emd_offer_mode and "exemption" not in emd_offer_mode.lower())
+            )
             _is_med_udyam = qr_ent == "Medium" or (not qr_ent and pdf_ent == "Medium")
 
-            if bid_id in emd_decl_bids:
+            if emd_is_verified_paid and nit_emd_val > 0:
+                amt_lbl = f"Rs. {emd_amt_val:,.0f}" if emd_amt_val > 0 else "Receipt"
+                ref_lbl = f" · Ref `{emd_ref}`" if emd_ref else ""
+                src_lbl = f" ({emd_offer_mode})" if (emd_offer_mode and not emd_pdf_name) else ""
+                link_url = emd_url or f"bidder_offers/{bid_id}_offer.md"
+                emd_cell = f"✅ [Paid{src_lbl}: {amt_lbl}]({link_url}){ref_lbl}"
+                if emd_amt_val > 0 and abs(emd_amt_val - nit_emd_val) >= 1.0:
+                    review_notes.append(f"EMD paid Rs. {emd_amt_val:,.0f} ≠ NIT Rs. {nit_emd_val:,.0f}")
+            elif bid_id in emd_decl_bids:
                 basis_parts: list[str] = []
                 if mse_lbl.startswith("MSE") and udyam_url and not _is_med_udyam and not mse_udyam_ineligible_reason:
                     ent_tag = qr_ent if qr_ent in ("Micro", "Small") else (pdf_ent if pdf_ent in ("Micro", "Small") else "")
@@ -864,8 +998,22 @@ def _check_financial_tabulation(
                     emd_cell = f"⚠️ Decl. (Ineligible: {bad_tag})"
                     review_notes.append(f"EMD exemption invalid: {bad_tag} (not Manufacturing)")
                 elif mse_lbl.startswith("MSE") and _is_med_udyam:
-                    emd_cell = "⚠️ Decl. (Ineligible: Medium Enterprise)"
-                    review_notes.append("EMD exemption invalid: Udyam is Medium Enterprise (MSE exemption is Micro/Small only)")
+                    med_sts = dinfo.get("udyam_medium_status", "")
+                    med_det = dinfo.get("udyam_medium_detail", "")
+                    if med_sts == "eligible_3yr":
+                        emd_cell = "✅ Exempt (MSE — 3-yr upward retention)"
+                        if med_det:
+                            review_notes.append(f"Udyam Medium retained: {med_det}")
+                    elif med_sts == "verify_online":
+                        emd_cell = "⚠️ Decl. (Medium — Verify 3-yr History)"
+                        review_notes.append(med_det or "QR/PDF shows Medium; verify 3-yr upward retention per S.O. 4926(E)")
+                    else:
+                        emd_cell = "⚠️ Decl. (Ineligible: Medium Enterprise)"
+                        review_notes.append(
+                            f"EMD exemption invalid: {med_det}"
+                            if med_det
+                            else "EMD exemption invalid: Udyam is Medium Enterprise (MSE exemption is Micro/Small only)"
+                        )
                 elif mse_lbl.startswith("MSE") and not udyam_url:
                     emd_cell = "⚠️ Decl. (Udyam PDF Missing)"
                     review_notes.append("EMD exemption unverified: Udyam PDF missing")
@@ -877,13 +1025,8 @@ def _check_financial_tabulation(
             elif emd_url:
                 amt_lbl = f"Rs. {emd_amt_val:,.0f}" if emd_amt_val > 0 else "Receipt"
                 ref_lbl = f" · Ref `{emd_ref}`" if emd_ref else ""
-                if emd_status and emd_status not in _EMD_OK_STATUSES:
-                    emd_cell = f"⚠️ [Paid: {amt_lbl} ({emd_status})]({emd_url}){ref_lbl}"
-                    review_notes.append(f"EMD receipt status={emd_status}")
-                else:
-                    emd_cell = f"✅ [Paid: {amt_lbl}]({emd_url}){ref_lbl}"
-                if emd_amt_val > 0 and abs(emd_amt_val - nit_emd_val) >= 1.0:
-                    review_notes.append(f"EMD paid Rs. {emd_amt_val:,.0f} ≠ NIT Rs. {nit_emd_val:,.0f}")
+                emd_cell = f"⚠️ [Paid: {amt_lbl} ({emd_status})]({emd_url}){ref_lbl}"
+                review_notes.append(f"EMD receipt status={emd_status}")
             elif emd_online_decl:
                 emd_cell = "⚠️ Paid (Receipt PDF Missing)"
                 review_notes.append("Online EMD declared; receipt PDF missing")
@@ -1179,7 +1322,7 @@ def _check_tech_deviations(root: Path) -> list[str]:
     out: list[str] = []
 
     # 1. Non-compliance ('No') rows
-    no_rows = [re.sub(r"\s+", " ", line).strip()[:140] for line in tech_md.splitlines() if _is_non_compliance_row(line)]
+    no_rows = _collect_non_compliance_rows(tech_md)
     out.append(f"- **Non-Compliance ('No') Rows**: `{len(no_rows)}` found" + (" **⚠️ REVIEW**" if no_rows else ""))
     for r in no_rows[:6]:
         out.append(f"  - `{r}`")
@@ -1500,9 +1643,17 @@ def _extract_bidder_docs_map(
         emd_ref = ""
         emd_bank_id = ""
         emd_status = ""
+        emd_offer_mode = ""
+        emd_offer_date = ""
         emd_online_declared = False
-        offer_md = _read(root / "bidder_offers" / f"{bid_id}_offer.md")
-        if offer_md and re.search(r"submitted\s+online\s+EMD\s+payment|\(\s*EMD\s+Receipt\s*\)", offer_md, re.I):
+        offer_md_path = root / "bidder_offers" / f"{bid_id}_offer.md"
+        offer_md = _read(offer_md_path)
+        offer_emd = _parse_offer_emd_payment(offer_md)
+        if offer_emd:
+            emd_online_declared = True
+            emd_offer_mode = offer_emd["mode"]
+            emd_offer_date = offer_emd["date"]
+        elif offer_md and re.search(r"submitted\s+online\s+EMD\s+payment|\(\s*EMD\s+Receipt\s*\)", offer_md, re.I):
             emd_online_declared = True
         b_hints = tech_udyam_hints.get(bid_id, set())
         cand_pdfs = [
@@ -1778,6 +1929,25 @@ def _extract_bidder_docs_map(
         emd_url = ireps_urls.get((bid_id, emd_src_pdf.name), "") if emd_src_pdf else ""
         if not emd_url and emd_src_pdf is not None:
             emd_url = emd_src_pdf.resolve().as_uri()
+        if emd_src_pdf is None and offer_emd:
+            emd_amt = _parse_num(offer_emd["amt"])
+            emd_ref = offer_emd["ref"]
+            emd_bank_id = offer_emd["bank_id"]
+            emd_status = "PAID (IREPS OFFER)"
+            if offer_md_path.is_file():
+                emd_url = f"bidder_offers/{offer_md_path.name}"
+        _eff_pdf_ent = (
+            "Micro" if ent_type.startswith("Micro")
+            else "Small" if ent_type.startswith("Small")
+            else "Medium" if ent_type.startswith("Medium")
+            else "?"
+        )
+        _eff_qr_ent = qr_res.get("enterprise_type", "")
+        _med_sts = ""
+        _med_det = ""
+        if _eff_qr_ent == "Medium" or (not _eff_qr_ent and _eff_pdf_ent == "Medium"):
+            _class_hist = _parse_udyam_class_history(udyam_src_txt)
+            _med_sts, _med_det = _eval_udyam_medium_retention(_class_hist, closing_dt)
         docs_map[bid_id] = {
             "emd_url": emd_url,
             "emd_pdf_name": emd_src_pdf.name if emd_src_pdf else "",
@@ -1785,6 +1955,8 @@ def _extract_bidder_docs_map(
             "emd_ref": emd_ref,
             "emd_bank_id": emd_bank_id,
             "emd_status": emd_status,
+            "emd_offer_mode": emd_offer_mode,
+            "emd_offer_date": emd_offer_date,
             "emd_online_declared": "1" if emd_online_declared else "",
             "lc_pct": f"{lc_pct}{lc_date_note}",
             "lc_src_pdf": str(lc_src_pdf) if lc_src_pdf else "",
@@ -1795,15 +1967,12 @@ def _extract_bidder_docs_map(
             "udyam_url": udyam_url,
             "udyam_major_activity": udyam_major_activity,
             "udyam_has_mfg": "1" if udyam_has_mfg else "",
+            "udyam_medium_status": _med_sts,
+            "udyam_medium_detail": _med_det,
             "qr_badge": qr_badge,
             "qr_status": qr_status,
-            "qr_ent_type": qr_res.get("enterprise_type", ""),
-            "pdf_ent_type": (
-                "Micro" if ent_type.startswith("Micro")
-                else "Small" if ent_type.startswith("Small")
-                else "Medium" if ent_type.startswith("Medium")
-                else "?"
-            ),
+            "qr_ent_type": _eff_qr_ent,
+            "pdf_ent_type": _eff_pdf_ent,
         }
     return docs_map
 
@@ -1945,7 +2114,7 @@ def _parse_tech_tab_summary(tech_md: str) -> dict[str, Any]:
     if not tech_md:
         return empty
 
-    no_rows = [re.sub(r"\s+", " ", line).strip()[:140] for line in tech_md.splitlines() if _is_non_compliance_row(line)]
+    no_rows = _collect_non_compliance_rows(tech_md)
 
     firm_devs: dict[str, list[str]] = defaultdict(list)
     dev_idx = tech_md.find("| Deviations")

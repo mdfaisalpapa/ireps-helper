@@ -100,9 +100,11 @@ from tender_audit.checks_tcm import (
     _check_eoffice_performance_vs_eligibility,
     _check_mse_scst_women_benefits,
     _check_nit_vs_tcm,
+    _check_post_opening_banning,
     _check_sr_tender_condition_rules,
     _check_tcm_accuracy_vs_sources,
     _check_tcm_annexure_completeness,
+    _check_tcm_bid_capacity,
     _check_tcm_header_and_quantities,
     _check_tcm_pvc_updation_math,
     _check_tcm_section8_draft_po,
@@ -349,10 +351,12 @@ def _tabulate_section_lines(
     for raw in lines:
         if not raw.strip():
             continue
-        m_top = re.match(r"^- \*\*(.+?)\*\*:\s*(.*)$", raw)
+        m_top = re.match(r"^- \*\*(.+?)\*\*([^:\n]{0,80}):\s*(.*)$", raw, re.S)
         if m_top:
-            lbl = m_top.group(1).strip()
-            val = m_top.group(2).strip()
+            lbl_base = m_top.group(1).strip()
+            lbl_sfx = m_top.group(2).strip()
+            lbl = f"{lbl_base} {lbl_sfx}".strip() if lbl_sfx else lbl_base
+            val = m_top.group(3).strip()
             grouped.append((lbl, val, []))
         elif raw.startswith("  -") and grouped:
             sub = raw.lstrip(" -").strip()
@@ -362,8 +366,8 @@ def _tabulate_section_lines(
                 p_s = ln_part.strip()
                 if not p_s:
                     continue
-                if p_s.startswith("- ") or p_s.startswith("* "):
-                    p_s = p_s[2:].strip()
+                if re.match(r"^[-*+•]\s+", p_s):
+                    p_s = re.sub(r"^[-*+•]\s+", "", p_s).strip()
                 grouped[-1][2].append(p_s)
 
     if not grouped:
@@ -380,7 +384,7 @@ def _tabulate_section_lines(
         if subs:
             clean_subs = [
                 re.sub(
-                    r"^(?:[-*+•]\s*)+",
+                    r"^(?:[-*+•]\s+)+",
                     "",
                     re.sub(r"\r?\n\s*-\s*", "<br>• ", s.replace("|", "/")),
                 )
@@ -689,11 +693,13 @@ def _build_verified_facts_impl(root: Path, on_progress: Callable[[str], None] | 
     sec5_raw = [
         *_check_tcm_header_and_quantities(tc_text, fin_text),
         *_check_nit_vs_tcm(nit_text, tc_text),
+        *_check_tcm_bid_capacity(nit_text, tech_md, tc_text),
+        *_check_post_opening_banning(root, eo_text, tc_text),
         *_check_tcm_accuracy_vs_sources(root, tc_text, fin_text, tech_md, nit_text),
         *_check_tcm_pvc_updation_math(tc_text, fin_text, tender_dir=root),
         *_check_tcm_split_ratio_math(tc_text, fin_text),
         *_verify_tcm_folio_references(root, tc_text, eo_text),
-        *_check_tcm_section8_draft_po(root, tc_text, nit_text),
+        *_check_tcm_section8_draft_po(root, tc_text, nit_text, fin_text=fin_text),
         *_check_tcm_annexure_completeness(root, tc_text, tech_md, nit_text),
         *_check_mse_scst_women_benefits(root, nit_text, tech_md, fin_text, tc_text),
         *eo_perf_lines,

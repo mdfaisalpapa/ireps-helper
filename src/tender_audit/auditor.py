@@ -119,10 +119,17 @@ def generate_case_history(
             re.I,
         )
         if m_note:
+            note_rest = m_note.group(2).strip()
+            # Ignore repeated attachment page headers like "Note No. #14 Attachment: ..."
+            if re.match(r"^Attachment\s*:", note_rest, re.I):
+                continue
+            cand_num = int(m_note.group(1))
+            if cur_num == cand_num and cur_pg != cur_pg_num and not re.sub(r"[\s*_#]+", "", note_rest):
+                continue
             _flush()
-            cur_num = int(m_note.group(1))
+            cur_num = cand_num
             cur_pg_num = cur_pg
-            cur_lines = [m_note.group(2).strip()] if m_note.group(2).strip() else []
+            cur_lines = [note_rest] if note_rest else []
             m_dt = re.search(r"(\d{2}/\d{2}/\d{4}\s+\d{1,2}:\d{2}\s+[AP]M)", ln)
             if m_dt:
                 cur_meta = m_dt.group(1)

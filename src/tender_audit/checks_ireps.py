@@ -875,25 +875,31 @@ def _check_emd_and_bid_securing_declaration(
 
     uvam_status = _resolve_uvam_status_by_bid_id(root, fin_text)
     bdocs_info = docs_map or {}
-    _ok_emd_statuses = {"SUCCESS", "SUCCESSFUL", "COMPLETED", "PAID"}
+    _ok_emd_statuses = {"SUCCESS", "SUCCESSFUL", "COMPLETED", "PAID", "PAID (IREPS OFFER)"}
     paid_emd_bidders: list[str] = []
     paid_bid_ids: set[str] = set()
     emd_amt_mismatches: list[str] = []
     for bid_id, nm in sorted(all_bidders.items()):
-        if bid_id in decl_bids:
-            continue
         bi = bdocs_info.get(bid_id, {})
         e_url = bi.get("emd_url", "")
         e_amt = float(bi["emd_amt"]) if bi.get("emd_amt") else 0.0
         e_ref = bi.get("emd_ref", "")
         e_sts = bi.get("emd_status", "")
         e_sts_up = e_sts.upper()
-        if e_url:
+        e_mode = bi.get("emd_offer_mode", "")
+        is_verified_offer_paid = bool(
+            e_amt > 0 and e_mode and "exemption" not in e_mode.lower() and e_sts_up in _ok_emd_statuses
+        )
+        if bid_id in decl_bids and not is_verified_offer_paid:
+            continue
+        if e_url or is_verified_offer_paid:
             paid_bid_ids.add(bid_id)
             amt_txt = f"Rs. {e_amt:,.0f}" if e_amt > 0 else "Amount unparsed"
             ref_txt = f", Ref `{e_ref}`" if e_ref else ""
+            mode_txt = f" {e_mode}" if (e_mode and not bi.get("emd_pdf_name")) else ""
             sts_txt = f", Status `{e_sts}`" if e_sts and e_sts_up not in _ok_emd_statuses else ""
-            paid_emd_bidders.append(f"`{nm} [{bid_id}]` ([Paid {amt_txt}{ref_txt}{sts_txt}]({e_url}))")
+            link_url = e_url or f"bidder_offers/{bid_id}_offer.md"
+            paid_emd_bidders.append(f"`{nm} [{bid_id}]` ([Paid{mode_txt} {amt_txt}{ref_txt}{sts_txt}]({link_url}))")
             if e_amt <= 0:
                 emd_amt_mismatches.append(f"`{nm} [{bid_id}]` EMD receipt amount could not be parsed (verify against NIT `Rs. {emd_val:,.0f}`)")
             elif abs(e_amt - emd_val) >= 1.0:
@@ -911,6 +917,8 @@ def _check_emd_and_bid_securing_declaration(
     )
     unverified_exempt: list[str] = []
     for bid_id, nm in sorted(decl_bids.items()):
+        if bid_id in paid_bid_ids:
+            continue
         if uvam_status.get(bid_id) in ("Approved",):
             continue
         if bid_id not in mse_bids:
