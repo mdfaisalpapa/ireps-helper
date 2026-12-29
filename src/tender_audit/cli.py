@@ -574,21 +574,29 @@ def menu_cmd() -> None:
 @app.command("sync-circulars")
 def sync_circulars_cmd(
     out: Path | None = typer.Option(None, "--out", help="Directory to save policy_circulars.json (default: ~/tenders/_common_docs)."),
-    years: str = typer.Option("2022,2023,2024,2025,2026,2027", "--years", help="Comma-separated years to fetch."),
-    base_url: str = typer.Option("http://10.185.80.93/circulars", "--base-url", help="Intranet circulars base URL."),
+    years: str = typer.Option("2020,2021,2022,2023,2024,2025,2026,2027", "--years", help="Comma-separated SR intranet years to fetch."),
+    base_url: str = typer.Option("http://10.185.80.93/circulars", "--base-url", help="SR intranet circulars base URL."),
+    include_rb: bool = typer.Option(True, "--rb/--no-rb", help="Also sync public Railway Board apex Procurement Policy Circulars."),
 ) -> None:
-    """Fetch year-wise SR Stores Policy Circular metadata from Railnet intranet and cache offline."""
-    from tender_audit.policy_circulars import sync_policy_circulars
+    """Fetch SR intranet & Railway Board apex Policy Circular metadata and cache offline."""
+    from tender_audit.policy_circulars import DEFAULT_RB_URL, sync_policy_circulars
 
     out_dir = out if out is not None else (Path.home() / "tenders" / "_common_docs")
     yr_list = [int(y.strip()) for y in years.split(",") if y.strip().isdigit()]
-    payload = sync_policy_circulars(out_dir=out_dir, years=yr_list, base_url=base_url)
+    payload = sync_policy_circulars(
+        out_dir=out_dir,
+        years=yr_list,
+        base_url=base_url,
+        rb_url=DEFAULT_RB_URL if include_rb else None,
+    )
     console.print(
         f"[bold green]Synced {payload['count']} circular(s)[/bold green] "
-        f"for years {payload['fetched_years']} -> {out_dir / 'policy_circulars.json'}"
+        f"(SR years {payload['fetched_years']}, RB={payload['rb_count']}) -> {out_dir / 'policy_circulars.json'}"
     )
     if payload["failed_years"]:
-        console.print(f"[yellow]Failed years (offline/unreachable?): {payload['failed_years']}[/yellow]")
+        console.print(f"[yellow]Failed SR years (offline/unreachable?): {payload['failed_years']}[/yellow]")
+    if include_rb and not payload["rb_fetched"]:
+        console.print("[yellow]Railway Board public portal unreachable — SR circulars still saved.[/yellow]")
 
 
 @app.callback(invoke_without_command=True)

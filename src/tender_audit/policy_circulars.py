@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import html as _html
 import json
 import re
 from datetime import datetime, timezone
@@ -13,7 +14,9 @@ from urllib.parse import urljoin
 import httpx
 
 DEFAULT_BASE_URL = "http://10.185.80.93/circulars"
+DEFAULT_RB_URL = "https://ir.indianrailways.gov.in/railwayboard/view_section.jsp?lang=0&id=0,1,304,366,508,511,3217"
 DEFAULT_CACHE_NAME = "policy_circulars.json"
+_RS_LETTER_RE = re.compile(r"\b((?:19|20)?\d{2}/RS\([A-Z]{1,3}\)/\d+(?:/\d+)?)", re.I)
 
 _TOPIC_RULES: list[tuple[str, re.Pattern[str], re.Pattern[str]]] = [
     ("debarment", re.compile(r"\bdebar\w*|\bbann\w*|\bbusiness\s+dealing", re.I), re.compile(r".*", re.S)),
@@ -25,6 +28,7 @@ _TOPIC_RULES: list[tuple[str, re.Pattern[str], re.Pattern[str]]] = [
     ("erc", re.compile(r"Elastic\s+Rail\s+Clips?|\bERCs?\b", re.I), re.compile(r"Elastic\s+Rail\s+Clip|\bERC\b|MK[- ]?(?:III|V)", re.I)),
     ("sleeper", re.compile(r"PSC\s+Sleepers?", re.I), re.compile(r"PSC\s+Sleeper|Bridge\s+Sleeper", re.I)),
     ("vss", re.compile(r"Video\s+Surveillance|\bVSS\b|\bMNVR\b", re.I), re.compile(r"Video\s+Surveillance|\bVSS\b|\bMNVR\b", re.I)),
+    ("vhf", re.compile(r"\bVHF\s+sets?\b", re.I), re.compile(r"\bVHF\b", re.I)),
     ("mp", re.compile(r"\bM&P\b|Machinery", re.I), re.compile(r"\bM&P\b|Wheel\s+Lathe|CAMC|Concomitant", re.I)),
     ("option_clause", re.compile(r"option\s+clause", re.I), re.compile(r"option\s+clause|30\s*%", re.I)),
     ("bg_sfms", re.compile(r"Bank\s+Guarantee|\bSFMS\b|\bFDR\b|\bTDR\b", re.I), re.compile(r"Bank\s+Guarantee|\bBG\b|Warranty\s+BG", re.I)),
@@ -144,35 +148,101 @@ def parse_circular_list_html(html: str, year: int, base_url: str = DEFAULT_BASE_
     return out
 
 
+def parse_rb_circulars_html(html: str, page_url: str = DEFAULT_RB_URL) -> list[dict[str, Any]]:
+    """Parse Railway Board public Procurement Policy Circulars HTML into structured dicts."""
+    out: list[dict[str, Any]] = []
+    seen: set[tuple[str, str, str]] = set()
+    for tr in re.findall(r"<tr[^>]*>(.*?)</tr>", html, re.I | re.S):
+        if "/stores/" not in tr.lower():
+            continue
+        cells = [
+            re.sub(r"\s+", " ", _html.unescape(re.sub(r"<[^>]+>", " ", c))).replace("\u200b", "").strip()
+            for c in re.findall(r"<td[^>]*>(.*?)</td>", tr, re.I | re.S)
+        ]
+        m_href = re.search(r'href=["\']([^"\']*\.pdf[^"\']*)["\']', tr, re.I)
+        if not cells or not m_href:
+            continue
+        non_empty = [c for c in cells if c]
+        if len(non_empty) < 2 or non_empty[0].lower().startswith("letter no"):
+            continue
+        letter_no = non_empty[0]
+        subject = non_empty[1]
+        letter_date = non_empty[2] if len(non_empty) >= 3 else ""
+        # Extract 4-digit year from DD.MM.YYYY (handling occasional space typos like "18.03.202 6")
+        dt_clean = re.sub(r"\s+", "", letter_date)
+        m_yr = re.search(r"(20\d{2})", dt_clean)
+        year = int(m_yr.group(1)) if m_yr else 0
+        pdf_url = urljoin(page_url, _html.unescape(m_href.group(1).strip()))
+        key = (letter_no, dt_clean, pdf_url)
+        if key in seen:
+            continue
+        seen.add(key)
+        tags = _classify_circular(subject)
+        out.append({
+            "source": "RB",
+            "year": year,
+            "circular_no": letter_no,
+            "letter_no": letter_no,
+            "letter_date": dt_clean,
+            "subject": subject,
+            "pdf_url": pdf_url,
+            "tags": tags,
+            "debarred_firm": _extract_debarred_firm(subject) if "debarment" in tags else "",
+        })
+    return out
+
+
 def sync_policy_circulars(
     out_dir: Path,
     years: list[int] | None = None,
     base_url: str = DEFAULT_BASE_URL,
-    timeout: float = 10.0,
+    rb_url: str | None = DEFAULT_RB_URL,
+    timeout: float = 12.0,
 ) -> dict[str, Any]:
-    """Fetch year-wise SR Stores Policy Circular metadata from intranet and cache JSON."""
+    """Fetch SR intranet year-wise circulars and/or Railway Board public apex circulars."""
     if years is None:
         cur_y = datetime.now().year
         years = list(range(cur_y - 4, cur_y + 1))
     all_items: list[dict[str, Any]] = []
     fetched_years: list[int] = []
     failed_years: list[int] = []
-    with httpx.Client(timeout=timeout, follow_redirects=True) as client:
+    rb_count = 0
+    rb_ok = False
+    with httpx.Client(
+        timeout=timeout,
+        follow_redirects=True,
+        headers={"User-Agent": "Mozilla/5.0"},
+    ) as client:
         for yr in sorted(years, reverse=True):
             url = f"{base_url.rstrip('/')}/circularlist_yearwise.asp?d5={yr}"
             try:
                 resp = client.get(url)
                 resp.raise_for_status()
                 items = parse_circular_list_html(resp.text, year=yr, base_url=base_url)
+                for it in items:
+                    it.setdefault("source", "SR")
                 all_items.extend(items)
                 fetched_years.append(yr)
             except (httpx.HTTPError, OSError):
                 failed_years.append(yr)
+        if rb_url:
+            try:
+                resp = client.get(rb_url)
+                resp.raise_for_status()
+                rb_items = parse_rb_circulars_html(resp.text, page_url=rb_url)
+                all_items.extend(rb_items)
+                rb_count = len(rb_items)
+                rb_ok = True
+            except (httpx.HTTPError, OSError):
+                rb_ok = False
     payload: dict[str, Any] = {
         "source_url": f"{base_url.rstrip('/')}/circulars_yearwise.asp",
+        "rb_source_url": rb_url or "",
         "updated_at": datetime.now(timezone.utc).isoformat(),
         "fetched_years": fetched_years,
         "failed_years": failed_years,
+        "rb_fetched": rb_ok,
+        "rb_count": rb_count,
         "count": len(all_items),
         "circulars": all_items,
     }
@@ -248,24 +318,34 @@ def _check_policy_circulars(
                     lnk = f"[{cno}]({url})" if url else f"`{cno}`"
                     deb_hits.append(f"`{bname}` matches {lnk} ({circ.get('letter_date', '?')}): {str(circ.get('subject', ''))[:100]}")
 
-    # 2. Topic-relevant recent circulars (match against NIT header + exclude item-specific mismatches)
-    _item_specific_tags = {"rail_pad", "erc", "sleeper", "vss", "mp"}
+    # 2. Topic-relevant recent circulars (match item-specific tags ONLY against Tender Title / Item Description)
+    _item_specific_tags = {"rail_pad", "erc", "sleeper", "vss", "vhf", "mp"}
+    m_title = re.search(r"Tender\s*Title\s*\|?\s*([^\n|]+)", nit_text or "", re.I)
+    m_desc = re.search(r"Item\s*Description\s*\|?\s*([^\n|]+)", nit_text or "", re.I)
+    item_blob = " ".join(x for x in (m_title.group(1) if m_title else "", m_desc.group(1) if m_desc else "") if x)
+    if not item_blob:
+        item_blob = (nit_text or "")[:1000]
     header_blob = f"{(nit_text or '')[:3500]}\n{(tc_text or '')[:1800]}"
-    active_tags: set[str] = {
+    active_item_tags: set[str] = {
         tag
         for tag, _, tender_re in _TOPIC_RULES
-        if tag != "debarment" and tender_re.search(header_blob)
+        if tag in _item_specific_tags and tender_re.search(item_blob)
+    }
+    active_tags: set[str] = active_item_tags | {
+        tag
+        for tag, _, tender_re in _TOPIC_RULES
+        if tag != "debarment" and tag not in _item_specific_tags and tender_re.search(header_blob)
     }
     relevant: list[dict[str, Any]] = []
     for circ in circulars:
         tags = set(circ.get("tags") or [])
         if "debarment" in tags:
             continue
-        # Never show an item-specific circular (e.g. PSC Sleepers / VSS / Rail Pads) unless tender matches that item
+        # Never show an item-specific circular (e.g. PSC Sleepers / VSS / Rail Pads / ERC) unless tender item matches
         circ_item_tags = tags & _item_specific_tags
-        if circ_item_tags and not (circ_item_tags & active_tags):
+        if circ_item_tags and not (circ_item_tags & active_item_tags):
             continue
-        if "mp" in active_tags and "other than m&p" in str(circ.get("subject", "")).lower():
+        if "mp" in active_item_tags and "other than m&p" in str(circ.get("subject", "")).lower():
             continue
         matched = tags & active_tags
         if not matched:
@@ -273,8 +353,37 @@ def _check_policy_circulars(
         score = len(matched) * 10 + (int(circ.get("year") or 0) - 2000)
         if matched & (_item_specific_tags | {"option_clause", "bg_sfms", "fixed_dp", "pvc", "mii", "emd_sd"}):
             score += 20
+        if circ.get("source") == "RB":
+            score += 3
         relevant.append({**circ, "_score": score})
     relevant.sort(key=lambda c: (-int(c["_score"]), -int(c.get("year") or 0)))
+
+    # 3. Cross-check RS(G)/RS(L)/RS(IC) apex letter numbers cited in NIT/TCM against cached RB circulars
+    def _parse_circ_date(ds: str) -> tuple[int, int, int]:
+        m_d = re.search(r"(\d{1,2})[./-](\d{1,2})[./-](20\d{2})", re.sub(r"\s+", "", ds or ""))
+        if not m_d:
+            return (0, 0, 0)
+        return (int(m_d.group(3)), int(m_d.group(2)), int(m_d.group(1)))
+
+    rb_by_letter: dict[str, list[dict[str, Any]]] = {}
+    for circ in circulars:
+        if circ.get("source") != "RB":
+            continue
+        m_l = _RS_LETTER_RE.search(str(circ.get("letter_no") or ""))
+        if m_l:
+            rb_by_letter.setdefault(m_l.group(1).upper(), []).append(circ)
+
+    cited_letters = sorted({m.group(1).upper() for m in _RS_LETTER_RE.finditer(f"{nit_text or ''}\n{tc_text or ''}")})
+    rb_cited_notes: list[str] = []
+    for lno in cited_letters:
+        matches = rb_by_letter.get(lno)
+        if not matches:
+            continue
+        latest = max(matches, key=lambda c: _parse_circ_date(str(c.get("letter_date") or "")))
+        url = latest.get("pdf_url", "")
+        lbl = f"[{lno}]({url})" if url else f"`{lno}`"
+        dt_s = latest.get("letter_date") or str(latest.get("year") or "")
+        rb_cited_notes.append(f"{lbl} (latest RB: `{dt_s}` — {str(latest.get('subject', ''))[:55]})")
 
     out: list[str] = []
     if deb_hits:
@@ -285,12 +394,16 @@ def _check_policy_circulars(
         n_deb = sum(1 for c in circulars if c.get("debarred_firm"))
         out.append(f"- **SR Policy Circular Debarment Match**: **PASS** — `0` matches across `{len(bidder_names)}` bidders vs. `{n_deb}` cached debarment circular(s)")
 
+    if rb_cited_notes:
+        out.append(f"- **Cited Railway Board Apex Circulars** (matched `{len(rb_cited_notes)}`): " + "; ".join(rb_cited_notes[:6]))
+
     if relevant:
         top_refs = []
         for c in relevant[:6]:
             cno = c.get("circular_no", "?")
             url = c.get("pdf_url", "")
-            lbl = f"[{cno}]({url})" if url else f"`{cno}`"
+            src_tag = "RB " if c.get("source") == "RB" else ""
+            lbl = f"[{src_tag}{cno}]({url})" if url else f"`{src_tag}{cno}`"
             top_refs.append(f"{lbl} ({str(c.get('subject', ''))[:55]})")
-        out.append(f"- **Applicable SR Stores Policy Circulars** (cached `{len(circulars)}`): " + "; ".join(top_refs))
+        out.append(f"- **Applicable Policy Circulars** (cached `{len(circulars)}`): " + "; ".join(top_refs))
     return out
