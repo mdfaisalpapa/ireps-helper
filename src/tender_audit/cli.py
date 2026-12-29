@@ -577,26 +577,58 @@ def sync_circulars_cmd(
     years: str = typer.Option("2020,2021,2022,2023,2024,2025,2026,2027", "--years", help="Comma-separated SR intranet years to fetch."),
     base_url: str = typer.Option("http://10.185.80.93/circulars", "--base-url", help="SR intranet circulars base URL."),
     include_rb: bool = typer.Option(True, "--rb/--no-rb", help="Also sync public Railway Board apex Procurement Policy Circulars."),
+    fetch_pdfs: bool = typer.Option(False, "--fetch-pdfs", help="Download circular PDFs and extract native text / OCR for offline checks."),
+    scope: str = typer.Option("priority", "--scope", help="PDF fetch scope: debarment, priority (debarment + active key topics), or all."),
+    max_pages: int = typer.Option(12, "--max-pages", help="Maximum pages per PDF to extract/OCR."),
+    force: bool = typer.Option(False, "--force", help="Re-download and re-extract already cached circular PDFs."),
+    skip_index: bool = typer.Option(False, "--skip-index", help="Skip refreshing HTML index; only fetch/extract PDFs from existing JSON."),
 ) -> None:
-    """Fetch SR intranet & Railway Board apex Policy Circular metadata and cache offline."""
-    from tender_audit.policy_circulars import DEFAULT_RB_URL, sync_policy_circulars
+    """Fetch SR intranet & Railway Board apex Policy Circular metadata (and optional PDFs/OCR) offline."""
+    from tender_audit.policy_circulars import (
+        DEFAULT_RB_BANNING_URL,
+        DEFAULT_RB_URL,
+        download_and_extract_circular_pdfs,
+        sync_policy_circulars,
+        write_policy_circulars_index,
+    )
 
     out_dir = out if out is not None else (Path.home() / "tenders" / "_common_docs")
-    yr_list = [int(y.strip()) for y in years.split(",") if y.strip().isdigit()]
-    payload = sync_policy_circulars(
-        out_dir=out_dir,
-        years=yr_list,
-        base_url=base_url,
-        rb_url=DEFAULT_RB_URL if include_rb else None,
-    )
-    console.print(
-        f"[bold green]Synced {payload['count']} circular(s)[/bold green] "
-        f"(SR years {payload['fetched_years']}, RB={payload['rb_count']}) -> {out_dir / 'policy_circulars.json'}"
-    )
-    if payload["failed_years"]:
-        console.print(f"[yellow]Failed SR years (offline/unreachable?): {payload['failed_years']}[/yellow]")
-    if include_rb and not payload["rb_fetched"]:
-        console.print("[yellow]Railway Board public portal unreachable — SR circulars still saved.[/yellow]")
+    if not skip_index:
+        yr_list = [int(y.strip()) for y in years.split(",") if y.strip().isdigit()]
+        payload = sync_policy_circulars(
+            out_dir=out_dir,
+            years=yr_list,
+            base_url=base_url,
+            rb_url=DEFAULT_RB_URL if include_rb else None,
+            rb_banning_url=DEFAULT_RB_BANNING_URL if include_rb else None,
+        )
+        console.print(
+            f"[bold green]Synced {payload['count']} circular(s)[/bold green] "
+            f"(SR years {payload['fetched_years']}, RB={payload['rb_count']}, RB_BAN={payload['rb_banning_count']}) "
+            f"-> {out_dir / 'policy_circulars.json'}"
+        )
+        if payload["failed_years"]:
+            console.print(f"[yellow]Failed SR years (offline/unreachable?): {payload['failed_years']}[/yellow]")
+        if include_rb and not payload["rb_fetched"]:
+            console.print("[yellow]Railway Board public portal unreachable — SR circulars still saved.[/yellow]")
+        if include_rb and not payload["rb_banning_fetched"]:
+            console.print("[yellow]Railway Board Live Banning Cases portal unreachable.[/yellow]")
+    if fetch_pdfs:
+        stats = download_and_extract_circular_pdfs(
+            out_dir=out_dir,
+            scope=scope,
+            max_pages=max_pages,
+            force=force,
+        )
+        console.print(
+            f"[bold green]PDFs ({stats['scope']}):[/bold green] "
+            f"selected={stats['selected']}, downloaded={stats['downloaded']}, skipped={stats['skipped']}, "
+            f"extracted={stats['extracted']} (ocred={stats['ocred']}), "
+            f"debarment_parsed={stats['debarment_parsed']}, failed={stats['failed']}"
+        )
+    if (out_dir / "policy_circulars.json").is_file():
+        idx_md, idx_html = write_policy_circulars_index(out_dir)
+        console.print(f"[bold green]Circular index written:[/bold green] {idx_md} & {idx_html}")
 
 
 @app.callback(invoke_without_command=True)

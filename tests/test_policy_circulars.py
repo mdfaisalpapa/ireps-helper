@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import date
 import json
 from pathlib import Path
 
@@ -110,3 +111,170 @@ def test_parse_rb_circulars_and_rs_letter_crosscheck(tmp_path: Path) -> None:
     assert "87/RS(G)/779/9" in out
     assert "04.11.2026" in out
     assert "VHF sets" not in out
+
+
+def test_parse_debarment_details_and_offline_matching(tmp_path: Path) -> None:
+    sample_pdf_text = (
+        "Debarment order of M/s. Example Rail Works Pvt Ltd, Pune.\n"
+        "PAN: ABCDE1234F, GSTIN: 27ABCDE1234F1Z5, DIN No: 01234567.\n"
+        "The firm and its allied firms M/s. Sister Polymers Pvt Ltd are debarred "
+        "from 10.01.2025 to 09.01.2027."
+    )
+    details = policy_circulars.parse_debarment_details(
+        sample_pdf_text,
+        subject="Debarment of M/s. Example Rail Works Pvt Ltd",
+        letter_date="10.01.2025",
+    )
+    assert "ABCDE1234F" in details["pans"]
+    assert "27ABCDE1234F1Z5" in details["gstins"]
+    assert "01234567" in details["dins"]
+    assert any("Sister Polymers" in f for f in details["allied_firms"])
+    assert details["period_from"] == "2025-01-10"
+    assert details["period_to"] == "2027-01-09"
+
+    # Duration-based fallback ("for a period of 2 years")
+    d2 = policy_circulars.parse_debarment_details(
+        "Debarred for a period of 2 years from date of issue.",
+        subject="Debarment of M/s. Legacy Works",
+        letter_date="15/05/2022",
+    )
+    assert d2["period_to"] == "2024-05-15"
+
+    # Offline matching against allied firm + PAN in bidder_docs_cache + ACTIVE vs EXPIRED
+    common = tmp_path / "_common_docs"
+    common.mkdir()
+    tdir = tmp_path / "03267099"
+    bd_cache = tdir / "_extracted" / "bidder_docs_cache"
+    bd_cache.mkdir(parents=True)
+    (bd_cache / "99999999_PAN.md").write_text("Income Tax PAN ABCDE1234F", encoding="utf-8")
+
+    circs = [
+        {
+            "source": "SR",
+            "year": 2025,
+            "circular_no": "099-2025",
+            "letter_date": "10/01/2025",
+            "subject": "Debarment of M/s. Example Rail Works Pvt Ltd",
+            "pdf_url": "http://10.185.80.93/circulars/099-2025.pdf",
+            "local_text": "circular_texts/SR_099-2025.txt",
+            "tags": ["debarment"],
+            "debarred_firm": "Example Rail Works Pvt Ltd",
+            "debarment_details": details,
+        },
+        {
+            "source": "SR",
+            "year": 2022,
+            "circular_no": "010-2022",
+            "letter_date": "15/05/2022",
+            "subject": "Debarment of M/s. Legacy Works",
+            "pdf_url": "http://10.185.80.93/circulars/010-2022.pdf",
+            "local_text": "circular_texts/SR_010-2022.txt",
+            "tags": ["debarment"],
+            "debarred_firm": "Legacy Works",
+            "debarment_details": d2,
+        },
+    ]
+    (common / "policy_circulars.json").write_text(json.dumps({"circulars": circs}), encoding="utf-8")
+    out = "\n".join(
+        policy_circulars._check_policy_circulars(
+            tdir,
+            nit_text="",
+            fin_text="| SISTER POLYMERS-PUNE / (L1) / [99999999] | 100 |\n| LEGACY WORKS-DELHI / (L2) / [88888888] | 120 |",
+            tech_md="",
+            tc_text="",
+            today=date(2026, 12, 29),
+        )
+    )
+    assert "POSSIBLE MATCH" in out
+    assert "allied firm" in out
+    assert "ABCDE1234F" in out
+    assert "ACTIVE till 2027-01-09" in out
+    assert "*(Expired)*" in out and "EXPIRED 2024-05-15" in out
+
+
+def test_select_circulars_for_fetch_scopes() -> None:
+    circs = [
+        {"source": "SR", "year": 2023, "tags": ["debarment"], "pdf_url": "http://x/1.pdf"},
+        {"source": "RB", "year": 2025, "tags": ["mii"], "pdf_url": "http://x/2.pdf"},
+        {"source": "SR", "year": 2022, "tags": ["mii"], "pdf_url": "http://x/3.pdf"},
+        {"source": "SR", "year": 2025, "tags": ["pvc"], "pdf_url": "http://x/4.pdf"},
+    ]
+    assert len(policy_circulars._select_circulars_for_fetch(circs, "debarment")) == 1
+    assert len(policy_circulars._select_circulars_for_fetch(circs, "priority")) == 3
+    assert len(policy_circulars._select_circulars_for_fetch(circs, "all")) == 4
+
+
+def test_parse_rb_banning_html() -> None:
+    html_sample = """
+    <table>
+      <tr><td>Letter No.</td><td>Subject</td><td>Date</td></tr>
+      <tr>
+        <td>2026/CE-I/CBL/05/ M/s Ecologies India Private Limited-Gurugram</td>
+        <td>Banning of business dealings with M/s Ecologies India Private Limited-Gurugram for 2 years</td>
+        <td>07.09.2026</td>
+        <td><a href="/railwayboard/uploads/directorate/civil_engg/2026/eco.pdf">PDF</a></td>
+      </tr>
+      <tr>
+        <td>2024/CE-I/CBL/12/M/s A&amp;P Enterpsises</td>
+        <td>Banning of businees dealings with M/s A &amp; P Enterprises, Pandu, Sadilapur</td>
+        <td>11.02.2026</td>
+        <td><a href="/railwayboard/uploads/directorate/civil_engg/2026/ap.pdf">PDF</a></td>
+      </tr>
+    </table>
+    """
+    items = policy_circulars.parse_rb_banning_html(html_sample)
+    assert len(items) == 2
+    assert items[0]["source"] == "RB_BAN"
+    assert items[0]["tags"] == ["debarment"]
+    assert "Ecologies India" in items[0]["debarred_firm"]
+    assert items[1]["debarred_firm"] == "A & P Enterprises"
+    assert items[1]["year"] == 2026
+
+
+def test_write_policy_circulars_index(tmp_path: Path) -> None:
+    payload = {
+        "updated_at": "2026-12-29T10:00:00+00:00",
+        "circulars": [
+            {
+                "source": "RB_BAN",
+                "year": 2026,
+                "circular_no": "2026/CE-I/CBL/05",
+                "letter_date": "07.09.2026",
+                "subject": "Banning of M/s Eco Ltd",
+                "pdf_url": "https://example.com/eco.pdf",
+                "local_pdf": "circular_pdfs/eco.pdf",
+                "local_text": "circular_texts/eco.txt",
+                "extract_method": "pymupdf",
+                "tags": ["debarment"],
+                "debarred_firm": "Eco Ltd",
+                "debarment_details": {"period_to": "2028-02-06"},
+            },
+            {
+                "source": "RB",
+                "year": 2026,
+                "circular_no": "2025/RS(G)/779/14",
+                "letter_date": "27.02.2026",
+                "subject": "Fixed Delivery Period Mechanism",
+                "pdf_url": "https://example.com/fdp.pdf",
+                "tags": ["fixed_dp"],
+            },
+            {
+                "source": "SR",
+                "year": 2026,
+                "circular_no": "015-2026",
+                "letter_date": "10/03/2026",
+                "subject": "FDP Mechanism on SR",
+                "pdf_url": "http://10.185.80.93/circulars/015-2026.pdf",
+                "tags": ["fixed_dp"],
+            },
+        ],
+    }
+    (tmp_path / "policy_circulars.json").write_text(json.dumps(payload), encoding="utf-8")
+    md_p, html_p = policy_circulars.write_policy_circulars_index(tmp_path, today=date(2026, 12, 29))
+    assert md_p.is_file() and html_p.is_file()
+    md = md_p.read_text(encoding="utf-8")
+    assert "## 1. Debarment & Banning Orders" in md
+    assert "## 2. Railway Board Apex Procurement Policy Circulars" in md
+    assert "## 3. Southern Railway Stores Policy Circulars" in md
+    assert "**ACTIVE** till `2028-02-06`" in md
+    assert "circular_texts/eco.txt" in md
