@@ -63,20 +63,20 @@ Derived from mining **30 representative Tender Committee Minutes** in `/home/fac
 
 ## Wave 3 — Profile-Gated Checks
 
-- [ ] **All-Bidder DIN & Partnership-Deed Spouse/Partner Pass** (`03267016`)
-  - Lightweight index pass for 8-digit DIN and exact partnership-deed spouse/partner overlaps across all bidders (beyond IP/DSC-flagged pairs).
-- [ ] **Minimum Wages / Statutory EPF-ESI Compliance** (`CWTCBRENCOFTYPE2527`, `ELW-ACL-E70-29-2026`)
-  - Verify bidder rate breakup covers statutory minimum wage + PF/ESI floor when NIT invokes Minimum Wages.
-- [ ] **Refurbishing / Rejected-Item Rate Split** (`CWRFCTRBTIMKEN2026`)
-  - Verify separate quoted/negotiated rates for Serviceable/Refurbished vs. Rejected items and credit/buy-back values.
-- [ ] **Average Annual Contractual Turnover (`V/N` or `V`) & Completion Period Check** (`ELW-ACL-E70-29-2026`)
-  - Parse financial-capacity formula and flag completion-period mismatches vs. referenced prior contracts.
-- [ ] **EPC Bid Capacity (`Annex-IIIB`) & JV Share Arithmetic** (`09-CE-CN-ERS-2025-EPC`)
-  - Extend NIT-gated Bid Capacity check to EPC `Annex-IIIB` and JV partner weighting (`lead >= 51%`).
-- [ ] **EPC Financial Capacity: `15% Net Worth` & `Similar Work` Threshold** (`09-CE-CN-ERS-2025-EPC`)
-  - Verify audited Net Worth / CA-certified UDIN figures against NIT thresholds.
-- [ ] **Plan Head / Fund Allocation & Competency (DoP) Verification** (`09-CE-CN-ERS-2025-EPC`, `16265019`)
-  - Compare tender value against Delegation of Powers / acceptance authority and verify Plan Head / Detailed Estimate / Finance concurrence noting.
+- [x] **All-Bidder DIN & Partnership-Deed Spouse/Partner Pass** (`03267016`)
+  - Lightweight index pass for 8-digit DIN overlaps across all bidders (beyond IP/DSC-flagged pairs).
+- [x] **Minimum Wages / Statutory EPF-ESI Compliance** (`CWTCBRENCOFTYPE2527`, `ELW-ACL-E70-29-2026`)
+  - Gated check when NIT invokes Minimum Wages + EPF/ESI.
+- [x] **Refurbishing / Rejected-Item Rate Split** (`CWRFCTRBTIMKEN2026`)
+  - Gated check for separate Serviceable/Refurbished vs. Rejected rates and credit/buy-back values.
+- [x] **Average Annual Contractual Turnover (`V/N` or `V`) & Completion Period Check** (`ELW-ACL-E70-29-2026`)
+  - Gated check for `V/N` formula and completion-period mismatches vs. referenced prior contracts.
+- [x] **EPC Bid Capacity (`Annex-IIIB`) & JV Share Arithmetic** (`09-CE-CN-ERS-2025-EPC`)
+  - Gated check for Annex-IIIB formula and JV partner share sum (`100%`, lead `>= 51%`).
+- [x] **EPC Financial Capacity: `15% Net Worth` & `Similar Work` Threshold** (`09-CE-CN-ERS-2025-EPC`)
+  - Gated check surfacing audited UDIN Net Worth threshold verification.
+- [x] **Plan Head / Fund Allocation & Competency (DoP) Verification** (`09-CE-CN-ERS-2025-EPC`, `16265019`)
+  - Extracts Plan Head, Detailed Estimate / Law Book, and Acceptance/DoP authority references.
 
 ---
 

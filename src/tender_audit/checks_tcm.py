@@ -2063,6 +2063,87 @@ def _check_post_opening_banning(root: Path, eo_text: str, tc_text: str) -> list[
     return out
 
 
+def _check_service_and_refurb_rules(nit_text: str, fin_text: str, tc_text: str) -> list[str]:
+    """Profile-gated checks for Service / Refurbishing tenders (minimum wages, rejected-item split, V/N turnover)."""
+    blob = f"{_clean_nit_text(nit_text) if nit_text else ''}\n{fin_text or ''}\n{tc_text or ''}"
+    out: list[str] = []
+
+    # 1. Minimum Wages / EPF-ESI statutory labour compliance
+    if re.search(r"minimum\s+wages", blob, re.I) and re.search(r"\b(?:EPF|ESI|PF)\b", blob, re.I):
+        has_breakup = bool(re.search(r"minimum\s+wages[\s\S]{0,200}?(?:break[- ]?up|EPF|ESI|bonus|statutory)", blob, re.I))
+        if not has_breakup:
+            out.append("- **Service Minimum Wages / EPF-ESI Check**: **⚠️ REVIEW** — NIT invokes Minimum Wages; verify bidder rate breakup covers statutory PF/ESI floor")
+        else:
+            out.append("- **Service Minimum Wages / EPF-ESI Check**: **ℹ️ INFO** — Minimum Wages & EPF/ESI referenced (verify quoted labour rate meets notified floor)")
+
+    # 2. Refurbishing / Rejected-item rate split
+    if re.search(r"\brefurbish(?:ment|ed|ing)\b", blob, re.I) and re.search(r"\brejected\s+(?:bearing|item|unit)", blob, re.I):
+        has_credit = bool(re.search(r"credit\s+value|buy[- ]?back|condemned\s+unit|scrap\s+value", blob, re.I))
+        if has_credit:
+            out.append("- **Refurbishing / Rejected-Item Split**: **PASS** — Rejected-item rate and credit/buy-back treatment cited")
+        else:
+            out.append("- **Refurbishing / Rejected-Item Split**: **⚠️ REVIEW** — Verify separate rates for Serviceable vs. Rejected items and condemned-unit credit/buy-back value")
+
+    # 3. Average Annual Contractual Turnover (V/N or V) & completion period mismatch
+    if re.search(r"average\s+annual\s+contractual\s+turnover|\bV\s*/\s*N\b", blob, re.I):
+        m_prev = re.search(r"completion\s+period\s+of\s+(\d+)\s+months?[^\n.]{0,80}?present\s+tender[^\n.]{0,40}?(\d+)\s+months?", blob, re.I)
+        if m_prev and m_prev.group(1) != m_prev.group(2):
+            out.append(
+                f"- **Service Contractual Turnover / Completion Period**: **⚠️ REVIEW** — prior contract `{m_prev.group(1)}` months vs. current tender `{m_prev.group(2)}` months (verify `V/N` scaling)"
+            )
+        else:
+            out.append("- **Service Contractual Turnover (`V/N` or `V`)**: **ℹ️ INFO** — Turnover formula cited; verify audited contractual receipts across last 3 FYs")
+    return out
+
+
+def _check_epc_works_rules(nit_text: str, tc_text: str) -> list[str]:
+    """Profile-gated checks for Works / EPC tenders (Annex-IIIB bid capacity, JV share >=51%, 15% Net Worth)."""
+    plain_nit = _clean_nit_text(nit_text).replace("**", "") if nit_text else ""
+    blob = f"{plain_nit}\n{tc_text or ''}"
+    if not re.search(r"annex[-\s]*iiib|\bEPC\b|joint\s+venture|financial\s+capacity.{0,60}net\s+worth", blob, re.I):
+        return []
+    out: list[str] = []
+
+    # 1. JV partner share sum & lead >= 51%
+    if re.search(r"\bjoint\s+venture\b|\bJV\b", blob, re.I):
+        jv_shares = [float(x) for x in re.findall(r"(?:lead\s+(?:member|partner)|JV\s+partner|share\s+holding)[^%\n]{0,30}?(\d{1,3}(?:\.\d+)?)\s*%", blob, re.I)]
+        if len(jv_shares) >= 2:
+            s_tot = sum(jv_shares)
+            lead_ok = max(jv_shares) >= 51.0
+            if abs(s_tot - 100.0) > 0.5 or not lead_ok:
+                out.append(f"- **EPC JV Share Check**: **⚠️ REVIEW** — parsed shares `{jv_shares}` (sum=`{s_tot:.1f}%`, max=`{max(jv_shares):.1f}%`; expect sum=`100%`, lead `>=51%`)")
+            else:
+                out.append(f"- **EPC JV Share Check**: **PASS** — shares `{jv_shares}` sum to `100%` (lead `{max(jv_shares):.1f}% >= 51%`)")
+
+    # 2. Financial Capacity (15% Net Worth) & Similar Work threshold
+    m_nw = re.search(r"net\s+worth[^%\n]{0,60}?(\d{1,2})\s*%", blob, re.I)
+    if m_nw:
+        out.append(f"- **EPC Financial Capacity (`{m_nw.group(1)}%` Net Worth)**: **ℹ️ INFO** — Verify audited UDIN Net Worth certificates & single similar work threshold")
+
+    # 3. Annex-IIIB Bid Capacity notice
+    if re.search(r"annex[-\s]*iiib", blob, re.I):
+        out.append("- **EPC Bid Capacity (`Annex-IIIB`)**: **ℹ️ INFO** — Annex-IIIB formula invoked; verify `A×N×B − C` values and JV weighting in technical evaluation")
+    return out
+
+
+def _check_plan_head_and_dop(nit_text: str, eo_text: str, fin_text: str, tc_text: str) -> list[str]:
+    """Verify Plan Head / Detailed Estimate / Acceptance Authority (DoP) references when cited."""
+    blob = f"{eo_text or ''}\n{tc_text or ''}"
+    ph_hits = sorted(set(re.findall(r"\b(?:PH|Plan\s*Head)[-\s:#]*(\d{2,4})\b", blob, re.I)))
+    has_de = bool(re.search(r"detailed\s+estimate|sanctioned\s+estimate|law\s+book", blob, re.I))
+    m_dop = re.search(r"(?:competency|acceptance\s+authority|delegation\s+of\s+powers|DoP)[^\n]{0,60}\b(GM|AGM|PCMM|CMM|DRM|CWM|PFA|CE)\b", blob, re.I)
+    if not ph_hits and not has_de and not m_dop:
+        return []
+    parts: list[str] = []
+    if ph_hits:
+        parts.append(f"Plan Head=`{', '.join(ph_hits[:4])}`")
+    if has_de:
+        parts.append("Detailed Estimate / Law Book cited")
+    if m_dop:
+        parts.append(f"Acceptance/DoP=`{m_dop.group(1).upper()}`")
+    return [f"- **Fund Allocation & DoP Check**: **ℹ️ INFO** — {'; '.join(parts)}"]
+
+
 def _check_tcm_split_ratio_math(tc_text: str, fin_text: str) -> list[str]:
     """Deterministically verify Section 6.3-6.4 Split-Ratio, 50% restriction, redistribution & discharge math."""
     if not tc_text or not re.search(r"CALCULATION\s+OF\s+SPIL?ITTING\s+RATIO|SPLIT\s+CLAUSE|quantity\s+distribution\s+ratio", tc_text, re.I):

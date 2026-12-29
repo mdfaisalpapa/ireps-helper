@@ -552,3 +552,39 @@ def test_wave2_staggered_dp_and_mse_25pct_share(tmp_path: Path) -> None:
     )
     ms_out = "\n".join(checks_tcm._check_mse_25pct_share_and_subtargets(tmp_path, "", tech_md, fin_md, tc_share))
     assert "REVIEW" in ms_out and "20.0%" in ms_out and "Women=`20.0%`" in ms_out
+
+
+def test_wave3_all_bidder_din_service_epc_and_dop(tmp_path: Path) -> None:
+    cache = tmp_path / "_extracted_bidder"
+    cache.mkdir()
+    (cache / "10000001_dir.md").write_text("Director DIN: 09876543", encoding="utf-8")
+    (cache / "10000002_dir.md").write_text("Director DIN: 09876543", encoding="utf-8")
+    din_hits = checks_eoffice._scan_all_bidder_din_and_partners(tmp_path)
+    assert len(din_hits) == 1 and "09876543" in din_hits[0]
+
+    # Service / Refurbishing gated checks return [] for stores tenders
+    assert checks_tcm._check_service_and_refurb_rules("HVN Liner NIT", "", "") == []
+    srv_out = "\n".join(
+        checks_tcm._check_service_and_refurb_rules(
+            "Refurbishment of bearing. Minimum wages notified with EPF. Average annual contractual turnover V/N.",
+            "",
+            "Quoted rate for rejected bearing without buy-back.",
+        )
+    )
+    assert "Minimum Wages" in srv_out and "Refurbishing / Rejected-Item Split" in srv_out and "V/N" in srv_out
+
+    # EPC / Works gated checks return [] for stores tenders
+    assert checks_tcm._check_epc_works_rules("HVN Liner NIT", "") == []
+    epc_out = "\n".join(
+        checks_tcm._check_epc_works_rules(
+            "EPC tender Annex-IIIB. Financial Capacity Net Worth of 15%. Joint Venture lead member 60%, JV partner 40%.",
+            "",
+        )
+    )
+    assert "EPC JV Share Check" in epc_out and "PASS" in epc_out
+    assert "15%" in epc_out and "Annex-IIIB" in epc_out
+
+    dop_out = "\n".join(
+        checks_tcm._check_plan_head_and_dop("", "PH-42 sanctioned detailed estimate", "", "Competency: PCMM")
+    )
+    assert "42" in dop_out and "PCMM" in dop_out

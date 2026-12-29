@@ -1234,6 +1234,10 @@ def _check_bid_rigging(root: Path, fin_text: str, tech_md: str = "") -> list[str
         tag = "POTENTIAL SISTER CONCERN / COLLUSION" if field in ("IP /24 Subnet", "DSC Organization", "Sister-Concern Street/Address", "Corporate Email Domain") else f"SHARED {field.upper()}"
         alerts.append(f"  - ⚠️ **{tag}** (`{field}={val}`): {', '.join(_fmt_bid(b) for b in uniq_firms)}")
 
+    din_alerts = _scan_all_bidder_din_and_partners(root)
+    if din_alerts:
+        alerts.extend(din_alerts)
+
     if alerts:
         out.append(f"- **Bid-Rigging & Sister-Concern Check**: **⚠️ {len(alerts)} OVERLAP(S) DETECTED**")
         out.extend(alerts)
@@ -1247,6 +1251,37 @@ def _check_bid_rigging(root: Path, fin_text: str, tech_md: str = "") -> list[str
     else:
         out.append("- **Bid-Rigging & Sister-Concern Check**: **PASS — 0 shared IP Address, /24 Subnet, DSC Serial/Signer/Org, Street Address, Mobile, Landline, Email, or Corporate Domain across all checked bidders.**")
     return out
+
+
+def _scan_all_bidder_din_and_partners(root: Path) -> list[str]:
+    """Lightweight all-bidder scan for shared 8-digit Director DINs across cached PDF texts."""
+    cache_dirs = _bidder_cache_dirs(root, existing_only=True)
+    if not cache_dirs:
+        return []
+    din_to_bids: dict[str, set[str]] = defaultdict(set)
+    seen_files: set[str] = set()
+    for cdir in cache_dirs:
+        for md_file in sorted(cdir.glob("*.md")):
+            if md_file.name in seen_files:
+                continue
+            seen_files.add(md_file.name)
+            m_fn = re.match(r"^(\d+)_", md_file.name)
+            if not m_fn:
+                continue
+            bid_id = m_fn.group(1)
+            try:
+                txt = md_file.read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                continue
+            for din in re.findall(r"\bDIN\s*[:.\-#]?\s*(\d{8})\b", txt, re.I):
+                din_to_bids[din].add(bid_id)
+    hits: list[str] = []
+    for din, bids in sorted(din_to_bids.items()):
+        if len(bids) >= 2:
+            hits.append(
+                f"  - ⚠️ **SHARED DIRECTOR DIN (ALL-BIDDER SCAN)** (`DIN={din}`): {', '.join(f'`{b}`' for b in sorted(bids))}"
+            )
+    return hits
 
 
 def _corroborate_flagged_bidder_docs(
