@@ -1137,6 +1137,238 @@ def _check_drg_spec_consistency(nit_text: str, tc_text: str) -> list[str]:
     return out
 
 
+def _check_tcm_clarification_responses(tc_text: str) -> list[str]:
+    """Track post-opening clarification requests in TCM and flag unanswered or unsatisfactory replies."""
+    if not tc_text:
+        return []
+    req_re = re.compile(
+        r"([^.\n]{0,60}\b(?:clarification\s+(?:sought|was\s+asked|asked)|asked\s+to\s+submit)\b[^.\n]{0,160})",
+        re.I,
+    )
+    hits: list[str] = []
+    seen: set[str] = set()
+    for m in req_re.finditer(tc_text):
+        snip = re.sub(r"\s+", " ", m.group(1)).strip()
+        low = snip.lower()
+        # Skip policy circular references (e.g. "clarification dated 03.11.2022 (R.B. letter)")
+        if re.search(r"r\.?b\.?\s*letter|railway\s+board|clarification\s+dated\s+\d{2}\.\d{2}\.202[0-4]|circular", low):
+            continue
+        key = snip[:55].lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        ctx = tc_text[m.start() : min(len(tc_text), m.end() + 260)]
+        is_bad = bool(re.search(r"unsatisfactory|no\s+reply|not\s+replied|did\s+not\s+submit|failed\s+to\s+submit|not\s+received", ctx, re.I))
+        tag = "⚠️ UNSATISFACTORY/MISSING" if is_bad else "ℹ️ CHECK REPLY"
+        hits.append(f"{tag}: `{snip[:140]}`")
+    if not hits:
+        return []
+    has_warn = any(h.startswith("⚠️") for h in hits)
+    hdr = f"**⚠️ {sum(h.startswith('⚠️') for h in hits)} ISSUE(S)** (`{len(hits)}` request(s) cited)" if has_warn else f"**ℹ️ INFO** (`{len(hits)}` clarification request(s) cited — verify replies)"
+    out = [f"- **Post-Opening Clarification Tracking**: {hdr}"]
+    for h in hits[:6]:
+        out.append(f"  - {h}")
+    return out
+
+
+def _check_tcm_version_and_nego_math(tc_text: str) -> list[str]:
+    """Flag revised/negotiation/clarification TC versions and verify stated savings arithmetic."""
+    if not tc_text:
+        return []
+    out: list[str] = []
+    m_st = re.search(r"Current\s+Status\s+([^\t\n]+)\s+Version\s*:\s*(\d+)", tc_text)
+    if m_st:
+        st_lbl = m_st.group(1).strip()
+        ver = int(m_st.group(2))
+        if re.search(r"clarification|corrected|supplementary|re[- ]?cast|2nd\s+nego|addendum", st_lbl, re.I) or ver >= 3:
+            out.append(f"- **TC Version / Re-Evaluation Notice**: **ℹ️ INFO** — Status=`{st_lbl}`, Version=`v{ver}` (verify delta against prior finalized version)")
+
+    # Verify "% reduction" expressions: "reduced from Rs. A to Rs. B (X%)"
+    mismatches: list[str] = []
+    checked = 0
+    for m in re.finditer(
+        r"from\s+Rs\.?\s*([\d,]+(?:\.\d+)?)\s+to\s+Rs\.?\s*([\d,]+(?:\.\d+)?)\s*\([^)]*?([\d.]+)\s*%\s*(?:reduction|lower|less|saving)",
+        tc_text,
+        re.I,
+    ):
+        orig = _parse_num(m.group(1))
+        rev = _parse_num(m.group(2))
+        stated_pct = float(m.group(3))
+        if orig <= 0:
+            continue
+        calc_pct = (orig - rev) / orig * 100.0
+        checked += 1
+        if abs(calc_pct - stated_pct) > 0.15:
+            mismatches.append(f"`Rs.{orig:,.2f}`→`Rs.{rev:,.2f}`: calc `{calc_pct:.2f}%` != stated `{stated_pct:.2f}%`")
+        if rev > orig:
+            mismatches.append(f"Revised rate `Rs.{rev:,.2f}` EXCEEDS original `Rs.{orig:,.2f}`")
+
+    # Verify "(orig - rev) * qty == stated saving"
+    for m_s in re.finditer(
+        r"\(\s*([\d,]+(?:\.\d+)?)\s*[-−–]\s*([\d,]+(?:\.\d+)?)\s*\)\s*[xX×*]\s*([\d,]+(?:\.\d+)?)\s*=\s*(?:Rs\.?\s*)?([\d,]+(?:\.\d+)?)",
+        tc_text,
+    ):
+        a, b, q, st = _parse_num(m_s.group(1)), _parse_num(m_s.group(2)), _parse_num(m_s.group(3)), _parse_num(m_s.group(4))
+        calc = (a - b) * q
+        checked += 1
+        if abs(calc - st) > max(5.0, 0.002 * abs(st)):
+            mismatches.append(f"`({a:,.2f}−{b:,.2f})×{q:,.0f}`: calc `{calc:,.2f}` != stated `{st:,.2f}`")
+
+    if checked:
+        if mismatches:
+            out.append(f"- **Negotiation Savings Math**: **⚠️ {len(mismatches)} MISMATCH(ES)** (`{checked}` checked)")
+            for mm in mismatches[:5]:
+                out.append(f"  - {mm}")
+        else:
+            out.append(f"- **Negotiation Savings Math**: **PASS** — Verified `{checked}/{checked}` reduction/saving equation(s)")
+    return out
+
+
+def _check_tcm_qty_tolerance_and_staggered_dp(nit_text: str, tc_text: str) -> list[str]:
+    """Verify staggered delivery slot percentages sum to 100% and NIT Option Clause matches Section 8.0."""
+    if not tc_text:
+        return []
+    out: list[str] = []
+    plain_nit = _clean_nit_text(nit_text).replace("**", "") if nit_text else ""
+
+    # Check staggered slot percentages inside single-line delivery schedules (e.g. "25% within 3 months ... 75% within 6 months")
+    for m_dp in re.finditer(r"Delivery\s+Schedule[^\n]{0,300}", tc_text, re.I):
+        line = m_dp.group(0)
+        pcts = [float(p) for p in re.findall(r"\b(\d+(?:\.\d+)?)\s*%\s+(?:of\s+[^,.;]{0,40}?)?(?:within|by|in)\b", line, re.I)]
+        if len(pcts) >= 2 and abs(sum(pcts) - 100.0) > 0.5:
+            out.append(
+                f"- **Staggered Delivery Slot Sum**: **⚠️ MISMATCH** — slot %s `{pcts}` sum to `{sum(pcts):.1f}%` != `100%`"
+            )
+            break
+
+    # Check NIT 30% Option Clause presence in Section 8.0
+    m_s8 = re.search(r"(?:^|\n)\s*8\.0\b.*$", tc_text, re.S)
+    if m_s8 and re.search(r"Option\s*Clause\s*\|\s*Yes|30%\s*Option\s*Clause", plain_nit, re.I):
+        if not re.search(r"option\s+clause|30\s*%", m_s8.group(0), re.I):
+            out.append("- **Option Clause Consistency (NIT vs. Sec 8.0)**: **⚠️ REVIEW** — NIT stipulates Option Clause (`30%`), not cited in Section 8.0 Draft PO/LOA")
+    return out
+
+
+def _check_pvc_formula_drift_and_beyond_dp(nit_text: str, eo_text: str, tc_text: str) -> list[str]:
+    """Flag PVC beyond-original-DP/LD+DC references (RB 87/RS(G)/779/9) and commodity base-rate drift."""
+    out: list[str] = []
+    plain_nit = _clean_nit_text(nit_text).replace("**", "") if nit_text else ""
+
+    # 1. Beyond-original-DP PVC claims with LD/DC
+    for src_lbl, txt in (("TCM", tc_text or ""), ("eOffice", eo_text or "")):
+        if txt and re.search(r"beyond\s+(?:the\s+)?original\s+DP[\s\S]{0,200}?(?:\bLD\b|liquidated\s+damages|\bDC\b)", txt, re.I) and re.search(r"\bPVC\b", txt, re.I):
+            out.append(
+                f"- **PVC Beyond Original DP (`RB 87/RS(G)/779/9`)**: **⚠️ REVIEW** (`{src_lbl}` cites supplies beyond original DP with LD/DC alongside PVC — verify admissibility per RB Circular `87/RS(G)/779/9` dt. `21.11.2013`)"
+            )
+            break
+
+    # 2. Commodity base-rate drift (e.g. "Rs. 2,03,100 per MT" in NIT vs TCM)
+    nit_bases = {_parse_num(v) for v in re.findall(r"Rs\.?\s*([\d,]+(?:\.\d+)?)\s*(?:per|/)\s*(?:MT|tonne|kg)\b", plain_nit, re.I)}
+    tc_bases = {_parse_num(v) for v in re.findall(r"Rs\.?\s*([\d,]+(?:\.\d+)?)\s*(?:per|/)\s*(?:MT|tonne|kg)\b", tc_text or "", re.I)}
+    if nit_bases and tc_bases and not (tc_bases & nit_bases):
+        out.append(
+            f"- **PVC Base Commodity Rate Drift**: **⚠️ MISMATCH** — NIT=`{sorted(nit_bases)}` vs TCM=`{sorted(tc_bases)}` per MT/kg"
+        )
+    return out
+
+
+def _check_mse_25pct_share_and_subtargets(
+    root: Path,
+    nit_text: str,
+    tech_md: str,
+    fin_text: str,
+    tc_text: str,
+) -> list[str]:
+    """Check whether eligible MSE bidders within L1+15% receive >=25% of NPQ (with 4% SC/ST, 3% Women context)."""
+    sec7_idx = _find_sec7_idx(tc_text) if tc_text else -1
+    if not tech_md or not fin_text or sec7_idx < 0:
+        return []
+    sec7 = tc_text[sec7_idx:]
+    rec_by_bid: dict[str, float] = {}
+    for bid_id_r, q_r in re.findall(
+        r"\[BidId\s*:\s*(\d+)\]\s*(?:\t|\|)\s*L\d+\s*(?:\t|\|)\s*(?!Passover)[^\t|\n]+\s*(?:\t|\|)\s*([\d,.]+)",
+        sec7,
+        re.I,
+    ):
+        rec_by_bid[bid_id_r] = rec_by_bid.get(bid_id_r, 0.0) + _parse_num(q_r)
+    tot_rec = sum(rec_by_bid.values())
+    if tot_rec <= 0:
+        return []
+
+    # Parse MSE / SC-ST / Women flags from tech_md
+    mse_bids: set[str] = set()
+    scst_bids: set[str] = set()
+    women_bids: set[str] = set()
+    if "Bidder's Name / ID" in tech_md:
+        ind_blk = re.split(
+            r"\n\s*\|\s*(?:---End Of Report|Vendor|Bidder's Name\s*\|\s*Complied)\b",
+            tech_md.split("Bidder's Name / ID", 1)[1],
+            maxsplit=1,
+        )[0]
+        cur_bid = ""
+        cur_parts: list[str] = []
+
+        def _flush_m() -> None:
+            nonlocal cur_bid, cur_parts
+            if not cur_bid:
+                return
+            cols = [c.strip() for c in " ".join(cur_parts).rstrip("| ").split("|")]
+            ind_type = cols[2] if len(cols) > 2 else ""
+            if re.search(r"\bMSE\b", ind_type, re.I) and not re.search(r"\b(?:non|not)[-\s]*mse\b", ind_type, re.I):
+                mse_bids.add(cur_bid)
+                if len(cols) > 3 and cols[3].lower().startswith("yes"):
+                    scst_bids.add(cur_bid)
+                if len(cols) > 4 and cols[4].lower().startswith("yes"):
+                    women_bids.add(cur_bid)
+            cur_bid = ""
+            cur_parts = []
+
+        for ln in ind_blk.splitlines():
+            s = ln.strip()
+            m_id = re.search(r"\[(\d+)\]", s)
+            if m_id and s.startswith("|"):
+                _flush_m()
+                cur_bid = m_id.group(1)
+                cur_parts = [s.lstrip("| ")]
+            elif cur_bid and s:
+                cur_parts.append(s)
+        _flush_m()
+
+    if not mse_bids:
+        return []
+
+    # Extract bidder TURs
+    tur_by_bid: dict[str, float] = {}
+    for m in re.finditer(r"\|\s*[^|/]+?/\s*\(\s*L\d+\s*\)\s*/\s*\[(\d+)\][^|]*\|[^|]*\|[^|]*\|\s*([\d,]+(?:\.\d+)?)", fin_text):
+        bid_id, tur = m.group(1), _parse_num(m.group(2))
+        if tur > 0 and (bid_id not in tur_by_bid or tur < tur_by_bid[bid_id]):
+            tur_by_bid[bid_id] = tur
+    if not tur_by_bid:
+        return []
+    l1_tur = min(tur_by_bid.values())
+    mse_in_band = sorted(b for b in mse_bids if b in tur_by_bid and tur_by_bid[b] <= l1_tur * 1.15)
+    if not mse_in_band:
+        return []
+
+    mse_qty = sum(q for b, q in rec_by_bid.items() if b in mse_bids)
+    mse_pct = mse_qty / tot_rec * 100.0
+    scst_qty = sum(q for b, q in rec_by_bid.items() if b in scst_bids)
+    women_qty = sum(q for b, q in rec_by_bid.items() if b in women_bids)
+    sub_parts: list[str] = []
+    if any(b in scst_bids for b in mse_in_band):
+        sub_parts.append(f"SC/ST=`{scst_qty / tot_rec * 100:.1f}%` (target `4%`)")
+    if any(b in women_bids for b in mse_in_band):
+        sub_parts.append(f"Women=`{women_qty / tot_rec * 100:.1f}%` (target `3%`)")
+    sub_lbl = f"; {', '.join(sub_parts)}" if sub_parts else ""
+    if mse_pct >= 24.9:
+        return [
+            f"- **MSE 25% Share (within L1+15%)**: **PASS** — `{mse_qty:,.0f}/{tot_rec:,.0f}` nos. (`{mse_pct:.1f}%`) awarded to MSEs (`{len(mse_in_band)}` MSE(s) within `L1+15%`){sub_lbl}"
+        ]
+    return [
+        f"- **MSE 25% Share (within L1+15%)**: **⚠️ REVIEW** — `{mse_qty:,.0f}/{tot_rec:,.0f}` nos. (`{mse_pct:.1f}%`, below `25%`) despite `{len(mse_in_band)}` MSE(s) within `L1+15%`{sub_lbl} — ensure passover/capacity reason is recorded"
+    ]
+
+
 def _check_tcm_header_and_quantities(tc_text: str, fin_text: str) -> list[str]:
     out: list[str] = []
     m_ver = re.search(r"Current Status\s+([^\t\n]+)\s+Version\s*:\s*(\d+)", tc_text)
@@ -1319,6 +1551,21 @@ def _check_tcm_section8_draft_po(root: Path, tc_text: str, nit_text: str, fin_te
             issues.append(
                 f"MII > Rs. 10 Cr (`Rs. {est_contract_val:,.0f}`): Mandatory CA/Cost Accountant Local Content Certificate clause (Clause 16.1(c), within 21 days / at supply) not cited in Section 8.0"
             )
+
+    # Governance clause checks in Section 8.0 (Madras HC jurisdiction, LD, GST anti-profiteering/ITC, M&P Warranty BG)
+    is_sr_tender = bool(re.search(r"SOUTHERN\s+RLY|SOUTHERN\s+RAILWAY|\bSR\b", f"{nit_text or ''}\n{tc_text[:1500]}", re.I))
+    if is_sr_tender and not re.search(r"High\s+Court\s+of\s+Madras|Chennai", sec8, re.I):
+        issues.append("Governance: Madras High Court / Chennai jurisdiction clause not found in Section 8.0")
+    if not re.search(r"liquidated\s+damages|0\.5%|\bLD\b", sec8, re.I):
+        issues.append("Governance: Liquidated Damages (LD) clause not cited in Section 8.0")
+    if not re.search(r"input\s+tax\s+credit|anti[- ]?profiteer|\bITC\b", sec8, re.I):
+        issues.append("Governance: GST anti-profiteering / ITC pass-through clause not cited in Section 8.0")
+    is_mp_camc = bool(re.search(r"AMC\s+Rate\s+Year\s*1|CAMC|Concomitant\s+accessories", f"{fin_text or ''}\n{sec8}", re.I))
+    if is_mp_camc:
+        if not re.search(r"5\s*%\s*Warranty\s+Bank\s+Guarantee", sec8, re.I):
+            issues.append("M&P: 5% Warranty Bank Guarantee not cited in Section 8.0")
+        if not re.search(r"Proving\s+Test\s+Certificate|Annexure\s*[- ]?L", sec8, re.I):
+            issues.append("M&P: Proving Test Certificate (Annexure L) not cited in Section 8.0")
 
     if issues:
         lines_out = [f"- **TCM Section 8.0 (Draft PO / LOA Terms)**: **⚠️ {len(issues)} DRAFTING RISK(S)** (checked `{len(blocks)}` vendor blocks, total Qty `{tot_s8_qty:,.0f}`)"]

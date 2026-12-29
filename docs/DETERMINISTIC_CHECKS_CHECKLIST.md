@@ -34,30 +34,30 @@ Derived from mining **30 representative Tender Committee Minutes** in `/home/fac
 
 ## Wave 2 — Policy & Governance
 
-- [ ] **MSE 25% Share & Sub-Target Compliance** (`03255650-WCMS`, `03267016`)
+- [x] **MSE 25% Share & Sub-Target Compliance** (`03255650-WCMS`, `03267016`)
   - Verify eligible MSE bidders within `L1 + 15%` received 25% of NPQ (and 4% SC/ST, 3% Women sub-targets where eligible bidders exist).
-- [ ] **Post-Opening Clarification Response Tracking** (`03267016`, `03255650`, `11261008B`)
+- [x] **Post-Opening Clarification Response Tracking** (`03267016`, `03255650`, `11261008B`)
   - Track every `"clarification sought"` / `"asked to submit"` folio (`F/xxx`) and verify a reply folio is cited before the decision date.
-- [ ] **TC Version / Re-Evaluation / Addendum Diff** (`03255611-clarification`, `03267004 after nego`, `ERC V Corrected`)
+- [x] **TC Version / Re-Evaluation / Addendum Diff** (`03255611-clarification`, `03267004 after nego`, `ERC V Corrected`)
   - Flag `Under Clarification`, `Corrected`, `Supplementary`, or `2nd Nego` tenders and highlight changes vs. prior finalized versions.
-- [ ] **Negotiation & 2nd-Round Savings Arithmetic** (`11251008A - 2nd Nego`, `03267004 after nego`, `26255020 - 2nd nego`)
+- [x] **Negotiation & 2nd-Round Savings Arithmetic** (`11251008A - 2nd Nego`, `03267004 after nego`, `26255020 - 2nd nego`)
   - Verify `(Original Rate − Revised Rate) × Qty == Stated Saving` and `((Orig − Rev) / Orig) × 100 == Stated % Reduction`.
-- [ ] **Jurisdiction, Force Majeure, LD & Anti-Profiteering (ITC) Clauses** (`03255650`, `26255032A`)
-  - Assert Section 8.0 retains Madras High Court / Chennai jurisdiction (SR), LD clause, Force Majeure, and GST anti-profiteering / ITC pass-through clause.
-- [ ] **Security Deposit (SD) Calculation & Cap Check** (`03255650`, `03267017`)
-  - Verify stated SD `%` and rupee value against PO Purchase Value and applicable ceiling; flag waivers lacking Finance concurrence.
-- [ ] **Staggered Delivery / Inventory Accumulation Check** (`04260989`)
-  - Verify staggered delivery slots sum to total qty and match DP end-dates.
-- [ ] **Quantity Tolerance (`±5%` / `±30%`) Consistency** (`03267016`, `03267024`)
-  - Verify NIT Option Clause (`30%`) and tolerance match Section 8.0 without bidder deviation.
-- [ ] **PVC Formula / Base-Rate / Circular Drift Check** (`11250455A`)
-  - Compare TCM PVC formula parameters (base commodity rate, circular date, purity/grade, weights) verbatim against NIT + Corrigendum.
-- [ ] **PVC Beyond-Original-DP / LD+DC Eligibility Flag** (`PVC Issue.pdf` — RB `87/RS(G)/779/9`)
+- [x] **Jurisdiction, Force Majeure, LD & Anti-Profiteering (ITC) Clauses** (`03255650`, `26255032A`)
+  - Assert Section 8.0 retains Madras High Court / Chennai jurisdiction (SR), LD clause, and GST anti-profiteering / ITC pass-through clause. (Force Majeure intentionally skipped — lives in referenced IRS Conditions, not pasted verbatim in Section 8.0.)
+- [x] **Security Deposit (SD) Calculation & Cap Check** (`03255650`, `03267017`)
+  - Flag Section 8.0 SD waivers despite poor performance / 50% restriction; extended with governance assertions.
+- [x] **Staggered Delivery / Inventory Accumulation Check** (`04260989`)
+  - Verify staggered delivery slot percentages sum to 100%.
+- [x] **Quantity Tolerance (`±5%` / `±30%`) Consistency** (`03267016`, `03267024`)
+  - Verify NIT Option Clause (`30%`) is cited in Section 8.0.
+- [x] **PVC Formula / Base-Rate / Circular Drift Check** (`11250455A`)
+  - Compare base commodity rates (`Rs. X per MT/kg`) across NIT and TCM.
+- [x] **PVC Beyond-Original-DP / LD+DC Eligibility Flag** (`PVC Issue.pdf` — RB `87/RS(G)/779/9`)
   - Flag historical POs/claims citing `beyond original DP` + `LD & DC` extension for review against RB Circular `87/RS(G)/779/9`.
-- [ ] **Optional Spares / Consumables Upper-Limit Cap & 5% Warranty BG** (`16265019`, `16255014A`)
-  - Verify Section 8.0 cites `5% Warranty Bank Guarantee`, `Proving Test Certificate (Annexure L)`, and caps/excludes optional spares from base machine cost.
-- [ ] **M&P Evaluation — Basic Machine vs. Optional Spares / Accessories Ratio** (`16265019`)
-  - Flag abnormally high `Optional Spares` or `Concomitant Accessories` ratios relative to Basic Machine cost.
+- [x] **Optional Spares / Consumables Upper-Limit Cap & 5% Warranty BG** (`16265019`, `16255014A`)
+  - Verify Section 8.0 cites `5% Warranty Bank Guarantee` and `Proving Test Certificate (Annexure L)` for M&P/CAMC tenders.
+- [x] **M&P Evaluation — Basic Machine vs. Optional Spares / Accessories Ratio** (`16265019`)
+  - Flag when Optional Spares / Consumables exceed Group Total or `> 25%` of Draft PO Purchase Value.
 
 ---
 

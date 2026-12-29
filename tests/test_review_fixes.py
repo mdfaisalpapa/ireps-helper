@@ -497,3 +497,58 @@ def test_offer_validity_freight_outliers_and_drg_spec(tmp_path: Path) -> None:
     ])
     fr_out = "\n".join(checks_eoffice._check_freight_outliers(fin_fr))
     assert "OUTLIER(S)" in fr_out and "D" in fr_out
+
+
+def test_wave2_clarifications_nego_math_and_pvc_drift() -> None:
+    tc_clar = (
+        "Clarification Sought & Unsatisfactory Response: common IP observed.\n"
+        "See clarification dated 03.11.2022 (R.B. letter No. 2020/RS(G)/363/1).\n"
+    )
+    cl_out = "\n".join(checks_tcm._check_tcm_clarification_responses(tc_clar))
+    assert "UNSATISFACTORY/MISSING" in cl_out
+    assert "03.11.2022" not in cl_out
+
+    tc_nego = (
+        "Current Status Under Clarification Version : 3\n"
+        "Rate reduced from Rs. 100.00 to Rs. 90.00 (10% reduction).\n"
+        "(100.00 - 90.00) x 1000 = Rs. 10,000\n"
+    )
+    n_out = "\n".join(checks_tcm._check_tcm_version_and_nego_math(tc_nego))
+    assert "TC Version / Re-Evaluation Notice" in n_out
+    assert "Negotiation Savings Math" in n_out and "PASS" in n_out
+
+    tc_bad_nego = "Rate reduced from Rs. 100.00 to Rs. 95.00 (10% reduction).\n"
+    assert "MISMATCH" in "\n".join(checks_tcm._check_tcm_version_and_nego_math(tc_bad_nego))
+
+    pvc_out = "\n".join(
+        checks_tcm._check_pvc_formula_drift_and_beyond_dp(
+            "Lead price Rs. 2,03,100 per MT",
+            "Supplies beyond the original DP with LD & DC; PVC claim returned.",
+            "Lead price Rs. 2,10,000 per MT",
+        )
+    )
+    assert "87/RS(G)/779/9" in pvc_out
+    assert "PVC Base Commodity Rate Drift" in pvc_out
+
+
+def test_wave2_staggered_dp_and_mse_25pct_share(tmp_path: Path) -> None:
+    tc_dp = "Delivery Schedule: 25% within 3 months, 50% within 6 months.\n"
+    assert "MISMATCH" in "\n".join(checks_tcm._check_tcm_qty_tolerance_and_staggered_dp("", tc_dp))
+
+    tech_md = (
+        "| Bidder's Name / ID | Type | Industry Type | Owned by SC/ST | Owned by Women |\n"
+        "| NONMSE [11111111] | Bidder | Non-MSE | No | No |\n"
+        "| MSEFIRM [22222222] | Bidder | MSE | No | Yes |\n"
+        "| ---End Of Report |\n"
+    )
+    fin_md = (
+        "| NONMSE / (L1) / [11111111] | 100 | x | 100.00 |\n"
+        "| MSEFIRM / (L2) / [22222222] | 100 | x | 105.00 |\n"
+    )
+    tc_share = (
+        "7.0 Recommendations\n"
+        "NONMSE [BidId : 11111111]\tL1\tOrder\t80.00\n"
+        "MSEFIRM [BidId : 22222222]\tL2\tOrder\t20.00\n"
+    )
+    ms_out = "\n".join(checks_tcm._check_mse_25pct_share_and_subtargets(tmp_path, "", tech_md, fin_md, tc_share))
+    assert "REVIEW" in ms_out and "20.0%" in ms_out and "Women=`20.0%`" in ms_out
