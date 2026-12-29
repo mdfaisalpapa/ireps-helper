@@ -278,3 +278,62 @@ def test_write_policy_circulars_index(tmp_path: Path) -> None:
     assert "## 3. Southern Railway Stores Policy Circulars" in md
     assert "**ACTIVE** till `2028-02-06`" in md
     assert "circular_texts/eco.txt" in md
+
+
+def test_download_and_extract_checkpoints_on_interrupt(tmp_path: Path, monkeypatch) -> None:
+    circs = [
+        {"source": "RB", "year": 2026, "circular_no": "C1", "letter_date": "01.01.2026", "subject": "PVC", "pdf_url": "https://x/1.pdf", "tags": ["pvc"]},
+        {"source": "RB", "year": 2026, "circular_no": "C2", "letter_date": "02.01.2026", "subject": "MII", "pdf_url": "https://x/2.pdf", "tags": ["mii"]},
+    ]
+    (tmp_path / "policy_circulars.json").write_text(json.dumps({"circulars": circs}), encoding="utf-8")
+
+    # Pre-seed PDFs so no network is touched
+    pdf_dir = tmp_path / "circular_pdfs"
+    pdf_dir.mkdir()
+    for c in circs:
+        p = pdf_dir / f"{policy_circulars._circular_cache_stem(c)}.pdf"
+        p.write_bytes(b"%PDF-1.4 " + b"0" * 300)
+
+    calls = 0
+
+    def _fake_extract(pdf_path: Path, max_pages: int = 12) -> tuple[str, str]:
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise KeyboardInterrupt
+        return "Sample extracted text", "pymupdf"
+
+    monkeypatch.setattr(policy_circulars, "extract_circular_pdf_text", _fake_extract)
+    stats = policy_circulars.download_and_extract_circular_pdfs(tmp_path, scope="all")
+    assert stats["interrupted"] is True
+    assert stats["extracted"] == 1
+    saved = json.loads((tmp_path / "policy_circulars.json").read_text(encoding="utf-8"))
+    assert saved["pdfs_indexed"] == 1
+    assert saved["circulars"][0]["local_text"].endswith(".txt")
+    assert "local_text" not in saved["circulars"][1]
+
+
+def test_scan_tcm_minutes_folder_incremental(tmp_path: Path) -> None:
+    import pymupdf
+
+    from tender_audit.draft_tcm import scan_tcm_minutes_folder
+
+    tcm_dir = tmp_path / "box"
+    tcm_dir.mkdir()
+    out_dir = tmp_path / "common"
+    pdf_path = tcm_dir / "sample_tcm.pdf"
+    doc = pymupdf.open()
+    pg = doc.new_page()
+    pg.insert_text((72, 72), "TC Minutes covering Price Variation Clause and ref 2025/RS(G)/779/14 FDP Mechanism.")
+    doc.save(pdf_path)
+    doc.close()
+
+    md_p, html_p, st1 = scan_tcm_minutes_folder(tcm_dir, out_dir=out_dir)
+    assert md_p.is_file() and html_p.is_file()
+    assert st1 == {"total": 1, "new": 1, "skipped": 0, "scanned": 0, "errors": 0}
+    md = md_p.read_text(encoding="utf-8")
+    assert "2025/RS(G)/779/14" in md
+    assert "pvc" in md
+
+    _, _, st2 = scan_tcm_minutes_folder(tcm_dir, out_dir=out_dir)
+    assert st2 == {"total": 1, "new": 0, "skipped": 1, "scanned": 0, "errors": 0}

@@ -6,6 +6,7 @@ import json
 import re
 from datetime import datetime
 from pathlib import Path
+from typing import Any
 
 from tender_audit.auditor import render_markdown_html
 from tender_audit.checks import (
@@ -397,3 +398,134 @@ def _learn_from_tcm_impl(root: Path) -> Path:
     kb_file = _kb_path(root)
     _atomic_write_text(kb_file, json.dumps(kb, indent=2))
     return kb_file
+
+
+def scan_tcm_minutes_folder(
+    minutes_dir: Path,
+    out_dir: Path | None = None,
+    max_pages: int = 25,
+) -> tuple[Path, Path, dict[str, Any]]:
+    """Scan a folder of TC Minute PDFs (incremental cache) and write a Markdown/HTML summary."""
+    import pymupdf
+
+    from tender_audit.policy_circulars import _RS_LETTER_RE, _classify_circular
+
+    minutes_dir = Path(minutes_dir).expanduser().resolve()
+    common_dir = Path(out_dir).expanduser().resolve() if out_dir else (Path.home() / "tenders" / "_common_docs")
+    common_dir.mkdir(parents=True, exist_ok=True)
+    cache_path = common_dir / "tcm_minutes_scan_cache.json"
+    cache: dict[str, dict[str, Any]] = {}
+    if cache_path.is_file():
+        try:
+            loaded = json.loads(cache_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                cache = loaded
+        except (OSError, ValueError):
+            cache = {}
+
+    pdfs = sorted(minutes_dir.rglob("*.pdf")) if minutes_dir.is_dir() else []
+    new_count = 0
+    skipped_count = 0
+    rows: list[dict[str, Any]] = []
+    for pdf in pdfs:
+        try:
+            st = pdf.stat()
+        except OSError:
+            continue
+        key = str(pdf)
+        prev = cache.get(key)
+        if prev and prev.get("size") == st.st_size and prev.get("mtime") == int(st.st_mtime):
+            rows.append(prev)
+            skipped_count += 1
+            continue
+        try:
+            doc = pymupdf.open(pdf)
+            try:
+                pages = len(doc)
+                txt = "\n".join((pg.get_text("text") or "") for pg in doc[:max_pages])
+            finally:
+                doc.close()
+        except (OSError, RuntimeError, ValueError) as exc:
+            entry = {
+                "file": str(pdf.relative_to(minutes_dir)),
+                "size": st.st_size,
+                "mtime": int(st.st_mtime),
+                "pages": 0,
+                "chars": 0,
+                "scanned": False,
+                "error": type(exc).__name__,
+                "topics": [],
+                "rs_letters": [],
+            }
+            cache[key] = entry
+            rows.append(entry)
+            new_count += 1
+            continue
+
+        rs_letters = sorted({m.group(1).upper() for m in _RS_LETTER_RE.finditer(txt)})[:10]
+        topics = _classify_circular(txt[:15000])
+        entry = {
+            "file": str(pdf.relative_to(minutes_dir)),
+            "size": st.st_size,
+            "mtime": int(st.st_mtime),
+            "pages": pages,
+            "chars": len(txt.strip()),
+            "scanned": len(txt.strip()) < 50,
+            "error": "",
+            "topics": topics,
+            "rs_letters": rs_letters,
+        }
+        cache[key] = entry
+        rows.append(entry)
+        new_count += 1
+
+    cache_path.write_text(json.dumps(cache, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+    # Cross-check RS letters against cached Railway Board circulars if available
+    rb_cached_letters: set[str] = set()
+    pc_path = common_dir / "policy_circulars.json"
+    if pc_path.is_file():
+        try:
+            pc_data = json.loads(pc_path.read_text(encoding="utf-8"))
+            for c in pc_data.get("circulars") or []:
+                if c.get("source") == "RB":
+                    m_l = _RS_LETTER_RE.search(str(c.get("letter_no") or ""))
+                    if m_l:
+                        rb_cached_letters.add(m_l.group(1).upper())
+        except (OSError, ValueError):
+            pass
+
+    scanned_cnt = sum(1 for r in rows if r.get("scanned"))
+    err_cnt = sum(1 for r in rows if r.get("error"))
+    lines = [
+        "# TC Minutes Folder Scan Summary",
+        "",
+        f"Source folder: `{minutes_dir}`  ",
+        f"Total PDFs: **{len(rows)}** · Newly scanned: **{new_count}** · Cached/unchanged: **{skipped_count}** · Image-only/scanned: **{scanned_cnt}** · Errors: **{err_cnt}**",
+        "",
+        "| File | Pages | Text | Topics | Cited RB Letters |",
+        "|---|---:|---:|---|---|",
+    ]
+    for r in rows:
+        fname = str(r["file"]).replace("|", "\\|")
+        status = f"ERR ({r['error']})" if r.get("error") else ("*Scanned (<50c)*" if r.get("scanned") else f"{r.get('chars', 0):,}c")
+        t_str = ", ".join(r.get("topics") or []) or "—"
+        rs_parts = []
+        for lno in r.get("rs_letters") or []:
+            rs_parts.append(f"`{lno}` ✓" if lno in rb_cached_letters else f"`{lno}`")
+        rs_str = ", ".join(rs_parts) or "—"
+        lines.append(f"| {fname} | {r.get('pages', 0)} | {status} | `{t_str}` | {rs_str} |")
+
+    md_text = "\n".join(lines) + "\n"
+    md_out = common_dir / "TCM_MINUTES_SCAN.md"
+    html_out = common_dir / "TCM_MINUTES_SCAN.html"
+    _atomic_write_text(md_out, md_text)
+    _atomic_write_text(html_out, render_markdown_html(md_text, title="TC Minutes Folder Scan Summary"))
+    stats = {
+        "total": len(rows),
+        "new": new_count,
+        "skipped": skipped_count,
+        "scanned": scanned_cnt,
+        "errors": err_cnt,
+    }
+    return md_out, html_out, stats

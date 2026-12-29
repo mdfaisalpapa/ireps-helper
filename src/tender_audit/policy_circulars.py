@@ -7,6 +7,7 @@ import html as _html
 import io
 import json
 import re
+from collections.abc import Callable
 from datetime import date, datetime, timezone
 from html.parser import HTMLParser
 from pathlib import Path
@@ -594,17 +595,28 @@ def _select_circulars_for_fetch(circulars: list[dict[str, Any]], scope: str) -> 
     return selected
 
 
+def _write_json_atomic(path: Path, data: dict[str, Any]) -> None:
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    tmp.replace(path)
+
+
 def download_and_extract_circular_pdfs(
     out_dir: Path,
     scope: str = "priority",
     max_pages: int = 12,
     force: bool = False,
     timeout: float = 20.0,
+    on_progress: Callable[[int, int, str, str], None] | None = None,
 ) -> dict[str, Any]:
-    """Download circular PDFs and extract native text / OCR locally for offline evaluation."""
+    """Download circular PDFs and extract native text / OCR locally (checkpointed, Ctrl+C safe)."""
     index_path = out_dir / DEFAULT_CACHE_NAME
     if not index_path.is_file():
-        return {"selected": 0, "downloaded": 0, "skipped": 0, "extracted": 0, "ocred": 0, "failed": 0, "debarment_parsed": 0}
+        return {
+            "scope": scope, "selected": 0, "downloaded": 0, "skipped": 0,
+            "extracted": 0, "ocred": 0, "failed": 0, "debarment_parsed": 0,
+            "interrupted": False,
+        }
     data = json.loads(index_path.read_text(encoding="utf-8"))
     circulars: list[dict[str, Any]] = data.get("circulars") or []
     selected = _select_circulars_for_fetch(circulars, scope=scope)
@@ -614,7 +626,7 @@ def download_and_extract_circular_pdfs(
     pdf_dir.mkdir(parents=True, exist_ok=True)
     text_dir.mkdir(parents=True, exist_ok=True)
 
-    stats = {
+    stats: dict[str, Any] = {
         "scope": scope,
         "selected": len(selected),
         "downloaded": 0,
@@ -623,73 +635,109 @@ def download_and_extract_circular_pdfs(
         "ocred": 0,
         "failed": 0,
         "debarment_parsed": 0,
+        "interrupted": False,
     }
-    with httpx.Client(
-        timeout=timeout,
-        follow_redirects=True,
-        headers={"User-Agent": "Mozilla/5.0"},
-    ) as client:
-        for circ in selected:
-            stem = _circular_cache_stem(circ)
-            pdf_path = pdf_dir / f"{stem}.pdf"
-            txt_path = text_dir / f"{stem}.txt"
-            url = str(circ.get("pdf_url") or "")
-            safe_url = quote(url, safe=":/?&=%#()+,-._~")
+    total = len(selected)
+    dirty = False
 
-            if force or not pdf_path.is_file() or pdf_path.stat().st_size < 200:
-                try:
-                    resp = client.get(safe_url)
-                    resp.raise_for_status()
-                    if b"%PDF" not in resp.content[:1024] and len(resp.content) < 500:
+    def _flush() -> None:
+        data["pdfs_updated_at"] = datetime.now(timezone.utc).isoformat()
+        data["pdfs_indexed"] = sum(1 for c in circulars if c.get("local_text"))
+        _write_json_atomic(index_path, data)
+
+    try:
+        with httpx.Client(
+            timeout=timeout,
+            follow_redirects=True,
+            headers={"User-Agent": "Mozilla/5.0"},
+        ) as client:
+            for idx, circ in enumerate(selected, 1):
+                stem = _circular_cache_stem(circ)
+                label = f"{circ.get('source', 'SR')} {circ.get('circular_no', '?')}"
+                pdf_path = pdf_dir / f"{stem}.pdf"
+                txt_path = text_dir / f"{stem}.txt"
+                url = str(circ.get("pdf_url") or "")
+                safe_url = quote(url, safe=":/?&=%#()+,-._~")
+                changed = False
+
+                if force or not pdf_path.is_file() or pdf_path.stat().st_size < 200:
+                    try:
+                        resp = client.get(safe_url)
+                        resp.raise_for_status()
+                        if b"%PDF" not in resp.content[:1024] and len(resp.content) < 500:
+                            circ["extract_method"] = "error"
+                            stats["failed"] += 1
+                            dirty = True
+                            _flush()
+                            if on_progress:
+                                on_progress(idx, total, label, "invalid-pdf")
+                            continue
+                        pdf_path.write_bytes(resp.content)
+                        stats["downloaded"] += 1
+                        changed = True
+                    except (httpx.HTTPError, OSError):
                         circ["extract_method"] = "error"
                         stats["failed"] += 1
+                        dirty = True
+                        _flush()
+                        if on_progress:
+                            on_progress(idx, total, label, "download-error")
                         continue
-                    pdf_path.write_bytes(resp.content)
-                    stats["downloaded"] += 1
-                except (httpx.HTTPError, OSError):
-                    circ["extract_method"] = "error"
-                    stats["failed"] += 1
-                    continue
-            else:
-                stats["skipped"] += 1
+                else:
+                    stats["skipped"] += 1
 
-            circ["local_pdf"] = f"{DEFAULT_PDF_DIR_NAME}/{pdf_path.name}"
+                circ["local_pdf"] = f"{DEFAULT_PDF_DIR_NAME}/{pdf_path.name}"
 
-            need_extract = force or not txt_path.is_file() or not circ.get("extract_method")
-            if need_extract:
-                try:
-                    txt, method = extract_circular_pdf_text(pdf_path, max_pages=max_pages)
-                    txt_path.write_text(txt, encoding="utf-8")
-                    circ["local_text"] = f"{DEFAULT_TEXT_DIR_NAME}/{txt_path.name}"
-                    circ["extract_method"] = method
-                    circ["text_chars"] = len(txt)
-                    stats["extracted"] += 1
-                    if method in ("rapidocr", "tesseract", "mixed"):
-                        stats["ocred"] += 1
-                except (OSError, RuntimeError, ValueError):
-                    circ["extract_method"] = "error"
-                    stats["failed"] += 1
-                    continue
-            else:
-                try:
-                    txt = txt_path.read_text(encoding="utf-8")
-                    circ["local_text"] = f"{DEFAULT_TEXT_DIR_NAME}/{txt_path.name}"
-                    circ["text_chars"] = len(txt)
-                except OSError:
-                    txt = ""
+                need_extract = force or not txt_path.is_file() or not circ.get("extract_method")
+                if need_extract:
+                    try:
+                        txt, method = extract_circular_pdf_text(pdf_path, max_pages=max_pages)
+                        txt_path.write_text(txt, encoding="utf-8")
+                        circ["local_text"] = f"{DEFAULT_TEXT_DIR_NAME}/{txt_path.name}"
+                        circ["extract_method"] = method
+                        circ["text_chars"] = len(txt)
+                        stats["extracted"] += 1
+                        if method in ("rapidocr", "tesseract", "mixed"):
+                            stats["ocred"] += 1
+                        changed = True
+                        status_msg = method
+                    except (OSError, RuntimeError, ValueError):
+                        circ["extract_method"] = "error"
+                        stats["failed"] += 1
+                        dirty = True
+                        _flush()
+                        if on_progress:
+                            on_progress(idx, total, label, "extract-error")
+                        continue
+                else:
+                    try:
+                        txt = txt_path.read_text(encoding="utf-8")
+                        circ["local_text"] = f"{DEFAULT_TEXT_DIR_NAME}/{txt_path.name}"
+                        circ["text_chars"] = len(txt)
+                    except OSError:
+                        txt = ""
+                    status_msg = "cached"
 
-            if "debarment" in (circ.get("tags") or []) and txt:
-                details = parse_debarment_details(
-                    txt,
-                    subject=str(circ.get("subject") or ""),
-                    letter_date=str(circ.get("letter_date") or ""),
-                )
-                circ["debarment_details"] = details
-                stats["debarment_parsed"] += 1
+                if "debarment" in (circ.get("tags") or []) and txt:
+                    details = parse_debarment_details(
+                        txt,
+                        subject=str(circ.get("subject") or ""),
+                        letter_date=str(circ.get("letter_date") or ""),
+                    )
+                    circ["debarment_details"] = details
+                    stats["debarment_parsed"] += 1
+                    changed = True
 
-    data["pdfs_updated_at"] = datetime.now(timezone.utc).isoformat()
-    data["pdfs_indexed"] = sum(1 for c in circulars if c.get("local_text"))
-    index_path.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+                if changed:
+                    dirty = True
+                    _flush()
+                if on_progress and (changed or idx == total or idx % 25 == 0):
+                    on_progress(idx, total, label, status_msg)
+    except KeyboardInterrupt:
+        stats["interrupted"] = True
+    finally:
+        if dirty or stats["interrupted"]:
+            _flush()
     return stats
 
 

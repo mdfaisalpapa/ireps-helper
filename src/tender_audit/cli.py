@@ -451,9 +451,11 @@ def menu_cmd() -> None:
         console.print("  [cyan]7[/cyan]. Generate Ideal Draft TC Minutes (-> DRAFT_TCM.html)")
         console.print("  [cyan]8[/cyan]. Learn from Finalized TC Minutes (update _common_docs/tcm_knowledge_base.json)")
         console.print("  [cyan]9[/cyan]. Launch Chrome in CDP Mode (Windows / Linux / macOS)")
+        console.print("  [cyan]10[/cyan]. Sync / OCR Policy Circulars (resumable, Ctrl+C safe -> POLICY_CIRCULARS_INDEX.html)")
+        console.print("  [cyan]11[/cyan]. Scan New TC Minutes PDF Folder (incremental -> TCM_MINUTES_SCAN.html)")
         console.print("  [cyan]0[/cyan]. Exit\n")
 
-        choice = Prompt.ask("Select option", choices=["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"], default="5")
+        choice = Prompt.ask("Select option", choices=["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11"], default="5")
         if choice == "0":
             console.print("Goodbye.")
             break
@@ -566,6 +568,33 @@ def menu_cmd() -> None:
                 ok, msg = cdp.launch_chrome_cdp()
                 style = "bold green" if ok else "bold red"
                 console.print(f"[{_ts()}] [{style}]{msg}[/{style}]")
+
+            if choice == "10":
+                console.print(f"\n[{_ts()}] [bold]Sync / OCR Policy Circulars (press Ctrl+C anytime to pause & resume later)...[/bold]")
+                refresh_idx = Confirm.ask("Refresh HTML circular index from SR + RB portals first?", default=True)
+                pdf_scope = Prompt.ask("PDF/OCR scope", choices=["none", "debarment", "priority", "all"], default="all")
+                sync_circulars_cmd(
+                    out=None,
+                    years="2020,2021,2022,2023,2024,2025,2026,2027",
+                    base_url="http://10.185.80.93/circulars",
+                    include_rb=True,
+                    fetch_pdfs=(pdf_scope != "none"),
+                    scope=("priority" if pdf_scope == "none" else pdf_scope),
+                    max_pages=12,
+                    force=False,
+                    skip_index=(not refresh_idx),
+                )
+
+            if choice == "11":
+                default_box = Path.home() / "Box" / "Others" / "Office Stuff" / "SWPER" / "Tenders"
+                default_dir = str(default_box if default_box.is_dir() else (Path.home() / "tenders"))
+                raw_dir = Prompt.ask("TC Minutes PDF folder to scan", default=default_dir)
+                md_out, html_out, st = draft_tcm.scan_tcm_minutes_folder(Path(raw_dir))
+                console.print(
+                    f"[{_ts()}] [bold green]Scanned {st['total']} PDF(s)[/bold green] "
+                    f"(new={st['new']}, cached={st['skipped']}, scanned={st['scanned']}, errors={st['errors']})"
+                )
+                console.print(f"[{_ts()}] [bold green]Saved:[/bold green] {md_out} & {html_out}")
         except Exception as exc:
             logger.exception("Interactive menu error: %s", exc)
             console.print(f"[{_ts()}] [bold red]Error:[/bold red] {exc}")
@@ -614,12 +643,18 @@ def sync_circulars_cmd(
         if include_rb and not payload["rb_banning_fetched"]:
             console.print("[yellow]Railway Board Live Banning Cases portal unreachable.[/yellow]")
     if fetch_pdfs:
+        def _progress(i: int, total: int, label: str, status: str) -> None:
+            console.print(f"  [{i}/{total}] {label} -> {status}")
+
         stats = download_and_extract_circular_pdfs(
             out_dir=out_dir,
             scope=scope,
             max_pages=max_pages,
             force=force,
+            on_progress=_progress,
         )
+        if stats.get("interrupted"):
+            console.print("[yellow]Paused by Ctrl+C — progress saved. Rerun to resume from where you left off.[/yellow]")
         console.print(
             f"[bold green]PDFs ({stats['scope']}):[/bold green] "
             f"selected={stats['selected']}, downloaded={stats['downloaded']}, skipped={stats['skipped']}, "
@@ -629,6 +664,21 @@ def sync_circulars_cmd(
     if (out_dir / "policy_circulars.json").is_file():
         idx_md, idx_html = write_policy_circulars_index(out_dir)
         console.print(f"[bold green]Circular index written:[/bold green] {idx_md} & {idx_html}")
+
+
+@app.command("scan-tcm")
+def scan_tcm_cmd(
+    minutes_dir: Path = typer.Argument(..., help="Folder containing TC Minutes PDFs to scan incrementally."),
+    out: Path | None = typer.Option(None, "--out", help="Directory to save TCM_MINUTES_SCAN.md/.html (default: ~/tenders/_common_docs)."),
+    max_pages: int = typer.Option(25, "--max-pages", help="Maximum pages per PDF to read."),
+) -> None:
+    """Incrementally scan a folder of TC Minutes PDFs and summarize topics & cited RB letters."""
+    md_out, html_out, st = draft_tcm.scan_tcm_minutes_folder(minutes_dir, out_dir=out, max_pages=max_pages)
+    console.print(
+        f"[bold green]Scanned {st['total']} PDF(s)[/bold green] "
+        f"(new={st['new']}, cached={st['skipped']}, scanned={st['scanned']}, errors={st['errors']})"
+    )
+    console.print(f"[bold green]Saved:[/bold green] {md_out} & {html_out}")
 
 
 @app.callback(invoke_without_command=True)
