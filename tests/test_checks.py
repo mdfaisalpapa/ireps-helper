@@ -1563,8 +1563,8 @@ class TestIntegrationTenders(unittest.TestCase):
             self.assertTrue(any("Extracting bidder documents" in m for m in progress))
             self.assertTrue(any("84522690-UdyamCertificate.pdf" in m for m in progress))
             self.assertTrue(any("Running deterministic NIT" in m for m in progress))
-            self.assertTrue(any("[check 1/16] NIT & eligibility (" in m for m in progress))
-            self.assertTrue(any("[check 16/16] finance & capacity risks" in m for m in progress))
+            self.assertTrue(any("[check 1/17] NIT & eligibility (" in m for m in progress))
+            self.assertTrue(any("[check 17/17] finance & capacity risks" in m for m in progress))
 
 
 if __name__ == '__main__':

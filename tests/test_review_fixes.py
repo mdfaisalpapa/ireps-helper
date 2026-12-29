@@ -456,3 +456,44 @@ def test_corroborate_flagged_bidder_docs_detects_shared_din(tmp_path: Path) -> N
     )
     assert ("FIRM A", "FIRM B") in pairs
     assert any("DIN 01234567" in f for f in findings)
+
+
+def test_camc_npv_and_multiline_po_total() -> None:
+    npv_expected = sum(v / (1.10 ** (2 + i + 1)) for i, v in enumerate([100000, 100000, 100000, 100000, 100000]))
+    grp_tot = (1000000 + npv_expected) * 1.18
+    fin_md = (
+        f"| Group : G1 | LOC |\n"
+        f"| FIRM A | Bid ID/ Date/Time- [11111111]/ 01/12/2026 12:00 Hrs | Rank |\n"
+        f"| All Inclusive Value (Group) ( Rs.) {grp_tot:.2f} | (L1) |\n"
+        f"| ItemCode / Group / GST | Quantity | Basic Machine |\n"
+        f"| 1001 / G1 / Y | (Numbers) |\n"
+        f"| LOC (1.00) | 1.00 | Basic Rate- Rs.1000000.00, Uncond. Discount- 0.00%, Freight- Rs.0.00, GST- Extra 18.00% |\n"
+        f"| ItemCode / Group / GST | Quantity | AMC : Cost of CAMC |\n"
+        f"| 1002 / G1 / Y | (Numbers) | Warranty Period : 2 years AMC Period : 5 years Rate of Discounting : 10% |\n"
+        f"| LOC (1) | 1 | AMC Rate Year 1 - Rs.100000.00, Year 2 - Rs.100000.00, Year 3 - Rs.100000.00, Year 4 - Rs.100000.00, Year 5 - Rs.100000.00, GST- Extra 18.00% |\n"
+        f"| ItemCode / Group / GST | Quantity | Optional Spares : Extra |\n"
+        f"| 1003 / G1 / Y | (Set) |\n"
+        f"| LOC (1.00) | 1.00 | Basic Rate- Rs.500000.00, Uncond. Discount- 0.00%, Freight- Rs.0.00, GST- Extra 18.00% |\n"
+    )
+    res = "\n".join(checks_tcm._check_camc_npv_math(fin_md))
+    assert "PASS" in res and "t=3..7" in res
+
+
+def test_offer_validity_freight_outliers_and_drg_spec(tmp_path: Path) -> None:
+    nit = "Closing Date/Time | 01/01/2026\nValidity of Offer ( Days) | 60\nSpec IRS-T-56-2025 Drg T-3740 (Alt-2)\n"
+    tc_exp = "15/03/2026 10:00 AM\nSpec IRS-T-56-2020 Drg T-3740 (Alt-1)\n"
+    val_out = "\n".join(checks_tcm._check_offer_validity(tmp_path, nit, "Closing Date/Time | 01/01/2026", "", tc_exp))
+    assert "EXPIRED" in val_out
+
+    drg_out = "\n".join(checks_tcm._check_drg_spec_consistency(nit, tc_exp))
+    assert "IRS-T-56" in drg_out and "2020" in drg_out
+    assert "T-3740" in drg_out and "Alt-1" in drg_out
+
+    fin_fr = "\n".join([
+        "| A / (L1) / [1] | 10 | Freight- Rs.0.20 |",
+        "| B / (L2) / [2] | 10 | Freight- Rs.0.25 |",
+        "| C / (L3) / [3] | 10 | Freight- Rs.0.25 |",
+        "| D / (L4) / [4] | 10 | Freight- Rs.1.50 |",
+    ])
+    fr_out = "\n".join(checks_eoffice._check_freight_outliers(fin_fr))
+    assert "OUTLIER(S)" in fr_out and "D" in fr_out

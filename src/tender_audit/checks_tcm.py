@@ -923,6 +923,220 @@ def _check_tcm_accuracy_vs_sources(
     return out
 
 
+def _calc_po_line_item_total(seg: str, qty: float = 1.0) -> tuple[float, bool]:
+    """Calculate GST-inclusive total for one IREPS/TCM line-item segment.
+
+    Returns (total_incl_gst, parsed_ok). Supports regular Goods/Service lines
+    (with Insurance/Packing/Forwarding/Freight/Discount) and undiscounted AMC lines.
+    """
+    m_gst = re.search(r"GST\s*[-:]\s*(?:GST\s*)?Extra\s*([\d.]+)\s*%", seg, re.I)
+    if not m_gst:
+        m_gst = re.search(r"\bGST\s*(?:@|-|:)?\s*([\d.]+)\s*%", seg, re.I)
+    gst_v = float(m_gst.group(1)) if m_gst else 0.0
+
+    m_br = re.search(r"Basic\s*Rate-\s*Rs\.?\s*([\d,.]+)", seg, re.I)
+    if not m_br:
+        amc_vals = [
+            _parse_num(v)
+            for v in re.findall(r"(?:AMC\s+Rate\s+)?Year\s*\d+\s*-\s*Rs\.?\s*([\d,.]+)", seg, re.I)
+        ]
+        if amc_vals:
+            return sum(amc_vals) * (1.0 + gst_v / 100.0), True
+        return 0.0, False
+    basic_v = _parse_num(m_br.group(1))
+    m_disc = re.search(r"(?:Uncond\.?\s*)?Discount-\s*([\d.]+)\s*%", seg, re.I)
+    m_pkg = re.search(r"(?:Packing|Pkg)(?:\s*Charges)?-\s*Rs\.?\s*([\d,.]+)", seg, re.I)
+    m_fwd = re.search(r"Forwarding(?:\s*Charges)?-\s*Rs\.?\s*([\d,.]+)", seg, re.I)
+    m_ins = re.search(r"Oth\s*Chrg[-\s]*I\s*\(Insurance\)-\s*Rs\.?\s*([\d,.]+)", seg, re.I)
+    m_fr = re.search(r"Freight(?:\s*Charges)?-\s*Rs\.?\s*([\d,.]+)", seg, re.I)
+    disc_v = float(m_disc.group(1)) if m_disc else 0.0
+    pkg_v = _parse_num(m_pkg.group(1)) if m_pkg else 0.0
+    fwd_v = _parse_num(m_fwd.group(1)) if m_fwd else 0.0
+    ins_v = _parse_num(m_ins.group(1)) if m_ins else 0.0
+    fr_v = _parse_num(m_fr.group(1)) if m_fr else 0.0
+    tot = qty * (basic_v * (1.0 - disc_v / 100.0) + pkg_v + fwd_v + ins_v + fr_v) * (1.0 + gst_v / 100.0)
+    return tot, True
+
+
+def _check_camc_npv_math(fin_text: str) -> list[str]:
+    """Verify 5-year CAMC NPV discounting (t = warranty+1..warranty+amc) and Group All-Inclusive totals."""
+    if not fin_text or not re.search(r"AMC\s+Rate\s+Year\s*1", fin_text, re.I):
+        return []
+
+    grp_parts = list(re.finditer(r"Group\s*:\s*([A-Z0-9_-]+)", fin_text, re.I))
+    if not grp_parts:
+        return []
+
+    checked = 0
+    mismatches: list[str] = []
+    notes: list[str] = []
+    for gi, gm in enumerate(grp_parts):
+        grp_name = gm.group(1)
+        grp_end = grp_parts[gi + 1].start() if gi + 1 < len(grp_parts) else len(fin_text)
+        grp_blk = fin_text[gm.start() : grp_end]
+        bid_hdrs = list(
+            re.finditer(
+                r"([^\n|]{3,80}?)\s*\|\s*Bid\s*ID/\s*Date/Time-\s*\[(\d+)\][^\n]*\n[^\n]*All\s+Inclusive\s+Value\s*\(Group\)\s*\(\s*Rs\.?\)\s*([\d,]+(?:\.\d+)?)",
+                grp_blk,
+                re.I,
+            )
+        )
+        for bi, bm in enumerate(bid_hdrs):
+            bid_id = bm.group(2)
+            stated_tot = _parse_num(bm.group(3))
+            b_end = bid_hdrs[bi + 1].start() if bi + 1 < len(bid_hdrs) else len(grp_blk)
+            b_blk = grp_blk[bm.end() : b_end]
+            item_hdrs = list(re.finditer(r"\|\s*ItemCode\s*/\s*Group\s*/\s*GST", b_blk, re.I))
+            if not item_hdrs:
+                continue
+            calc_tot = 0.0
+            opt_tot = 0.0
+            npv_info = ""
+            for ii, im in enumerate(item_hdrs):
+                i_end = item_hdrs[ii + 1].start() if ii + 1 < len(item_hdrs) else len(b_blk)
+                seg = b_blk[im.start() : i_end]
+                is_opt = bool(re.search(r"Optional\s+Spares\s*:", seg, re.I))
+                is_amc = bool(re.search(r"AMC\s*:\s*Cost\s+of", seg, re.I) or re.search(r"AMC\s+Rate\s+Year\s*1", seg, re.I))
+                if is_amc:
+                    m_w = re.search(r"Warranty\s+Period\s*:\s*(\d+)\s*year", seg, re.I)
+                    m_r = re.search(r"Rate\s+of\s+Discounting\s*:\s*([\d.]+)\s*%", seg, re.I)
+                    m_gst = re.search(r"GST\s*[-:]\s*(?:GST\s*)?Extra\s*([\d.]+)\s*%", seg, re.I)
+                    w_yrs = int(m_w.group(1)) if m_w else 0
+                    disc_r = float(m_r.group(1)) / 100.0 if m_r else 0.10
+                    gst_p = float(m_gst.group(1)) if m_gst else 18.0
+                    yrs = [
+                        _parse_num(v)
+                        for v in re.findall(r"(?:AMC\s+Rate\s+)?Year\s*\d+\s*-\s*Rs\.?\s*([\d,.]+)", seg, re.I)
+                    ]
+                    if yrs:
+                        npv_pre_gst = sum(v / ((1.0 + disc_r) ** (w_yrs + idx + 1)) for idx, v in enumerate(yrs))
+                        calc_tot += npv_pre_gst * (1.0 + gst_p / 100.0)
+                        npv_info = f"NPV `{npv_pre_gst:,.2f}` (t={w_yrs+1}..{w_yrs+len(yrs)} @ `{disc_r*100:g}%`)"
+                    continue
+                m_qty = re.search(r"\(\s*([\d,.]+)\s*\)\s*\|\s*([\d,.]+)\s*\|\s*Basic\s*Rate-", seg, re.I)
+                qty = _parse_num(m_qty.group(2)) if m_qty else 1.0
+                line_tot, ok = _calc_po_line_item_total(seg, qty=qty)
+                if not ok:
+                    continue
+                if is_opt:
+                    opt_tot += line_tot
+                else:
+                    calc_tot += line_tot
+            if calc_tot <= 0:
+                continue
+            checked += 1
+            if abs(calc_tot - stated_tot) > max(5.0, 0.001 * stated_tot):
+                mismatches.append(
+                    f"`{grp_name}/{bid_id}`: calc `{calc_tot:,.2f}` != FinTab `{stated_tot:,.2f}`"
+                    + (f" ({npv_info})" if npv_info else "")
+                )
+            elif gi == 0 and bi == 0 and npv_info:
+                notes.append(f"{grp_name} L1 `{bid_id}`: {npv_info}, Group Total `Rs.{calc_tot:,.2f}`")
+                if opt_tot > stated_tot:
+                    notes.append(f"Optional Spares/Consumables (`Rs.{opt_tot:,.2f}` incl. GST, excluded from L1) exceed Group Total")
+
+    if not checked:
+        return []
+    if mismatches:
+        out = [f"- **CAMC 5-Year NPV & Group Total Math**: **⚠️ {len(mismatches)} MISMATCH(ES)** (`{checked}` group-bidder blocks)"]
+        for mm in mismatches[:6]:
+            out.append(f"  - {mm}")
+        return out
+    detail = f" ({'; '.join(notes)})" if notes else ""
+    return [f"- **CAMC 5-Year NPV & Group Total Math**: **PASS** — Verified `{checked}/{checked}` group-bidder NPV total(s){detail}"]
+
+
+def _check_offer_validity(
+    root: Path,
+    nit_text: str,
+    fin_text: str,
+    eo_text: str,
+    tc_text: str,
+) -> list[str]:
+    """Compare offer validity expiry (TOD + validity_days) against latest noting/TC date."""
+    plain_nit = _clean_nit_text(nit_text).replace("**", "") if nit_text else ""
+    m_tod = re.search(r"Closing\s*Date/Time[^\d]*(\d{2}/\d{2}/20\d{2})", fin_text or plain_nit, re.I)
+    m_days = re.search(r"Validity\s*of\s*Offer\s*\(\s*Days\s*\)\s*\|?\s*(\d{2,4})", plain_nit, re.I)
+    if not m_tod or not m_days:
+        return []
+    try:
+        tod_dt = datetime.strptime(m_tod.group(1), "%d/%m/%Y")
+    except ValueError:
+        return []
+    val_days = int(m_days.group(1))
+    expiry_dt = tod_dt + timedelta(days=val_days)
+
+    # Determine latest reference date from eOffice notings or TCM timestamps (fallback: today)
+    ref_dts: list[tuple[datetime, str]] = []
+    eo_notings = _read(_find_file(root, ["eoffice_notings.md"]))
+    for src_lbl, src_txt in (("eOffice Notings", eo_notings), ("TCM", tc_text or "")):
+        for ds in re.findall(r"\b(\d{2}/\d{2}/20\d{2})\s+\d{1,2}:\d{2}\s*[AP]M\b", src_txt):
+            try:
+                ref_dts.append((datetime.strptime(ds, "%d/%m/%Y"), src_lbl))
+            except ValueError:
+                pass
+    if ref_dts:
+        ref_dt, ref_lbl = max(ref_dts, key=lambda x: x[0])
+    else:
+        ref_dt, ref_lbl = datetime.now(), "Today"
+
+    days_left = (expiry_dt - ref_dt).days
+    base_info = (
+        f"TOD `{tod_dt.strftime('%d/%m/%Y')}` + `{val_days}` days = **`{expiry_dt.strftime('%d/%m/%Y')}`** "
+        f"(vs. {ref_lbl} `{ref_dt.strftime('%d/%m/%Y')}`: `{days_left:+d}` days)"
+    )
+    if days_left < 0:
+        return [f"- **Offer Validity Check**: **⚠️ EXPIRED** — {base_info} (extension required before LOA/counter-offer)"]
+    if days_left < 15:
+        return [f"- **Offer Validity Check**: **⚠️ EXPIRING SOON** — {base_info} (obtain extension proactively)"]
+    return [f"- **Offer Validity Check**: **PASS** — {base_info}"]
+
+
+def _check_drg_spec_consistency(nit_text: str, tc_text: str) -> list[str]:
+    """Compare IRS specification years and RDSO drawing Alt-N revisions between NIT and TCM."""
+    if not nit_text or not tc_text:
+        return []
+    plain_nit = _clean_nit_text(nit_text).replace("**", "")
+
+    def _extract_irs_specs(txt: str) -> dict[str, set[str]]:
+        out_m: dict[str, set[str]] = defaultdict(set)
+        for m in re.finditer(r"\bIRS[-\s]*T[-\s]*(\d{1,3})[-\s]*(20\d{2})\b", txt, re.I):
+            out_m[f"IRS-T-{int(m.group(1))}"].add(m.group(2))
+        return out_m
+
+    def _extract_drg_alts(txt: str) -> dict[str, set[str]]:
+        out_m: dict[str, set[str]] = defaultdict(set)
+        for m in re.finditer(r"\b(T-\s*\d{3,5})\s*\(?\s*Alt[-\s]*(\d+)\s*\)?", txt, re.I):
+            out_m[re.sub(r"\s+", "", m.group(1).upper())].add(f"Alt-{int(m.group(2))}")
+        return out_m
+
+    nit_specs = _extract_irs_specs(plain_nit)
+    tc_specs = _extract_irs_specs(tc_text)
+    nit_alts = _extract_drg_alts(plain_nit)
+    tc_alts = _extract_drg_alts(tc_text)
+
+    issues: list[str] = []
+    for base, nit_yrs in sorted(nit_specs.items()):
+        tc_yrs = tc_specs.get(base, set())
+        if tc_yrs and not (tc_yrs <= nit_yrs):
+            issues.append(f"`{base}` year drift: NIT=`{sorted(nit_yrs)}` vs TCM=`{sorted(tc_yrs)}`")
+    # Also flag if TCM cites multiple conflicting years for the same base spec even when NIT omits the year
+    for base, tc_yrs in sorted(tc_specs.items()):
+        if len(tc_yrs) > 1 and base not in nit_specs:
+            issues.append(f"`{base}` has conflicting years in TCM: `{sorted(tc_yrs)}`")
+    for drg, nit_a in sorted(nit_alts.items()):
+        tc_a = tc_alts.get(drg, set())
+        if tc_a and not (tc_a <= nit_a):
+            issues.append(f"`{drg}` alteration drift: NIT=`{sorted(nit_a)}` vs TCM=`{sorted(tc_a)}`")
+
+    if not issues:
+        return []
+    out = [f"- **Drawing / Spec Revision Consistency**: **⚠️ {len(issues)} DRIFT(S) DETECTED**"]
+    for iss in issues[:6]:
+        out.append(f"  - {iss}")
+    return out
+
+
 def _check_tcm_header_and_quantities(tc_text: str, fin_text: str) -> list[str]:
     out: list[str] = []
     m_ver = re.search(r"Current Status\s+([^\t\n]+)\s+Version\s*:\s*(\d+)", tc_text)
@@ -1048,26 +1262,40 @@ def _check_tcm_section8_draft_po(root: Path, tc_text: str, nit_text: str, fin_te
             tot_s8_qty += q_val
             m_pv = re.search(r"Purchase\s*Value\s*[:|\t]?\s*Rs\.?\s*([\d,]+\.\d{2})", blk, re.I)
             basic_hits = re.findall(r"Basic\s*Rate-\s*Rs\.?\s*([\d,.]+)", blk, re.I)
-            # Only apply single-line Purchase Value math when the PO block contains a single line item
+            # Single-line or multi-line Purchase Value verification
             if m_pv and len(basic_hits) == 1:
-                m_disc = re.search(r"(?:Uncond\.?\s*)?Discount-\s*([\d.]+)\s*%", blk, re.I)
-                m_pkg = re.search(r"Packing(?:\s*Charges)?-\s*Rs\.?\s*([\d,.]+)", blk, re.I)
-                m_fwd = re.search(r"Forwarding(?:\s*Charges)?-\s*Rs\.?\s*([\d,.]+)", blk, re.I)
-                m_fr = re.search(r"Freight(?:\s*Charges)?-\s*Rs\.?\s*([\d,.]+)", blk, re.I)
-                m_gst_s8 = re.search(r"GST-\s*(?:GST\s*)?Extra\s*([\d.]+)\s*%", blk, re.I)
-                if not m_gst_s8:
-                    m_gst_s8 = re.search(r"\bGST\s*(?:@|-|:)?\s*([\d.]+)\s*%", blk, re.I)
-                if m_gst_s8:
-                    pv_val = _parse_num(m_pv.group(1))
-                    basic_v = _parse_num(basic_hits[0])
-                    disc_v = float(m_disc.group(1)) if m_disc else 0.0
-                    pkg_v = _parse_num(m_pkg.group(1)) if m_pkg else 0.0
-                    fwd_v = _parse_num(m_fwd.group(1)) if m_fwd else 0.0
-                    fr_v = _parse_num(m_fr.group(1)) if m_fr else 0.0
-                    gst_v = float(m_gst_s8.group(1))
-                    calc_pv = q_val * (basic_v * (1.0 - disc_v / 100.0) + pkg_v + fwd_v + fr_v) * (1.0 + gst_v / 100.0)
-                    if abs(calc_pv - pv_val) > max(5.0, 0.001 * pv_val):
-                        issues.append(f"`{bid_id}`: Purchase Value `{pv_val:,.2f}` != calc `{calc_pv:,.2f}`")
+                pv_val = _parse_num(m_pv.group(1))
+                calc_pv, ok = _calc_po_line_item_total(blk, qty=q_val)
+                if ok and abs(calc_pv - pv_val) > max(5.0, 0.001 * pv_val):
+                    issues.append(f"`{bid_id}`: Purchase Value `{pv_val:,.2f}` != calc `{calc_pv:,.2f}`")
+            elif m_pv and len(basic_hits) > 1:
+                pv_val = _parse_num(m_pv.group(1))
+                items_blk = blk[: m_pv.start()]
+                item_hdrs = list(re.finditer(r"(?:^|\n)\s*[A-Z0-9]{6,14}\s*-\s*\[", items_blk))
+                if item_hdrs:
+                    sum_pv = 0.0
+                    opt_pv = 0.0
+                    parsed_cnt = 0
+                    for ii, im in enumerate(item_hdrs):
+                        i_end = item_hdrs[ii + 1].start() if ii + 1 < len(item_hdrs) else len(items_blk)
+                        seg = items_blk[im.start() : i_end]
+                        m_iq = re.search(r"\t([\d,]+(?:\.\d+)?)\s*(?:Numbers|Set|Nos\.?|Metres?|Kgs?)\b", seg, re.I)
+                        iq = _parse_num(m_iq.group(1)) if m_iq else 1.0
+                        ltot, ok = _calc_po_line_item_total(seg, qty=iq)
+                        if ok:
+                            parsed_cnt += 1
+                            sum_pv += ltot
+                            if re.search(r"optional\s+accessor|consumables\s+as\s+per", seg, re.I):
+                                opt_pv += ltot
+                    if parsed_cnt > 1:
+                        if abs(sum_pv - pv_val) > max(10.0, 0.001 * pv_val):
+                            issues.append(
+                                f"`{bid_id}`: Multi-line Purchase Value `{pv_val:,.2f}` != sum of `{parsed_cnt}` items `{sum_pv:,.2f}`"
+                            )
+                        elif opt_pv > 0.25 * pv_val:
+                            issues.append(
+                                f"`{bid_id}`: PO Purchase Value `{pv_val:,.2f}` includes Optional Spares/Consumables `{opt_pv:,.2f}` ({opt_pv / pv_val * 100:.1f}% of PO — verify optional items are excluded from firm commitment)"
+                            )
 
     # MII > Rs. 10 Cr: verify Section 8.0 Draft PO / LOA mandates CA/Cost Accountant LCC at supply / 21 days
     est_contract_val = 0.0

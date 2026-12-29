@@ -8,6 +8,7 @@ import ipaddress
 import json
 import math
 import re
+import statistics
 import urllib.error
 import urllib.request
 from collections import defaultdict
@@ -106,6 +107,43 @@ def _parse_pvc_status(txt: str) -> str:
     if re.search(rf"\b{lbl}\b(?:\s+(?:MODFN|FORMULA|BASE))?|New\s+PVC\s+applicable", txt, re.I):
         return "APPLICABLE"
     return "?"
+
+
+def _check_freight_outliers(fin_text: str) -> list[str]:
+    """Flag bidders quoting separate Freight > 2x the peer median (when >= 4 non-zero quotes exist)."""
+    if not fin_text:
+        return []
+    fr_by_bid: dict[str, tuple[str, float]] = {}
+    for m in re.finditer(
+        r"\|\s*([^|/]+?)\s*/\s*\(\s*L\d+\s*\)\s*/\s*\[(\d+)\][^|]*\|[^|]*\|[^|]*Freight-\s*Rs\.?\s*([\d,.]+)",
+        fin_text,
+        re.I,
+    ):
+        bname = re.sub(r"\s+", " ", m.group(1)).split("-")[0].strip()
+        bid_id = m.group(2)
+        fr_val = _parse_num(m.group(3))
+        if fr_val > 0 and (bid_id not in fr_by_bid or fr_val > fr_by_bid[bid_id][1]):
+            fr_by_bid[bid_id] = (bname, fr_val)
+    if len(fr_by_bid) < 4:
+        return []
+    vals = [v for _, v in fr_by_bid.values()]
+    med = statistics.median(vals)
+    if med <= 0:
+        return []
+    outliers = [
+        (bid, nm, v)
+        for bid, (nm, v) in sorted(fr_by_bid.items(), key=lambda kv: -kv[1][1])
+        if v > 2.0 * med and (v - med) > 0.5
+    ]
+    if not outliers:
+        return [
+            f"- **Freight Outlier Check**: **PASS** — `{len(fr_by_bid)}` non-zero freight quotes within `2×` peer median (`Rs.{_fmt_rate(med)}`/unit)"
+        ]
+    out_items = [f"`{nm}` (`{bid}`): `Rs.{_fmt_rate(v)}` (`{v / med:.1f}×` median)" for bid, nm, v in outliers[:6]]
+    return [
+        f"- **Freight Outlier Check**: **⚠️ {len(outliers)} OUTLIER(S)** vs. peer median `Rs.{_fmt_rate(med)}`/unit (`{len(fr_by_bid)}` non-zero quotes): "
+        + ", ".join(out_items)
+    ]
 
 
 def _check_fin_tab_arithmetic(fin_text: str) -> str | None:
