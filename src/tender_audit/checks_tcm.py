@@ -1562,8 +1562,8 @@ def _check_tcm_section8_draft_po(root: Path, tc_text: str, nit_text: str, fin_te
         issues.append("Governance: GST anti-profiteering / ITC pass-through clause not cited in Section 8.0")
     is_mp_camc = bool(re.search(r"AMC\s+Rate\s+Year\s*1|CAMC|Concomitant\s+accessories", f"{fin_text or ''}\n{sec8}", re.I))
     if is_mp_camc:
-        if not re.search(r"5\s*%\s*Warranty\s+Bank\s+Guarantee", sec8, re.I):
-            issues.append("M&P: 5% Warranty Bank Guarantee not cited in Section 8.0")
+        if not re.search(r"(?:5|10)\s*%\s*Warranty\s+Bank\s+Guarantee", sec8, re.I):
+            issues.append("M&P: 5%/10% Warranty Bank Guarantee not cited in Section 8.0")
         if not re.search(r"Proving\s+Test\s+Certificate|Annexure\s*[- ]?L", sec8, re.I):
             issues.append("M&P: Proving Test Certificate (Annexure L) not cited in Section 8.0")
 
@@ -2142,6 +2142,158 @@ def _check_plan_head_and_dop(nit_text: str, eo_text: str, fin_text: str, tc_text
     if m_dop:
         parts.append(f"Acceptance/DoP=`{m_dop.group(1).upper()}`")
     return [f"- **Fund Allocation & DoP Check**: **ℹ️ INFO** — {'; '.join(parts)}"]
+
+
+def _check_stqc_and_cybersec(nit_text: str, tech_md: str, tc_text: str) -> list[str]:
+    """Profile-gated STQC / Cyber-Security check for VSS / MNVR / SCADA tenders."""
+    blob = f"{_clean_nit_text(nit_text) if nit_text else ''}\n{tech_md or ''}\n{tc_text or ''}"
+    if not re.search(r"\b(?:STQC|MNVR|cyber\s*security|VAPT|CERT-?In|TI/SPC/RCC/SCADA)\b", blob, re.I):
+        return []
+    hits = sorted(set(re.findall(r"\b(?:STQC|MNVR|cyber\s*security|VAPT|CERT-?In)\b", blob, re.I)))
+    has_missing = bool(
+        re.search(r"(?:STQC|cyber\s*security|VAPT)[^\n.]{0,100}?(?:not\s+submitted|not\s+enclosed|not\s+valid|expired|missing|failed|discharge)", blob, re.I)
+    )
+    if has_missing:
+        return [
+            f"- **STQC / Cyber-Security Certification Check** ({', '.join(hits[:4])}): **⚠️ REVIEW** — Potential missing/expired certification or discharge linked to STQC/cyber-security requirement"
+        ]
+    return [
+        f"- **STQC / Cyber-Security Certification Check** ({', '.join(hits[:4])}): **ℹ️ INFO** — Verify valid STQC / cyber-security / VAPT certificates for all considered OEMs"
+    ]
+
+
+def _check_offer_withdrawal_and_counteroffer(tc_text: str) -> list[str]:
+    """Flag bidder offer withdrawals, back-outs, or declined counter-offers (EMD/BSD forfeiture review)."""
+    if not tc_text:
+        return []
+    pat = re.compile(
+        r"([^.\n]{0,70}\b(?:withdrawn\s+(?:its?|their)\s+offer|withdrew\s+(?:its?|their)\s+offer|"
+        r"backed\s+out|counter[- ]?offer\s+(?:rejected|not\s+accepted|declined|refused|lapsed)|"
+        r"forfeit\w*\s+(?:of\s+)?EMD)\b[^.\n]{0,100})",
+        re.I,
+    )
+    hits: list[str] = []
+    seen: set[str] = set()
+    for m in pat.finditer(tc_text):
+        s = re.sub(r"\s+", " ", m.group(1)).strip()
+        # Exclude generic penalty warnings like "shall lead to forfeiture of the EMD"
+        if re.search(r"shall\s+lead\s+to|liable\s+(?:for|to)|in\s+case\s+of", s, re.I):
+            continue
+        k = s[:55].lower()
+        if k in seen:
+            continue
+        seen.add(k)
+        hits.append(f"`{s[:155]}`")
+    if not hits:
+        return []
+    out = [f"- **Offer Withdrawal / Counter-Offer Decline Alert**: **⚠️ {len(hits)} HIT(S) — Verify EMD forfeiture / 6-month BSD debarment**"]
+    for h in hits[:6]:
+        out.append(f"  - {h}")
+    return out
+
+
+def _check_field_failure_and_representations(tc_text: str) -> list[str]:
+    """Flag non-boilerplate reliability/field-failure notes and bidder representation/grievance letters."""
+    if not tc_text:
+        return []
+    out: list[str] = []
+    # 1. Reliability / higher failure rate
+    fail_hits: list[str] = []
+    seen_f: set[str] = set()
+    for m in re.finditer(
+        r"([^.\n]{0,60}\b(?:higher\s+failure\s+rate|reliability\s+issue|excessive\s+failure|failure\s+rate\s+of)\b[^.\n]{0,110})",
+        tc_text,
+        re.I,
+    ):
+        s = re.sub(r"\s+", " ", m.group(1)).strip()
+        k = s[:50].lower()
+        if k not in seen_f:
+            seen_f.add(k)
+            fail_hits.append(f"`{s[:155]}`")
+    if fail_hits:
+        out.append(f"- **Reliability / Field-Failure History Alert**: **⚠️ {len(fail_hits)} HIT(S) — Review vendor technical suitability**")
+        for h in fail_hits[:4]:
+            out.append(f"  - {h}")
+
+    # 2. Bidder representation / grievance / protest letters (exclude "false representation" & "MSE complaint")
+    rep_hits: list[str] = []
+    seen_r: set[str] = set()
+    for m in re.finditer(
+        r"([^.\n]{0,60}\b(?:written\s+representation|representation\s+(?:letter|dated|dt\.?)|vigilance\s+(?:complaint|case)|grievance\s+letter)\b[^.\n]{0,110})",
+        tc_text,
+        re.I,
+    ):
+        s = re.sub(r"\s+", " ", m.group(1)).strip()
+        if re.search(r"false\s+representation|misleading\s+or\s+false", s, re.I):
+            continue
+        k = s[:50].lower()
+        if k not in seen_r:
+            seen_r.add(k)
+            rep_hits.append(f"`{s[:155]}`")
+    if rep_hits:
+        out.append(f"- **Bidder Representation / Vigilance Tracking**: **ℹ️ INFO** (`{len(rep_hits)}` letter(s)/reference(s) — verify disposal before finalisation)")
+        for h in rep_hits[:4]:
+            out.append(f"  - {h}")
+    return out
+
+
+def _check_fall_clause_consistency(nit_text: str, tc_text: str) -> list[str]:
+    """Compare Railway Standard Fall Clause applicability between NIT and TCM."""
+    if not nit_text or not tc_text:
+        return []
+    plain_nit = _clean_nit_text(nit_text).replace("**", "")
+
+    def _fc_state(txt: str) -> str:
+        has_na = bool(re.search(r"fall\s+clause\s+(?:is\s+)?not\s+applicable|deleted\s+from\s+IRS", txt, re.I))
+        has_app = bool(re.search(r"fall\s+clause\s+(?:shall\s+be|is)\s+applicable", txt, re.I))
+        if has_app and not has_na:
+            return "Applicable"
+        if has_na and not has_app:
+            return "Not Applicable"
+        if has_app and has_na:
+            return "Conflicting"
+        return ""
+
+    nit_fc = _fc_state(plain_nit)
+    tc_fc = _fc_state(tc_text)
+    if tc_fc == "Conflicting":
+        return ["- **Fall Clause Consistency**: **⚠️ CONFLICT** — TCM contains both `applicable` and `not applicable` Fall Clause statements"]
+    if nit_fc and tc_fc and nit_fc != tc_fc:
+        return [f"- **Fall Clause Consistency**: **⚠️ MISMATCH** — NIT=`{nit_fc}` vs. TCM=`{tc_fc}`"]
+    return []
+
+
+def _check_partial_retender_balance(tc_text: str, fin_text: str) -> list[str]:
+    """Check 'balance quantity of X Nos ... retender' math against awarded qty and NPQ."""
+    if not tc_text:
+        return []
+    m_ret = re.search(
+        r"balance\s+quantity\s+of\s+([\d,]+)\s*Nos?\.?\s*[^.\n]{0,60}?\b(?:retender|re[- ]?tender|fresh\s+tender)",
+        tc_text,
+        re.I,
+    )
+    if not m_ret:
+        return []
+    ret_qty = _parse_num(m_ret.group(1))
+    sec7_idx = _find_sec7_idx(tc_text)
+    m_fin_q = re.search(r"\|\s*[0-9A-Z]+\s*/\s*[YN]\s*\|\s*([\d,]+(?:\.\d+)?)", fin_text or "")
+    npq = _parse_num(m_fin_q.group(1)) if m_fin_q else 0.0
+    awarded = 0.0
+    if sec7_idx >= 0:
+        for _, q_s in re.findall(
+            r"\[BidId\s*:\s*(\d+)\]\s*(?:\t|\|)\s*L\d+\s*(?:\t|\|)\s*(?!Passover)[^\t|\n]+\s*(?:\t|\|)\s*([\d,.]+)",
+            tc_text[sec7_idx:],
+            re.I,
+        ):
+            awarded += _parse_num(q_s)
+    if npq > 0 and awarded > 0:
+        calc_tot = awarded + ret_qty
+        ok = abs(calc_tot - npq) < 1.0
+        sts = "**MATCH**" if ok else f"**⚠️ MISMATCH** (NPQ `{npq:,.0f}`)"
+        return [
+            f"- **Partial Retender Balance Math**: Awarded `{awarded:,.0f}` + Retender `{ret_qty:,.0f}` = `{calc_tot:,.0f}` nos. — {sts}"
+        ]
+    return [f"- **Partial Retender Notice**: **ℹ️ INFO** — TCM proposes retendering balance quantity of `{ret_qty:,.0f}` nos."]
 
 
 def _check_tcm_split_ratio_math(tc_text: str, fin_text: str) -> list[str]:

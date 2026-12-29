@@ -588,3 +588,43 @@ def test_wave3_all_bidder_din_service_epc_and_dop(tmp_path: Path) -> None:
         checks_tcm._check_plan_head_and_dop("", "PH-42 sanctioned detailed estimate", "", "Competency: PCMM")
     )
     assert "42" in dop_out and "PCMM" in dop_out
+
+
+def test_wave4_stqc_withdrawal_failure_fall_clause_and_retender() -> None:
+    assert checks_tcm._check_stqc_and_cybersec("HVN Liner NIT", "", "") == []
+    stqc_out = "\n".join(
+        checks_tcm._check_stqc_and_cybersec("SCADA TI/SPC/RCC/SCADA/0130 STQC mandatory", "", "STQC not submitted; discharge")
+    )
+    assert "STQC / Cyber-Security" in stqc_out and "REVIEW" in stqc_out
+
+    # Withdrawal ignores generic penalty boilerplate & deviation withdrawals, catches real offer withdrawal
+    wd_bp = "Failure shall lead to forfeiture of EMD. Firm withdrew the deviation."
+    assert checks_tcm._check_offer_withdrawal_and_counteroffer(wd_bp) == []
+    wd_real = "M/s ABC: Firm has withdrawn its offer vide their letter dated 28.10.2026."
+    assert "Offer Withdrawal" in "\n".join(checks_tcm._check_offer_withdrawal_and_counteroffer(wd_real))
+
+    ff_out = "\n".join(
+        checks_tcm._check_field_failure_and_representations(
+            "In view of the higher failure rate, RB held a meeting. "
+            "The firm has also written representation letter dt 18/05/2026."
+        )
+    )
+    assert "Reliability / Field-Failure" in ff_out
+    assert "Bidder Representation / Vigilance Tracking" in ff_out
+
+    fc_out = "\n".join(
+        checks_tcm._check_fall_clause_consistency(
+            "Railway Standard Fall Clause shall be applicable.",
+            "Fall clause is not applicable as it is deleted from IRS conditions.",
+        )
+    )
+    assert "MISMATCH" in fc_out
+
+    ret_out = "\n".join(
+        checks_tcm._check_partial_retender_balance(
+            "7.0 Recommendations\nFIRM [BidId : 11111111]\tL1\tOrder\t700000.00\n"
+            "balance quantity of 26,00,000 Nos was decided for retender.",
+            "| 6001 / Y | 3300000 |",
+        )
+    )
+    assert "Partial Retender Balance Math" in ret_out and "**MATCH**" in ret_out

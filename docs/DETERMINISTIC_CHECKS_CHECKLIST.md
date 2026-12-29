@@ -82,4 +82,23 @@ Derived from mining **30 representative Tender Committee Minutes** in `/home/fac
 
 ## Pending OCR Note
 
-- `Technical Minutes/Compliance-of-TDS-25.02.2026.pdf` is image-only (2 chars native text) and has not yet been mined for TDS-specific checks (`194C`/`194Q`, `206AA`/`206AB`, GST TDS).
+- The following files in Box have `< 50` chars native text (image-only / rasterized PDFs):
+  - `Technical Minutes/Compliance-of-TDS-25.02.2026.pdf` (3p, 2 chars)
+  - `Final Minutes/11255003ABC.pdf` (26p, 25 chars)
+  - `Final Minutes/11255003ABC-Supp1.pdf` (10p, 9 chars)
+  - `Final Minutes/26255010 2 x 130 KVA Static Convertor-SIV.pdf` (14p, 13 chars)
+  - `Final Minutes/44250247.pdf` (47p, 46 chars)
+  - `Final Minutes/44250247 YOKE FOR UPGRADED HIGH TENSILE CBC.pdf` (47p, 46 chars)
+  - `Final Minutes/44255009-CASNUB Bogie BOXNHL Wagon- 2nd Nego Final.pdf` (22p, 21 chars)
+  - `Nego TCM/03255611.pdf` (11p, 10 chars)
+  - `Nego TCM/26255010.pdf` (21p, 20 chars)
+
+## Wave 4 — Full 101-PDF Corpus Additions
+
+- [x] **5%/10% Warranty Bank Guarantee Tolerance** (`16255014A`, `16265006`, `26255014` vs `16265019`)
+- [x] **STQC / Cyber-Security Certification Check** (`82255579-SCADA`, `04255005`, `21255004A`, `26255029` VSS)
+- [x] **Offer Withdrawal / Counter-Offer Decline & EMD Forfeiture Alert** (`03267017`)
+- [x] **Reliability / Field-Failure History Alert** (`26255014-IGBT`, `26255020 Main Compressor`)
+- [x] **Bidder Representation / Vigilance Letter Tracking** (`03267006-CGRSP`)
+- [x] **Railway Standard Fall Clause Consistency (NIT vs. TCM)** (`03255601A`, `11250455A`)
+- [x] **Partial Retender Balance Quantity Reconciliation** (`03267004 MKV ERC`)
