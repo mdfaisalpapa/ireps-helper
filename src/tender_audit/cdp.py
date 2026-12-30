@@ -1072,12 +1072,25 @@ def _capture_eoffice_tab_impl(
         ) -> None:
             if dest.exists() and dest.stat().st_size > 0:
                 return
-            pdf_btn = test_frame.locator('a[title="Generate/View PDF"]')
-            if pdf_btn.count() == 0:
+            pdf_btns = test_frame.locator('a[title="Generate/View PDF"]')
+            if pdf_btns.count() == 0:
                 _log_eoffice_warn(
                     f"[{datetime.now().strftime('%H:%M:%S')}] [warn] eOffice '{label}' PDF button ('Generate/View PDF') not found."
                 )
                 return
+
+            # Some eOffice views render a dead placeholder a[title="Generate/View PDF"] with empty onclick before the real Wicket AJAX button
+            pdf_btn = None
+            for bi in range(pdf_btns.count()):
+                cand = pdf_btns.nth(bi)
+                if not cand.is_visible():
+                    continue
+                oc = cand.get_attribute("onclick") or ""
+                if "wicketajax" in oc.lower() or oc.strip():
+                    pdf_btn = cand
+                    break
+            if pdf_btn is None:
+                pdf_btn = pdf_btns.last
 
             last_exc: Exception | None = None
             for attempt in range(1, max_attempts + 1):
@@ -1088,7 +1101,7 @@ def _capture_eoffice_tab_impl(
                         f"[{ts}] Downloading eOffice '{label}' PDF -> {dest.name} (attempt {attempt}/{max_attempts})...",
                         flush=True,
                     )
-                    pdf_btn.first.click(timeout=15000)
+                    pdf_btn.click(timeout=15000)
                     modal = test_frame.locator(".wicket-modal").first
                     modal.wait_for(state="visible", timeout=15000)
 
@@ -1135,9 +1148,18 @@ def _capture_eoffice_tab_impl(
                         )
                         page.wait_for_timeout(1500)
 
-            _log_eoffice_warn(
-                f"[{datetime.now().strftime('%H:%M:%S')}] [warn] Could not auto-download eOffice {label} PDF after {max_attempts} attempt(s): {last_exc}"
-            )
+            err_str = str(last_exc or "")
+            if ".wicket-modal" in err_str:
+                _log_eoffice_warn(
+                    f"[{datetime.now().strftime('%H:%M:%S')}] [warn] eOffice '{label}' PDF dialog did not open "
+                    f"(likely stale eOffice/Wicket modal state after an earlier download). "
+                    f"Refresh or reopen the eOffice tab in Chrome and re-run Step 2 "
+                    f"(or save manually as {dest.name})."
+                )
+            else:
+                _log_eoffice_warn(
+                    f"[{datetime.now().strftime('%H:%M:%S')}] [warn] Could not auto-download eOffice {label} PDF after {max_attempts} attempt(s): {last_exc}"
+                )
 
         _download_eoffice_modal_pdf(target_dir / "eoffice_notings.pdf", ("noting", "note"), "1", "Notings", download_timeout_ms=300_000)
         _download_eoffice_modal_pdf(target_dir / "eoffice_correspondence.pdf", ("correspondence", "file"), "2", "Correspondence", download_timeout_ms=900_000)

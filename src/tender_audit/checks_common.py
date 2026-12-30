@@ -162,9 +162,18 @@ def _firm_name_matches(bidder_name: str, target_text: str, is_short_name: bool =
     if "-" in bidder_name:
         prefix, suffix = bidder_name.rsplit("-", 1)
         suf_toks = _core_firm_tokens(suffix)
+        raw_suf_toks = re.findall(r"[A-Za-z0-9]+", suffix)
         pref_bt = _core_firm_tokens(prefix)
-        # Only strip trailing single-word city/branch suffix (never truncate HI-TECH -> HI)
-        if len(suf_toks) == 1 and suf_toks[0].isalpha() and len("".join(pref_bt)) >= 4 and pref_bt != full_bt:
+        _suf_is_single_city = len(suf_toks) == 1 and suf_toks[0].isalpha()
+        _suf_is_multi_city = (
+            len(suf_toks) in (2, 3)
+            and len(raw_suf_toks) in (2, 3)
+            and all(t.isalpha() for t in raw_suf_toks)
+            and len(pref_bt) >= 2
+            and not any(t.upper() in _FIRM_STOP_WORDS for t in raw_suf_toks)
+        )
+        # Strip trailing 1-, 2-, or 3-word city/district suffix (never truncate HI-TECH -> HI)
+        if (_suf_is_single_city or _suf_is_multi_city) and len("".join(pref_bt)) >= 4 and pref_bt != full_bt:
             candidates.append(pref_bt)
     if not candidates:
         return False
@@ -195,6 +204,44 @@ def _firm_name_matches(bidder_name: str, target_text: str, is_short_name: bool =
         if any(difflib.SequenceMatcher(None, bt_str, " ".join(lt)).ratio() >= 0.78 for lt in target_lines):
             return True
     return False
+
+
+def _make_matches_firm_initials(firm_name: str, make: str) -> bool:
+    """Match an abbreviated Make/Brand (e.g. KEC, VITPL, ATL, Rahee) to the bidder's own firm name."""
+    mk_clean = re.sub(r"[^A-Za-z0-9]", "", make or "").upper()
+    if len(mk_clean) < 2 or not mk_clean.isalpha():
+        return False
+    base = re.sub(r"^\s*M\s*/?\s*S\.?\s+", "", (firm_name or "").strip(), flags=re.I)
+    if "-" in base:
+        prefix, suffix = base.rsplit("-", 1)
+        suf_toks = _core_firm_tokens(suffix)
+        raw_suf_toks = re.findall(r"[A-Za-z0-9]+", suffix)
+        pref_bt = _core_firm_tokens(prefix)
+        _suf_single = len(suf_toks) == 1 and suf_toks[0].isalpha()
+        _suf_multi = (
+            len(suf_toks) in (2, 3)
+            and len(raw_suf_toks) in (2, 3)
+            and all(t.isalpha() for t in raw_suf_toks)
+            and len(pref_bt) >= 2
+            and not any(t.upper() in _FIRM_STOP_WORDS for t in raw_suf_toks)
+        )
+        if (_suf_single or _suf_multi) and len("".join(pref_bt)) >= 4:
+            base = prefix
+    words = [w.upper() for w in re.findall(r"[A-Za-z0-9]+", base) if w]
+    if not words:
+        return False
+    corp_drop = {"PRIVATE", "PVT", "LIMITED", "LTD", "LLP", "AND", "M", "S", "MS"}
+    pvt_drop = {"PRIVATE", "PVT", "AND", "M", "S", "MS"}
+    acronyms = {
+        "".join(w[0] for w in words),
+        "".join(w[0] for w in words if w not in pvt_drop),
+        "".join(w[0] for w in words if w not in corp_drop),
+        "".join(w[0] for w in words if w not in _FIRM_STOP_WORDS),
+    }
+    if mk_clean in acronyms:
+        return True
+    first_core = next((w for w in words if w not in _FIRM_STOP_WORDS), "")
+    return bool(first_core and len(mk_clean) >= 3 and mk_clean == first_core)
 
 
 def _find_eoffice_correspondence_pdf(root: Path) -> Path | None:
@@ -937,7 +984,13 @@ def _evaluate_special_eligibility(
                 not remark_declares_oem
                 and any(
                     not re.search(r"\b(?:oem|self|own|manufacturer)\b", mk, re.I)
-                    and not (firm_base and _firm_name_matches(firm_base, mk, is_short_name=True))
+                    and not (
+                        firm_base
+                        and (
+                            _firm_name_matches(firm_base, mk, is_short_name=True)
+                            or _make_matches_firm_initials(firm_base, mk)
+                        )
+                    )
                     for mk in makes
                 )
             )
@@ -961,11 +1014,13 @@ def _evaluate_special_eligibility(
                 on_progress(f"Scanning OEM auth docs for {firm} ({len(pdfs)} PDFs)...")
             alt_caches = (root / "_extracted_bidder",)
             for p in pdfs:
+                if re.search(r"form[\s_-]*cra|cra[\s_-]*2|aoc[\s_-]*4|mgt[\s_-]*7|balance[\s_-]*sheet|\bitr\b|gst", p.name, re.I):
+                    continue
                 txt = _extract_pdf_cached(p, cache_dir, bid_id, alt_cache_dirs=alt_caches, on_progress=on_progress)
                 low = txt.lower()
                 has_auth = bool(
                     re.search(
-                        r"authori[sz]ed\s+(?:dealer|distributor|agent|stockist|representative)|oem\s+authori[sz]ation|manufacturer'?s?\s+authori[sz]ation|dealership\s+certificate|authori[sz]ation\s+letter",
+                        r"authori[sz]ed\s+(?:dealer|distributor|agent|stockist)|oem\s+authori[sz]ation|manufacturer'?s?\s+authori[sz]ation|dealership\s+certificate|authori[sz]ation\s+letter",
                         low,
                     )
                 )

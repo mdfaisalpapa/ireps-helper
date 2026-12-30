@@ -919,7 +919,7 @@ def _check_emd_and_bid_securing_declaration(
     for bid_id, nm in sorted(decl_bids.items()):
         if bid_id in paid_bid_ids:
             continue
-        if uvam_status.get(bid_id) in ("Approved",):
+        if uvam_status.get(bid_id) in ("Approved", "Developmental"):
             continue
         if bid_id not in mse_bids:
             unverified_exempt.append(f"`{nm} [{bid_id}]` (not MSE and UVAM=`{uvam_status.get(bid_id, '?')}`)")
@@ -2346,8 +2346,16 @@ def _check_supplier_class_and_local_content(
             pct = lc_pct_map.get(firm)
             m_bid = re.search(r"\[(\d+)\]", firm)
             bid_id = m_bid.group(1) if m_bid else ""
-            pdf_pct_raw = str(docs_map.get(bid_id, {}).get("lc_pct", ""))
+            dinfo = docs_map.get(bid_id, {})
+            pdf_pct_raw = str(dinfo.get("lc_pct", ""))
             pdf_pct = _parse_lc_pct(pdf_pct_raw)
+            lc_pdf_raw = str(dinfo.get("lc_src_pdf", ""))
+            lc_doc_link = ""
+            if lc_pdf_raw and bid_id:
+                lc_doc_name = Path(lc_pdf_raw).name
+                lc_doc_link = f"bidder_docs/{bid_id}/{lc_doc_name}" if (root / "bidder_docs" / bid_id / lc_doc_name).is_file() else ""
+            if not lc_doc_link and str(dinfo.get("udin_url", "")).startswith(("http://", "https://")):
+                lc_doc_link = str(dinfo.get("udin_url", ""))
 
             if mii_restricted and comp.lower() not in ("yes", "y", "?"):
                 deviations.append(f"`{firm}` (Class-I declaration Complied=`{comp}`)")
@@ -2363,12 +2371,14 @@ def _check_supplier_class_and_local_content(
                 short_nm = firm.split("[")[0].strip()[:22]
                 pct_s = f"{pct:g}"
                 if pdf_pct is not None and abs(pdf_pct - pct) > 0.01:
+                    scan_lbl = f"[verify scan]({lc_doc_link})" if lc_doc_link else "verify scan"
                     lc_summary.append(f"{short_nm}={pct_s}% (IREPS) / {pdf_pct:g}% (PDF OCR ⚠️)")
-                    pdf_mismatches.append(f"`{firm}` (IREPS=`{pct_s}%` vs. PDF OCR=`{pdf_pct:g}%` — verify scan)")
+                    pdf_mismatches.append(f"`{firm}` (IREPS=`{pct_s}%` vs. PDF OCR=`{pdf_pct:g}%` — {scan_lbl})")
                 else:
                     lc_summary.append(f"{short_nm}={pct_s}% ({cls_label})")
                 if mii_restricted and pct < lct_threshold:
-                    deviations.append(f"`{firm}` declared `{pct_s}%` (`{cls_label}` < `{lct_threshold}%` Class-I threshold)")
+                    doc_sfx = f" ([LC doc]({lc_doc_link}))" if lc_doc_link else ""
+                    deviations.append(f"`{firm}` declared `{pct_s}%` (`{cls_label}` < `{lct_threshold}%` Class-I threshold){doc_sfx}")
 
         if deviations:
             out.append(

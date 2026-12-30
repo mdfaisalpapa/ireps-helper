@@ -98,6 +98,7 @@ from tender_audit.checks_eoffice import (
 )
 
 from tender_audit.checks_tcm import (
+    _build_tentative_mse_allocation_plan,
     _check_camc_npv_math,
     _check_drg_spec_consistency,
     _check_eoffice_performance_vs_eligibility,
@@ -117,7 +118,10 @@ from tender_audit.checks_tcm import (
     _check_sr_tender_condition_rules,
     _check_stqc_and_cybersec,
     _check_tcm_accuracy_vs_sources,
+    _check_conditional_offportal_rate_offers,
     _check_tcm_annexure_completeness,
+    _check_tcm_executed_qty_math,
+    _check_tcm_place_of_inspection,
     _check_tcm_bid_capacity,
     _check_tcm_clarification_responses,
     _check_tcm_header_and_quantities,
@@ -200,6 +204,7 @@ __all__ = [
     "_extract_complete_eoffice_highlights",
     "_hidden_eoffice_notings_digest",
     "_notings_qty_fallback",
+    "_build_tentative_mse_allocation_plan",
     "_check_camc_npv_math",
     "_check_drg_spec_consistency",
     "_check_eoffice_performance_vs_eligibility",
@@ -601,6 +606,174 @@ def _build_eligibility_subcriteria_section(
     return lines
 
 
+def _pipe_dump_to_html(md_text: str, title: str = "") -> str:
+    """Render IREPS pipe-delimited text dumps (no GFM separators) into clean variable-column HTML tables."""
+    import html as _html
+
+    lines = md_text.splitlines()
+    out: list[str] = []
+    tbl_rows: list[list[str]] = []
+
+    def _flush_table() -> None:
+        if not tbl_rows:
+            return
+        max_cols = max(len(r) for r in tbl_rows)
+        out.append("<table><tbody>")
+        for r in tbl_rows:
+            if len(r) == 1:
+                out.append(f'<tr><th colspan="{max_cols}">{_html.escape(r[0])}</th></tr>')
+            else:
+                tds = "".join(f"<td>{_html.escape(c)}</td>" for c in r)
+                if len(r) < max_cols:
+                    tds += f'<td colspan="{max_cols - len(r)}"></td>'
+                out.append(f"<tr>{tds}</tr>")
+        out.append("</tbody></table>")
+        tbl_rows.clear()
+
+    for ln in lines:
+        s = ln.strip()
+        if s.startswith("|"):
+            cells = [c.strip() for c in s.strip("|").split("|")]
+            cells = [c for c in cells if c]
+            if cells:
+                tbl_rows.append(cells)
+        else:
+            _flush_table()
+            if not s:
+                continue
+            if s.startswith("# "):
+                out.append(f"<h1>{_html.escape(s[2:].strip())}</h1>")
+            elif s.startswith("## "):
+                out.append(f"<h2>{_html.escape(s[3:].strip())}</h2>")
+            elif s.startswith("Source: http"):
+                url = s[len("Source:") :].strip()
+                esc_url = _html.escape(url, quote=True)
+                out.append(f'<p>Source: <a href="{esc_url}" target="_blank" rel="noopener noreferrer">{_html.escape(url)}</a></p>')
+            else:
+                out.append(f"<p>{_html.escape(s)}</p>")
+    _flush_table()
+
+    body = "\n".join(out)
+    esc_title = _html.escape(title)
+    return (
+        "<!-- pipe_table_v1 -->\n"
+        "<!doctype html>\n<html lang=\"en\">\n<head>\n"
+        '  <meta charset="utf-8">\n'
+        '  <meta name="viewport" content="width=device-width, initial-scale=1">\n'
+        f"  <title>{esc_title}</title>\n"
+        "  <style>\n"
+        "    body { font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; line-height: 1.45; max-width: 1200px; margin: 1.5rem auto; padding: 0 1.25rem; color: #1f2937; }\n"
+        "    h1, h2 { color: #111827; border-bottom: 1px solid #d1d5db; padding-bottom: 0.3rem; }\n"
+        "    table { border-collapse: collapse; width: 100%; margin: 0.9rem 0; font-size: 0.88rem; }\n"
+        "    th, td { border: 1px solid #d1d5db; padding: 0.4rem 0.55rem; text-align: left; vertical-align: top; }\n"
+        "    th { background: #eff6ff; color: #1e3a8a; font-weight: 600; }\n"
+        "    tr:nth-child(even) td { background: #f9fafb; }\n"
+        "    a { color: #1d4ed8; }\n"
+        "    p { margin: 0.5rem 0; font-size: 0.9rem; }\n"
+        "  </style>\n</head>\n<body>\n"
+        f"{body}\n</body>\n</html>\n"
+    )
+
+
+def _ensure_rendered_html(md_path: Path, title: str = "") -> Path:
+    """Render a markdown file to a sibling human-readable HTML file if missing or stale."""
+    html_path = md_path.with_suffix(".html")
+    if html_path.is_file() and html_path.stat().st_mtime_ns >= md_path.stat().st_mtime_ns:
+        if not md_path.name.endswith("_offer.md") or "<!-- pipe_table_v1 -->" in html_path.read_text(encoding="utf-8", errors="ignore")[:100]:
+            return html_path
+    md_text = md_path.read_text(encoding="utf-8", errors="replace")
+    eff_title = title or md_path.stem.replace("_", " ")
+    pipe_lines = sum(1 for ln in md_text.splitlines() if ln.strip().startswith("|"))
+    has_gfm_sep = bool(re.search(r"^\s*\|[\s:|-]*-{3,}[\s:|-]*\|", md_text, re.M))
+    if pipe_lines >= 5 and not has_gfm_sep:
+        html_text = _pipe_dump_to_html(md_text, title=eff_title)
+    else:
+        from .auditor import render_markdown_html
+
+        html_text = render_markdown_html(md_text, title=eff_title)
+    _atomic_write_text(html_path, html_text)
+    return html_path
+
+
+def _auto_link_review_docs(md_text: str, root: Path) -> str:
+    """Turn bare bidder offer views, bidder PDF names, and BidIds on warning/review lines into clickable HTML/PDF links."""
+    offers_dir = root / "bidder_offers"
+    offer_ids: set[str] = set()
+    if offers_dir.is_dir():
+        for p in offers_dir.glob("*_offer.md"):
+            bid = p.name.split("_", 1)[0]
+            if bid.isdigit():
+                offer_ids.add(bid)
+
+    bid_pdfs: dict[str, str] = {}
+    bdir = root / "bidder_docs"
+    if bdir.is_dir():
+        for sub in sorted(bdir.iterdir()):
+            if not sub.is_dir() or not sub.name.isdigit():
+                continue
+            for pdf in sorted(sub.glob("*.pdf")):
+                bid_pdfs.setdefault(pdf.name, f"bidder_docs/{sub.name}/{pdf.name}")
+
+    _link_split_re = re.compile(r"(\[[^\]]+\]\([^)]+\))")
+    _offer_re = re.compile(r"`?(\d{6,10}_offer\.md)`?")
+    _pdf_re = re.compile(r"`?([A-Za-z0-9._()+-]+\.pdf)`?")
+    _bid_re = re.compile(r"(`)(\d{6,10})(`)|(\[)(\d{6,10})(\])|(\()(\d{6,10})(\))")
+    _code_wrap_link_re = re.compile(r"`([^`\n]*\[[^\]]+\]\([^)]+\)[^`\n]*)`")
+    _warn_re = re.compile(r"⚠️|REVIEW|DEVIATION|INVALID|Missing|mismatch|expired|offer\.md", re.I)
+
+    def _offer_href(bid_id: str) -> str:
+        md_p = offers_dir / f"{bid_id}_offer.md"
+        if md_p.is_file():
+            _ensure_rendered_html(md_p, title=f"Bid Offer {bid_id}")
+            return f"bidder_offers/{bid_id}_offer.html"
+        return f"bidder_offers/{bid_id}_offer.md"
+
+    def _link_chunk(chunk: str) -> str:
+        chunk = _offer_re.sub(
+            lambda m: f"[{m.group(1)}]({_offer_href(m.group(1).split('_', 1)[0])})"
+            if m.group(1).split("_", 1)[0] in offer_ids
+            else m.group(0),
+            chunk,
+        )
+        chunk = _pdf_re.sub(
+            lambda m: f"[{m.group(1)}]({bid_pdfs[m.group(1)]})" if m.group(1) in bid_pdfs else m.group(0),
+            chunk,
+        )
+
+        def _repl_bid(m: re.Match[str]) -> str:
+            if m.group(2) and m.group(2) in offer_ids:
+                return f"[`{m.group(2)}`]({_offer_href(m.group(2))})"
+            if m.group(5) and m.group(5) in offer_ids:
+                return f"[[{m.group(5)}]({_offer_href(m.group(5))})]"
+            if m.group(8) and m.group(8) in offer_ids:
+                return f"([{m.group(8)}]({_offer_href(m.group(8))}))"
+            return m.group(0)
+
+        return _bid_re.sub(_repl_bid, chunk)
+
+    # Also upgrade already-linked local .md targets (bidder_offers/*_offer.md, 01_TC_Minutes_Page.md, eoffice_file_text.md) to HTML
+    def _upgrade_md_link(m: re.Match[str]) -> str:
+        label, target = m.group(1), m.group(2)
+        if target.startswith(("http://", "https://", "file://", "#")) or not target.endswith(".md"):
+            return m.group(0)
+        src_md = root / target
+        if not src_md.is_file():
+            return m.group(0)
+        html_p = _ensure_rendered_html(src_md)
+        return f"[{label}]({html_p.relative_to(root).as_posix()})"
+
+    out_lines: list[str] = []
+    for ln in md_text.splitlines():
+        if not ln.startswith("| L") and _warn_re.search(ln) and (offer_ids or bid_pdfs):
+            parts = _link_split_re.split(ln)
+            for i in range(0, len(parts), 2):
+                parts[i] = _link_chunk(parts[i])
+            ln = _code_wrap_link_re.sub(r"\1", "".join(parts))
+        ln = re.sub(r"\[([^\]]+)\]\(([^)]+\.md)\)", _upgrade_md_link, ln)
+        out_lines.append(ln)
+    return "\n".join(out_lines)
+
+
 def build_verified_facts(root: Path, on_progress: Callable[[str], None] | None = None) -> Path:
     """Run Source-First deterministic Python checks (IREPS + eOffice) and cross-verify TCM."""
     resolved = Path(root).expanduser().resolve()
@@ -745,7 +918,10 @@ def _build_verified_facts_impl(root: Path, on_progress: Callable[[str], None] | 
         *_check_tcm_split_ratio_math(tc_text, fin_text),
         *_verify_tcm_folio_references(root, tc_text, eo_text),
         *_check_tcm_section8_draft_po(root, tc_text, nit_text, fin_text=fin_text),
+        *_check_conditional_offportal_rate_offers(tc_text),
         *_check_tcm_annexure_completeness(root, tc_text, tech_md, nit_text),
+        *_check_tcm_executed_qty_math(nit_text, tc_text, fin_text),
+        *_check_tcm_place_of_inspection(tc_text),
         *_check_mse_scst_women_benefits(root, nit_text, tech_md, fin_text, tc_text),
         *_check_mse_25pct_share_and_subtargets(root, nit_text, tech_md, fin_text, tc_text),
         *_check_service_and_refurb_rules(nit_text, fin_text, tc_text),
@@ -797,12 +973,14 @@ def _build_verified_facts_impl(root: Path, on_progress: Callable[[str], None] | 
         f"## 5. TCM Cross-Verification vs. NIT & Source Documents ({tcm_hdr_str})",
         *_tabulate_section_lines(sec5_raw, root, header_col="TCM Verification Check", tcm_mode=True),
         "",
+        *_build_tentative_mse_allocation_plan(root, nit_text, tech_md, fin_text, tc_text),
+        "",
         _hidden_eoffice_notings_digest(root) if eoffice_available else "<!-- eoffice_notings_digest: skipped (eOffice unavailable) -->",
         "",
     ]
 
     facts_path = root / "VERIFIED_FACTS.md"
-    facts_text = "\n".join(sections)
+    facts_text = _auto_link_review_docs("\n".join(sections), root)
     _atomic_write_text(facts_path, facts_text)
 
     # Export structured verified_facts.json

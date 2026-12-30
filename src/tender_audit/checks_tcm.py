@@ -105,6 +105,16 @@ def _split_chain_status(tc_text: str, bid_turs: list[tuple[str, float]], rec_by_
         return "**PASS**"
     qtys = [rec_by_bid.get(b, 0.0) for b, _ in chain]
     total = sum(rec_by_bid.values())
+    # If leading bidder(s) received a documented 20% Developmental Order, evaluate Para 5.2.2 on the remaining bulk pair
+    if (
+        len(chain) >= 3
+        and total > 0
+        and qtys[0] <= 0.205 * total
+        and re.search(r"developmental\s+(?:order|quantity)\s+(?:for|of)\s+20\s*%", tc_text, re.I)
+    ):
+        chain = chain[1:]
+        qtys = qtys[1:]
+        total = sum(qtys)
     cut, eligible = next(((k, e) for k, q in enumerate(qtys) if (e := _documented_half_restriction(tc_text, q))), (-1, 0.0))
     if eligible and total > qtys[cut] and eligible <= total:
         # Compare the quantities as they stood before the cut was redistributed to the other firms
@@ -1360,13 +1370,791 @@ def _check_mse_25pct_share_and_subtargets(
     if any(b in women_bids for b in mse_in_band):
         sub_parts.append(f"Women=`{women_qty / tot_rec * 100:.1f}%` (target `3%`)")
     sub_lbl = f"; {', '.join(sub_parts)}" if sub_parts else ""
+    cite_lbl = (
+        " · Ref: [SR Tender Cond. Part B Para 15.2(v)](../_common_docs/SR_Tender_Condition.pdf#page=50)"
+        " (MSE Policy Order 2012, S.O. 5670(E) dt. 09.11.2018; RB `2020/RS(G)/363/1`)"
+    )
     if mse_pct >= 24.9:
         return [
-            f"- **MSE 25% Share (within L1+15%)**: **PASS** — `{mse_qty:,.0f}/{tot_rec:,.0f}` nos. (`{mse_pct:.1f}%`) awarded to MSEs (`{len(mse_in_band)}` MSE(s) within `L1+15%`){sub_lbl}"
+            f"- **MSE 25% Share (within L1+15%)**: **PASS** — `{mse_qty:,.0f}/{tot_rec:,.0f}` nos. (`{mse_pct:.1f}%`) awarded to MSEs (`{len(mse_in_band)}` MSE(s) within `L1+15%`){sub_lbl}{cite_lbl}"
         ]
     return [
-        f"- **MSE 25% Share (within L1+15%)**: **⚠️ REVIEW** — `{mse_qty:,.0f}/{tot_rec:,.0f}` nos. (`{mse_pct:.1f}%`, below `25%`) despite `{len(mse_in_band)}` MSE(s) within `L1+15%`{sub_lbl} — ensure passover/capacity reason is recorded"
+        f"- **MSE 25% Share (within L1+15%)**: **⚠️ REVIEW** — `{mse_qty:,.0f}/{tot_rec:,.0f}` nos. (`{mse_pct:.1f}%`, below `25%`) despite `{len(mse_in_band)}` MSE(s) within `L1+15%`{sub_lbl} — ensure passover/capacity reason is recorded{cite_lbl}"
     ]
+
+
+def _extract_withdrawn_bid_ids(tc_text: str, rank_to_bid: dict[str, str] | None = None) -> set[str]:
+    """Identify BidIds explicitly marked as withdrawn in TC Minutes (with bounded per-bidder slices)."""
+    withdrawn: set[str] = set()
+    if not tc_text:
+        return withdrawn
+    # 1. Match "DISCUSSION OF OFFER FROM M/s. ... / ( L1 )" slices (handles TCMs without BidId in heading)
+    disc_matches = list(re.finditer(r"DISCUSSION\s+OF\s+OFFER\s+FROM[^\n]{2,140}?/\s*\(\s*(L\d+)\s*\)", tc_text, re.I))
+    for i, m in enumerate(disc_matches):
+        rk = m.group(1).upper()
+        start = m.start()
+        end = disc_matches[i + 1].start() if i + 1 < len(disc_matches) else len(tc_text)
+        nxt = re.search(r"\n\s*(?:5\.9\b|SL\.?\s*NO\.?\s*\n\s*FIRM\s+NAME|6\.0\b|7\.0\b|8\.0\b|RECOMMENDATIONS\b)", tc_text[start + 20 : end], re.I)
+        if nxt:
+            end = start + 20 + nxt.start()
+        chunk = tc_text[start:end]
+        if re.search(r"\b(?:has|have)\s+withdrawn\s+(?:their|the|its|his|her)?\s*(?:offer|bid|tender)\b|\boffer\s+(?:has\s+been\s+|is\s+)?withdrawn\b", chunk, re.I):
+            if rank_to_bid and rk in rank_to_bid:
+                withdrawn.add(rank_to_bid[rk])
+            m_b = re.search(r"Bid\s*Id\s*:\s*(\d+)", chunk, re.I)
+            if m_b:
+                withdrawn.add(m_b.group(1))
+    # 2. Match numbered BidId headings
+    m_all = list(re.finditer(r"(\d+)\.\s*([A-Z][^\n]{2,100}?)\s*[\[(]Bid\s*Id\s*:\s*(\d+)[\])]", tc_text, re.I))
+    for i, m in enumerate(m_all):
+        bid_id = m.group(3)
+        start = m.start()
+        end = m_all[i + 1].start() if i + 1 < len(m_all) else len(tc_text)
+        nxt = re.search(r"\n\s*(?:SL\.?\s*NO\.?\s+FIRM\s+NAME|6\.0\b|7\.0\b|8\.0\b|RECOMMENDATIONS\b)", tc_text[start + 20 : end], re.I)
+        if nxt:
+            end = start + 20 + nxt.start()
+        chunk = tc_text[start:end]
+        if re.search(r"\b(?:withdrawn|withdrew)\s+(?:their|the|its|his|her)?\s*(?:offer|bid|tender)\b|\boffer\s+(?:has\s+been\s+|is\s+)?withdrawn\b", chunk, re.I):
+            withdrawn.add(bid_id)
+    # 3. Also check single-line summary rows mentioning withdrawn near a BidId
+    for ln in tc_text.splitlines():
+        if re.search(r"\b(?:offer\s+withdrawn|withdrawn\s+(?:their|the|its)\s+offer|withdrew\s+(?:their|the|its)\s+offer)\b", ln, re.I):
+            for bid_id in re.findall(r"\[?\s*Bid\s*Id\s*:\s*(\d+)\s*\]?|\[(\d{7,9})\]", ln, re.I):
+                b = bid_id[0] or bid_id[1]
+                if b:
+                    withdrawn.add(b)
+    return withdrawn
+
+
+def _build_tentative_mse_allocation_plan(
+    root: Path,
+    nit_text: str,
+    tech_md: str,
+    fin_text: str,
+    tc_text: str,
+) -> list[str]:
+    """Compute a tentative MSE 25% / 4% SC-ST / 3% Women allocation plan and flag differences vs TCM Section 7."""
+    if not tech_md or not fin_text:
+        return []
+
+    # 1. Parse bidder TUR, Rank, Firm Name, Offered Qty from fin_text
+    bidders: dict[str, dict[str, Any]] = {}
+    for m in re.finditer(
+        r"\|\s*([^|/]+?)/\s*\(\s*(L\d+)\s*\)\s*/\s*\[(\d+)\][^|]*\|\s*([\d,]+(?:\.\d+)?)\s*\|[^|]*\|\s*([\d,]+(?:\.\d+)?)",
+        fin_text,
+    ):
+        name = m.group(1).strip()
+        rank = m.group(2).strip()
+        bid_id = m.group(3).strip()
+        qty = _parse_num(m.group(4))
+        tur = _parse_num(m.group(5))
+        if tur <= 0:
+            continue
+        prev = bidders.get(bid_id)
+        if not prev or tur < prev["tur"]:
+            bidders[bid_id] = {
+                "bid_id": bid_id,
+                "name": name,
+                "rank": rank,
+                "qty": qty,
+                "tur": tur,
+                "ireps_mse": False,
+                "ireps_scst": False,
+                "ireps_women": False,
+                "qr_type": "",
+                "qr_gender": "",
+                "qr_cat": "",
+                "pdf_gender": "",
+                "pdf_cat": "",
+            }
+    if not bidders:
+        return []
+
+    npq = max((b["qty"] for b in bidders.values()), default=0.0)
+    if npq <= 0:
+        return []
+
+    # 2. Parse IREPS MSE / SC-ST / Women flags from tech_md
+    if "Bidder's Name / ID" in tech_md:
+        ind_blk = re.split(
+            r"\n\s*\|\s*(?:---End Of Report|Vendor|Bidder's Name\s*\|\s*Complied)\b",
+            tech_md.split("Bidder's Name / ID", 1)[1],
+            maxsplit=1,
+        )[0]
+        cur_bid = ""
+        cur_parts: list[str] = []
+
+        def _flush_ind() -> None:
+            nonlocal cur_bid, cur_parts
+            if not cur_bid or cur_bid not in bidders:
+                cur_bid = ""
+                cur_parts = []
+                return
+            cols = [c.strip() for c in " ".join(cur_parts).rstrip("| ").split("|")]
+            ind_type = cols[2] if len(cols) > 2 else ""
+            if re.search(r"\bMSE\b", ind_type, re.I) and not re.search(r"\b(?:non|not)[-\s]*mse\b", ind_type, re.I):
+                bidders[cur_bid]["ireps_mse"] = True
+                if len(cols) > 3 and cols[3].lower().startswith("yes"):
+                    bidders[cur_bid]["ireps_scst"] = True
+                if len(cols) > 4 and cols[4].lower().startswith("yes"):
+                    bidders[cur_bid]["ireps_women"] = True
+            cur_bid = ""
+            cur_parts = []
+
+        for ln in ind_blk.splitlines():
+            s = ln.strip()
+            m_id = re.search(r"\[(\d+)\]", s)
+            if m_id and s.startswith("|"):
+                _flush_ind()
+                cur_bid = m_id.group(1)
+                cur_parts = [s.lstrip("| ")]
+            elif cur_bid and s:
+                cur_parts.append(s)
+        _flush_ind()
+
+    # 3. Verify MSE type / Gender / Social Category from cached Udyam QR JSON and PDF text
+    for cdir in _bidder_cache_dirs(root, existing_only=True):
+        for bid_id, info in bidders.items():
+            for qp in sorted(cdir.glob(f"{bid_id}_*.qr.json")):
+                if not re.search(r"uda?yam", qp.name, re.I):
+                    continue
+                try:
+                    qd = json.loads(_read(qp))
+                except (ValueError, TypeError):
+                    continue
+                if qd.get("status") == "verified":
+                    if qd.get("enterprise_type") and not info["qr_type"]:
+                        info["qr_type"] = str(qd["enterprise_type"]).title()
+                    if qd.get("gender") and not info["qr_gender"]:
+                        info["qr_gender"] = str(qd["gender"]).title()
+                    if qd.get("social_category") and not info["qr_cat"]:
+                        info["qr_cat"] = str(qd["social_category"]).upper()
+            for mp in sorted(cdir.glob(f"{bid_id}_*.md")):
+                if not re.search(r"uda?yam", mp.name, re.I):
+                    continue
+                utxt = _read(mp)
+                if not info["pdf_gender"]:
+                    mg = re.search(r"Gender\s*[:|\s]\s*(Male|Female)\b", utxt, re.I)
+                    if mg:
+                        info["pdf_gender"] = mg.group(1).title()
+                if not info["pdf_cat"]:
+                    mc = re.search(r"Social\s+Category(?:\s+of\s+Entrepreneur)?\s*[:|\s]\s*(General|OBC|SC|ST)\b", utxt, re.I)
+                    if mc:
+                        info["pdf_cat"] = mc.group(1).upper()
+
+    # Classify each bidder's verified MSE / Women / SC-ST status
+    for info in bidders.values():
+        qr_t = info["qr_type"]
+        # Verified MSE = IREPS MSE=Yes and NOT contradicted as Medium on QR
+        info["mse_verified"] = bool(info["ireps_mse"] and qr_t != "Medium")
+        info["medium_on_qr"] = bool(info["ireps_mse"] and qr_t == "Medium")
+        eff_gender = info["qr_gender"] or info["pdf_gender"]
+        eff_cat = info["qr_cat"] or info["pdf_cat"]
+        # Verified Women = QR/PDF Female, or IREPS Yes when no contradicting Male
+        info["women_verified"] = bool(info["mse_verified"] and (eff_gender == "Female" or (info["ireps_women"] and eff_gender != "Male")))
+        info["women_contradicted"] = bool(info["ireps_women"] and eff_gender == "Male")
+        info["scst_verified"] = bool(info["mse_verified"] and (eff_cat in ("SC", "ST") or (info["ireps_scst"] and not eff_cat)))
+        info["scst_contradicted"] = bool(info["ireps_scst"] and eff_cat and eff_cat not in ("SC", "ST"))
+
+    rank_to_bid = {info["rank"].upper(): bid_id for bid_id, info in bidders.items()}
+    withdrawn = _extract_withdrawn_bid_ids(tc_text, rank_to_bid=rank_to_bid)
+
+    # Source-first cue: off-portal conditional rate / SD-waiver from bidder_docs/
+    attached_devs = _scan_attached_commercial_deviations(root)
+    cond_rate_bids: set[str] = {
+        bid_id
+        for bid_id, hits in attached_devs.items()
+        if any(cat == "conditional_rate" for cat, *_ in hits)
+    }
+    # UVAM Approved / Developmental eligibility check (SR Tender Cond. Part B Para 3.3(d) / RB 2021/RS(G)/779/7)
+    uvam_status = _resolve_uvam_status_by_bid_id(root, fin_text)
+    uvam_approved_bidders = sum(1 for v in uvam_status.values() if v == "Approved")
+    uvam_dev_bidders = sum(1 for v in uvam_status.values() if v == "Developmental")
+    uvam_dir_approved = 0
+    for uv_md in sorted(root.glob("uvam_directory_*.md")):
+        utxt = _read(uv_md)
+        # Count distinct Approved vendor rows in UVAM directory (best source for total approved Indian suppliers)
+        uvam_dir_approved = max(
+            uvam_dir_approved,
+            len(re.findall(r"\bApproved\b", utxt, re.I)),
+        )
+    has_uvam_mode = bool(uvam_approved_bidders or uvam_dev_bidders or uvam_dir_approved)
+    eff_approved_cnt = uvam_dir_approved if uvam_dir_approved > 0 else uvam_approved_bidders
+    # Per Part B Para 3.3(d): <= 3 Approved vendors => Developmental vendors eligible for BULK without qty restriction
+    dev_bulk_unrestricted = bool(has_uvam_mode and eff_approved_cnt <= 3)
+
+    # TCM-as-cue (not sole authority): detect bidders noted below bulk eligibility (<35%) in TCM discussion
+    dev_cue_bids: dict[str, str] = {}
+    if tc_text:
+        disc_matches = list(re.finditer(r"DISCUSSION\s+OF\s+OFFER\s+FROM[^\n]{2,140}?/\s*\(\s*(L\d+)\s*\)", tc_text, re.I))
+        for i, m_d in enumerate(disc_matches):
+            rk = m_d.group(1).upper()
+            bid_id_d = rank_to_bid.get(rk, "")
+            if not bid_id_d:
+                continue
+            s_d = m_d.start()
+            e_d = disc_matches[i + 1].start() if i + 1 < len(disc_matches) else len(tc_text)
+            nxt = re.search(r"\n\s*(?:5\.9\b|6\.0\b|7\.0\b|8\.0\b|RECOMMENDATIONS\b)", tc_text[s_d + 20 : e_d], re.I)
+            if nxt:
+                e_d = s_d + 20 + nxt.start()
+            chunk = tc_text[s_d:e_d]
+            m_pct = re.search(r"WHICH\s+IS\s+([\d.]+)\s*%\s+of\s+(?:total\s+)?tendered\s+quantity", chunk, re.I)
+            if m_pct and _parse_num(m_pct.group(1)) < 35.0:
+                dev_cue_bids[bid_id_d] = f"TCM cue: {m_pct.group(1)}% < 35%"
+            elif re.search(r"not\s+meeting\s+eligibility\s+criteria\s+for\s+(?:bulk|regular)", chunk, re.I):
+                dev_cue_bids[bid_id_d] = "TCM cue: <bulk elig."
+
+    sorted_all = sorted(bidders.values(), key=lambda x: x["tur"])
+    raw_l1 = sorted_all[0]
+    active = [b for b in sorted_all if b["bid_id"] not in withdrawn]
+    if not active:
+        return []
+    # For UVAM-restricted items, benchmark Eff. L1 & bulk split on UVAM Approved vendors
+    # (plus UVAM Developmental when Para 3.3(d) applies: <= 3 Approved vendors).
+    if has_uvam_mode:
+        if dev_bulk_unrestricted:
+            bulk_pool = [b for b in active if uvam_status.get(b["bid_id"]) in ("Approved", "Developmental")]
+        else:
+            bulk_pool = [b for b in active if uvam_status.get(b["bid_id"]) == "Approved"]
+        if bulk_pool:
+            eff_pool = bulk_pool
+        else:
+            eff_pool = active
+    else:
+        eff_pool = active
+    eff_l1 = eff_pool[0]
+    band_limit = eff_l1["tur"] * 1.15
+    raw_band_limit = raw_l1["tur"] * 1.15
+
+    # Eligible MSEs within eff L1+15%: exclude unlisted (?) bidders in UVAM-restricted items
+    mse_in_band = [
+        b
+        for b in active
+        if b["mse_verified"]
+        and b["tur"] <= band_limit
+        and (not has_uvam_mode or uvam_status.get(b["bid_id"]) in ("Approved", "Developmental"))
+    ]
+
+    # Detect bidders newly pulled into L1+15% because original L1 withdrew
+    newly_in_band: list[dict[str, Any]] = []
+    if eff_l1["bid_id"] != raw_l1["bid_id"] and raw_l1["bid_id"] in withdrawn:
+        newly_in_band = [b for b in mse_in_band if b["tur"] > raw_band_limit]
+
+    # 4. Detect pre-decided Split Clause (SR Tender Cond. Part B Para 5.2.2)
+    split_corpus = f"{nit_text or ''}\n{tc_text or ''}"
+    has_split_clause = bool(
+        re.search(
+            r"split\s+clause|para\s*5\.2|splitting\s+of\s+(?:the\s+)?(?:procurable|tendered)\s+quantity|distribute\s+the\s+procurable\s+quantity",
+            split_corpus,
+            re.I,
+        )
+    )
+    split_ratio_label = "No Split (100% Eff. L1)"
+    l1_share = 1.0
+    l2_share = 0.0
+    split_partner: dict[str, Any] | None = None
+    split_cite = "[SR Tender Cond. Part B Para 5.2.2](../_common_docs/SR_Tender_Condition.pdf#page=35)"
+    if has_split_clause and len(eff_pool) >= 2:
+        split_partner = eff_pool[1]
+        diff_l2 = (split_partner["tur"] / eff_l1["tur"] - 1.0) * 100.0
+        if diff_l2 <= 3.0 + 1e-9:
+            l1_share, l2_share = 0.60, 0.40
+            split_ratio_label = f"60 : 40 (diff `+{diff_l2:.1f}%` ≤ 3%)"
+        elif diff_l2 <= 5.0 + 1e-9:
+            l1_share, l2_share = 0.65, 0.35
+            split_ratio_label = f"65 : 35 (3% < diff `+{diff_l2:.1f}%` ≤ 5%)"
+        elif diff_l2 <= 15.0 + 1e-9:
+            l1_share, l2_share = 0.65, 0.35
+            split_ratio_label = f"≥65 : ≤35 (5% < diff `+{diff_l2:.1f}%` ≤ 15%; min 65% Eff. L1)"
+        else:
+            l1_share, l2_share = 1.0, 0.0
+            split_partner = None
+            split_ratio_label = f"No split normally (diff `+{diff_l2:.1f}%` > 15%)"
+
+    # 5. Compute tentative allocation combining Para 5.2.2 Split + Para 15.2 MSE (25% / 4% SC-ST / 3% Women)
+    mse_target = round(0.25 * npq)
+    scst_target = round(0.04 * npq)
+    women_target = round(0.03 * npq)
+
+    alloc: dict[str, dict[str, Any]] = {}
+
+    def _assign(bid: dict[str, Any], qty: float, role: str) -> float:
+        if qty <= 0:
+            return 0.0
+        cur = alloc.get(bid["bid_id"], {"bid": bid, "qty": 0.0, "roles": []})
+        avail = max(0.0, bid["qty"] - cur["qty"])
+        take = min(qty, avail)
+        if take <= 0:
+            return 0.0
+        cur["qty"] += take
+        if role not in cur["roles"]:
+            cur["roles"].append(role)
+        alloc[bid["bid_id"]] = cur
+        return take
+
+    # Base split allocation (Para 5.2.2): L1 gets primary split, partner gets secondary split
+    l1_target = round(l1_share * npq)
+    l2_target = npq - l1_target if split_partner else 0.0
+
+    # Per RB 2010/RS(G)/363/1 dt. 05.07.2012 Para 2(iii) (public_050712.pdf) & SR Tender Cond. Part B Para 15.2(iii):
+    # MSE price preference (L1+15%) applies ONLY when Effective L1 is NOT an MSE.
+    eff_l1_is_mse = bool(eff_l1["mse_verified"])
+
+    # Reserve sub-targets (4% SC/ST, 3% Women) inside the 25% MSE envelope ONLY when Eff. L1 is NOT an MSE;
+    # carve from the secondary (non-L1) share first so Eff. L1 keeps its primary split.
+    scst_cands = [b for b in mse_in_band if b["scst_verified"]] if not eff_l1_is_mse else []
+    women_cands = [b for b in mse_in_band if b["women_verified"]] if not eff_l1_is_mse else []
+
+    if scst_cands:
+        rem = float(scst_target)
+        for b in scst_cands:
+            if rem <= 0:
+                break
+            _assign(b, rem, "SC/ST MSE (4% sub-target)")
+            rem = max(0.0, scst_target - sum(v["qty"] for v in alloc.values() if v["bid"]["scst_verified"]))
+    if women_cands:
+        rem = float(women_target)
+        for b in women_cands:
+            if rem <= 0:
+                break
+            _assign(b, rem, "Women MSE (3% sub-target)")
+            rem = max(0.0, women_target - sum(v["qty"] for v in alloc.values() if v["bid"]["women_verified"]))
+
+    # Assign Eff. L1 primary split share (respecting already-assigned sub-target qty if Eff. L1 is SC-ST/Women)
+    l1_already = alloc.get(eff_l1["bid_id"], {}).get("qty", 0.0)
+    l1_role = f"Eff. L1 ({l1_share * 100:.0f}% split)" if split_partner else "Eff. L1 (100%)"
+    if eff_l1_is_mse:
+        l1_role += " [MSE]"
+    _assign(eff_l1, max(0.0, l1_target - l1_already), l1_role)
+
+    # Check if general MSE 25% target still has unmet qty after Eff. L1 + sub-targets (only when Eff. L1 is Non-MSE)
+    if not eff_l1_is_mse:
+        mse_so_far = sum(v["qty"] for v in alloc.values() if v["bid"]["mse_verified"])
+        rem_mse = max(0.0, float(mse_target) - mse_so_far)
+        if rem_mse > 0:
+            for b in mse_in_band:
+                if rem_mse <= 0:
+                    break
+                if b["bid_id"] == eff_l1["bid_id"]:
+                    continue
+                rem_mse -= _assign(b, rem_mse, "MSE (25% share)")
+
+    # Assign secondary split share (Para 5.2.2), applying Para 5.4 / RB 99/RS(G)/779/2 Pt. sandwich rule
+    # when the split partner is flagged Dev-only (<35%) and a subsequent bulk-eligible bidder exists.
+    non_l1_assigned = sum(v["qty"] for k, v in alloc.items() if k != eff_l1["bid_id"])
+    rem_partner = max(0.0, l2_target - non_l1_assigned) if split_partner else 0.0
+    sandwich_applied = False
+    sandwich_dev_cap = 0
+    if split_partner and rem_partner > 0:
+        if split_partner["bid_id"] in dev_cue_bids:
+            # Find next non-dev-flagged active bidder after split_partner for balance bulk share
+            next_bulk_after = next(
+                (b for b in eff_pool if b["tur"] > split_partner["tur"] and b["bid_id"] not in dev_cue_bids),
+                None,
+            )
+            if next_bulk_after is not None:
+                sandwich_applied = True
+                sandwich_dev_cap = round(0.20 * l2_target)  # 20% of balance split (8% on 60:40, 7% on 65:35)
+                dev_take = _assign(
+                    split_partner,
+                    min(rem_partner, float(sandwich_dev_cap)),
+                    f"Sandwiched Dev (20% of {l2_share * 100:.0f}% = {sandwich_dev_cap / npq * 100:.1f}% · Para 5.4)",
+                )
+                bal_after_dev = max(0.0, rem_partner - dev_take)
+                if bal_after_dev > 0:
+                    _assign(
+                        next_bulk_after,
+                        bal_after_dev,
+                        f"Balance Bulk ({bal_after_dev / npq * 100:.1f}% · Para 5.4)",
+                    )
+        if not sandwich_applied:
+            _assign(split_partner, rem_partner, f"Split Partner ({l2_share * 100:.0f}% base less carve-out)")
+
+    # Top up any remaining unallocated balance to reach 100% NPQ (next lowest active bidder(s))
+    rem_total = max(0.0, npq - sum(v["qty"] for v in alloc.values()))
+    if rem_total > 0:
+        for b in active:
+            if rem_total <= 0:
+                break
+            role = "Eff. L1 (Balance)" if b["bid_id"] == eff_l1["bid_id"] else "Balance (Next Lowest)"
+            rem_total -= _assign(b, rem_total, role)
+
+    # 5. Compare with TCM Section 7 recommendations (if present)
+    rec_by_bid: dict[str, float] = {}
+    tcm_has_sec7 = False
+    sec7_idx = _find_sec7_idx(tc_text) if tc_text else -1
+    if sec7_idx >= 0:
+        sec7 = tc_text[sec7_idx:]
+        for m_r in re.finditer(
+            r"\[BidId\s*:\s*(\d+)\]\s*(?:\t|\|)\s*L\d+\s*(?:\t|\|)\s*([^\t|\n]+?)\s*(?:\t|\|)\s*([\d,.]+)",
+            sec7,
+            re.I,
+        ):
+            tcm_has_sec7 = True
+            bid_id_r = m_r.group(1)
+            dec = m_r.group(2).strip()
+            qty_r = 0.0 if re.search(r"passover", dec, re.I) else _parse_num(m_r.group(3))
+            rec_by_bid[bid_id_r] = rec_by_bid.get(bid_id_r, 0.0) + qty_r
+
+    diffs: list[str] = []
+    if tcm_has_sec7:
+        for bid_id, entry in sorted(alloc.items(), key=lambda kv: kv[1]["bid"]["tur"]):
+            b = entry["bid"]
+            t_qty = entry["qty"]
+            r_qty = rec_by_bid.get(bid_id, 0.0)
+            short_nm = b["name"].split("-")[0].strip()[:26]
+            if r_qty <= 0 and t_qty > 0:
+                diffs.append(
+                    f"**{b['rank']} {short_nm}** ({bid_id}): tentative **{t_qty:,.0f} nos.** ({', '.join(entry['roles'])}) vs TCM **0** (Passover / omitted)"
+                )
+            elif r_qty > 0 and abs(r_qty - t_qty) / npq >= 0.02 and (b["women_verified"] or b["scst_verified"]):
+                diffs.append(
+                    f"**{b['rank']} {short_nm}** ({bid_id}): sub-target tentative **{t_qty:,.0f} nos.** ({', '.join(entry['roles'])}) vs TCM **{r_qty:,.0f} nos.**"
+                )
+            elif r_qty > 0 and abs(r_qty - t_qty) / npq >= 0.10:
+                diffs.append(
+                    f"**{b['rank']} {short_nm}** ({bid_id}): tentative **{t_qty:,.0f}** ({t_qty / npq * 100:.1f}%) vs TCM **{r_qty:,.0f}** ({r_qty / npq * 100:.1f}%)"
+                )
+        # Also flag if TCM awarded any firm whose MSE/Women status was contradicted on QR
+        for bid_id, r_qty in rec_by_bid.items():
+            if r_qty <= 0 or bid_id not in bidders:
+                continue
+            b = bidders[bid_id]
+            short_nm = b["name"].split("-")[0].strip()[:26]
+            if b["medium_on_qr"]:
+                diffs.append(f"`{b['rank']} {short_nm}` (`{bid_id}`): TCM recommended **`{r_qty:,.0f}` nos.**, but Udyam QR shows **`Medium`** (not MSE)")
+            if b["women_contradicted"]:
+                diffs.append(f"`{b['rank']} {short_nm}` (`{bid_id}`): TCM recommended **`{r_qty:,.0f}` nos.**, note Women claim contradicted by QR `Gender=Male`")
+
+    # Compute total tentative vs TCM breakdown (MSE / Women / SC-ST / Non-MSE)
+    tent_total = sum(v["qty"] for v in alloc.values())
+    tent_mse = sum(v["qty"] for v in alloc.values() if v["bid"]["mse_verified"])
+    tent_women = sum(v["qty"] for v in alloc.values() if v["bid"]["women_verified"])
+    tent_scst = sum(v["qty"] for v in alloc.values() if v["bid"]["scst_verified"])
+    tent_non_mse = max(0.0, tent_total - tent_mse)
+
+    tcm_total = sum(rec_by_bid.values()) if tcm_has_sec7 else 0.0
+    tcm_mse = sum(q for bid_id, q in rec_by_bid.items() if bid_id in bidders and bidders[bid_id]["mse_verified"]) if tcm_has_sec7 else 0.0
+    tcm_women = sum(q for bid_id, q in rec_by_bid.items() if bid_id in bidders and bidders[bid_id]["women_verified"]) if tcm_has_sec7 else 0.0
+    tcm_scst = sum(q for bid_id, q in rec_by_bid.items() if bid_id in bidders and bidders[bid_id]["scst_verified"]) if tcm_has_sec7 else 0.0
+    tcm_non_mse = max(0.0, tcm_total - tcm_mse) if tcm_has_sec7 else 0.0
+
+    # 6. Build standalone Markdown subsection with proper table
+    out: list[str] = ["### 5A. Total Tentative Allocation Plan (incl. MSE 25% / 4% SC-ST / 3% Women)"]
+    # Build accurate shift note distinguishing withdrawal vs non-Approved/non-UVAM raw L1
+    shift_note = ""
+    if eff_l1["bid_id"] != raw_l1["bid_id"]:
+        skip_reason = "withdrawn" if raw_l1["bid_id"] in withdrawn else (
+            "UVAM Dev (≤20% cap)" if uvam_status.get(raw_l1["bid_id"]) == "Developmental"
+            else "non-UVAM" if has_uvam_mode
+            else "skipped"
+        )
+        shift_note = (
+            f" (shifted from {skip_reason} `{raw_l1['rank']} {raw_l1['name'].split('-')[0].strip()[:22]}` "
+            f"`Rs.{raw_l1['tur']:,.4f}` → eff. L1 `{eff_l1['rank']} {eff_l1['name'].split('-')[0].strip()[:22]}` `Rs.{eff_l1['tur']:,.4f}`)"
+        )
+    status_hdr = (
+        f"**⚠️ DIFFERS FROM TENTATIVE ALLOCATION PLAN ({len(diffs)} difference(s))**"
+        if diffs
+        else ("**✅ ALIGNED WITH TCM** (tentative)" if tcm_has_sec7 else "**ℹ️ TENTATIVE PLAN** (no TCM Section 7 yet)")
+    )
+    out.append(
+        f"- **Status:** {status_hdr} — NPQ = `{npq:,.0f}` nos., Eff. L1+15% cutoff = `Rs.{band_limit:,.4f}`{shift_note} · "
+        "Ref: [SR Tender Cond. Part B Para 15.2](../_common_docs/SR_Tender_Condition.pdf#page=50)"
+    )
+    out.append(f"- **Splitting Rule:** **{split_ratio_label}** · Ref: {split_cite}")
+    if sandwich_applied and split_partner is not None:
+        out.append(
+            f"- **Sandwich Rule Applied (Para 5.4 / RB `99/RS(G)/779/2 Pt.`):** "
+            f"`{split_partner['rank']} {split_partner['name'].split('-')[0].strip()[:22]}` sits between two bulk-eligible bidders ⇒ "
+            f"capped at **20% of {l2_share * 100:.0f}% balance = `{sandwich_dev_cap:,}` nos. (`{sandwich_dev_cap / npq * 100:.1f}%` NPQ)**; "
+            f"remaining balance allocated to next bulk bidder · Ref: [SR Tender Cond. Part B Para 5.4](../_common_docs/SR_Tender_Condition.pdf#page=35) · "
+            "[RB `2021/RS(G)/779/21`](../_common_docs/circular_pdfs/RB_2021_RS_G_779_21_7a8a3afd.pdf)"
+        )
+    if has_uvam_mode:
+        cnt_src = f"`{uvam_dir_approved}` in UVAM directory" if uvam_dir_approved > 0 else f"`{uvam_approved_bidders}` Approved bidder(s)"
+        if dev_bulk_unrestricted:
+            out.append(
+                f"- **UVAM Developmental Rule (Para 3.3(d)):** **✅ BULK-ELIGIBLE (NO QTY RESTRICTION)** — "
+                f"≤ 3 Approved vendors ({cnt_src}) ⇒ Developmental vendors may be considered for bulk orders without the 20% cap · "
+                "Ref: [SR Tender Cond. Part B Para 3.3(d)](../_common_docs/SR_Tender_Condition.pdf#page=29) (`RB 2021/RS(G)/779/7` / `SR 007-2022`)"
+            )
+        else:
+            out.append(
+                f"- **UVAM Developmental Rule (Para 3.3(b)–(c)):** **`{eff_approved_cnt}` Approved vendors (> 3)** — "
+                f"Developmental vendors capped at **≤ 20% of NPQ** (`{round(0.20 * npq):,}` nos.); bulk orders restricted to Approved vendors · "
+                "Ref: [SR Tender Cond. Part B Para 3.3](../_common_docs/SR_Tender_Condition.pdf#page=29)"
+            )
+    if eff_l1_is_mse:
+        l1_tcm_dev = bool(tcm_has_sec7 and 0 < rec_by_bid.get(eff_l1["bid_id"], 0.0) <= 0.205 * npq)
+        next_bulk_mse = True
+        if l1_tcm_dev and len(active) >= 2:
+            bulk_l1_cand = next((b for b in active if b["bid_id"] != eff_l1["bid_id"] and rec_by_bid.get(b["bid_id"], 0.0) > 0), None)
+            if bulk_l1_cand is not None:
+                next_bulk_mse = bool(bulk_l1_cand["mse_verified"])
+        if l1_tcm_dev and not next_bulk_mse:
+            out.append(
+                f"- **MSE Price Preference (`L1+15%`):** **⚠️ GREY AREA (Dev L1 MSE ≤20% + Non-MSE Bulk L1)** — "
+                f"Literally N/A under [RB `2010/RS(G)/363/1` dt. 05.07.2012 Para 2(iii)](../_common_docs/circular_pdfs/RB_2010_RS_G_363_1_public_050712.pdf#page=2) "
+                f"(since L1 `{eff_l1['rank']}` is MSE), but total MSE share may fall below `25%` — TC should record whether to offer the gap to MSEs within Bulk L1+15% · "
+                "[Policy Index](../_common_docs/POLICY_CIRCULARS_INDEX.html) & "
+                "[SR Tender Cond. Part B Para 15.2(iii)/(v)](../_common_docs/SR_Tender_Condition.pdf#page=50)"
+            )
+        else:
+            out.append(
+                f"- **MSE Price Preference (`L1+15%`):** **Not Applicable** — Effective L1 (`{eff_l1['rank']} {eff_l1['name'].split('-')[0].strip()[:22]}`) is already an MSE · "
+                "Ref: [RB `2010/RS(G)/363/1` dt. 05.07.2012 Para 2(iii)](../_common_docs/circular_pdfs/RB_2010_RS_G_363_1_public_050712.pdf#page=2) · "
+                "[Policy Index](../_common_docs/POLICY_CIRCULARS_INDEX.html) & "
+                "[SR Tender Cond. Part B Para 15.2(iii)](../_common_docs/SR_Tender_Condition.pdf#page=50)"
+            )
+    else:
+        if newly_in_band:
+            pulled_lbl = ", ".join(
+                f"`{b['rank']} {b['name'].split('-')[0].strip()[:22]}` (`{b['bid_id']}`"
+                f"{', Women ✅' if b['women_verified'] else ''}{', SC/ST ✅' if b['scst_verified'] else ''})"
+                for b in newly_in_band
+            )
+            out.append(f"- **Newly in Eff. L1+15% Band (due to L1 withdrawal):** {pulled_lbl}")
+        if not scst_cands:
+            out.append("- *SC/ST 4% sub-target:* No verified SC/ST MSE within eff. `L1+15%` — rolls into general 25% MSE share.")
+        if not women_cands:
+            out.append("- *Women 3% sub-target:* No verified Women-owned MSE within eff. `L1+15%` — rolls into general 25% MSE share.")
+    if tent_total < npq - 1:
+        out.append(f"- ⚠️ **Unallocated Balance:** `{npq - tent_total:,.0f}` nos. (`{(npq - tent_total) / npq * 100:.1f}%` of NPQ) — active bidders' offered qty insufficient.")
+    out.append("- *Note: Tentative only — subject to TC verification of technical/past-performance eligibility, capacity, and counter-offer acceptance at eff. L1 rate.*")
+    out.append("")
+    out.append("| Rank | Firm (BidId) | TUR (Rs.) | vs Eff. L1 | Verified Category | Tentative Role | Tentative Qty | % NPQ | TCM Rec. Qty | Status |")
+    out.append("| :--- | :--- | ---: | ---: | :--- | :--- | ---: | ---: | ---: | :--- |")
+
+    display_ids = list(alloc.keys())
+    if tcm_has_sec7:
+        for b_id, r_qty in rec_by_bid.items():
+            if r_qty > 0 and b_id in bidders and b_id not in alloc:
+                display_ids.append(b_id)
+    display_ids.sort(key=lambda bid: bidders[bid]["tur"])
+
+    for bid_id in display_ids:
+        b = bidders[bid_id]
+        entry = alloc.get(bid_id)
+        t_qty = entry["qty"] if entry else 0.0
+        roles = ", ".join(entry["roles"]) if entry else "Not in tentative MSE plan"
+        r_qty = rec_by_bid.get(bid_id, 0.0) if tcm_has_sec7 else 0.0
+        diff_pct = (b["tur"] / eff_l1["tur"] - 1.0) * 100.0
+        cats: list[str] = []
+        if b["mse_verified"]:
+            cats.append(f"MSE ({b['qr_type'] or 'PDF'})")
+        elif b["medium_on_qr"]:
+            cats.append("Medium on QR ⚠️")
+        else:
+            cats.append("Non-MSE")
+        if b["scst_verified"]:
+            cats.append("SC/ST ✅")
+        if b["women_verified"]:
+            cats.append("Women ✅")
+        elif b["women_contradicted"]:
+            cats.append("Women? (QR=Male ⚠️)")
+        if bid_id in cond_rate_bids:
+            cats.append("⚠️ Cond. rate/SD-waiver")
+        if bid_id in dev_cue_bids:
+            cats.append(f"⚠️ {dev_cue_bids[bid_id]}")
+        uv_st = uvam_status.get(bid_id, "")
+        if uv_st == "Approved":
+            cats.append("UVAM Approved")
+        elif uv_st == "Developmental":
+            cats.append("UVAM Dev (bulk OK · Para 3.3(d))" if dev_bulk_unrestricted else "UVAM Dev (≤20% cap)")
+        tcm_cell = f"{r_qty:,.0f}" if tcm_has_sec7 else "—"
+        if not tcm_has_sec7:
+            st_cell = "Tentative"
+        elif r_qty <= 0 and t_qty > 0:
+            st_cell = "⚠️ Differs (TCM=0)"
+        elif r_qty > 0 and t_qty <= 0:
+            st_cell = "⚠️ Added in TCM"
+        elif r_qty > 0 and abs(r_qty - t_qty) / npq >= 0.02 and (b["women_verified"] or b["scst_verified"]):
+            st_cell = "⚠️ Sub-target diff"
+        elif r_qty > 0 and abs(r_qty - t_qty) / npq >= 0.10:
+            st_cell = f"⚠️ Qty diff ({r_qty / npq * 100:.0f}% vs {t_qty / npq * 100:.0f}%)"
+        else:
+            st_cell = "✅ Covered"
+        short_nm = b["name"].split("-")[0].strip()[:26]
+        out.append(
+            f"| {b['rank']} | {short_nm} (`{bid_id}`) | {b['tur']:,.4f} | +{diff_pct:.1f}% | "
+            f"{', '.join(cats)} | {roles} | {t_qty:,.0f} | {t_qty / npq * 100:.1f}% | {tcm_cell} | {st_cell} |"
+        )
+
+    tcm_tot_cell = f"**{tcm_total:,.0f}** ({tcm_total / npq * 100:.1f}%)" if tcm_has_sec7 else "—"
+    breakdown = (
+        f"MSE {tent_mse / npq * 100:.1f}% (Women {tent_women / npq * 100:.1f}%, SC/ST {tent_scst / npq * 100:.1f}%), "
+        f"Non-MSE {tent_non_mse / npq * 100:.1f}%"
+    )
+    tcm_breakdown = (
+        f"TCM: MSE {tcm_mse / npq * 100:.1f}% (Women {tcm_women / npq * 100:.1f}%, SC/ST {tcm_scst / npq * 100:.1f}%), "
+        f"Non-MSE {tcm_non_mse / npq * 100:.1f}%"
+        if tcm_has_sec7
+        else "—"
+    )
+    out.append(
+        f"| **Total** | **All Allocated Bidders** | — | — | {breakdown} | {tcm_breakdown} | "
+        f"**{tent_total:,.0f}** | **{tent_total / npq * 100:.1f}%** | {tcm_tot_cell} | "
+        f"{'⚠️ Diff' if diffs else ('✅ Aligned' if tcm_has_sec7 else 'Tentative')} |"
+    )
+    out.append("")
+
+    for d in diffs:
+        out.append(f"- ⚠️ **TCM Difference:** {d}")
+
+    # 7. Developmental-Order Scenario Comparison:
+    # (a) Leading L1 gets a documented 20% Developmental Order, remaining 80% split per Para 5.2.2 among bulk bidders
+    # (b) Intermediate bidder(s) between Eff. L1 and next bulk-awarded bidder per Para 5.4 (20% of 35% = 7.0% NPQ)
+    if has_split_clause and tcm_has_sec7:
+        l1_rec = rec_by_bid.get(eff_l1["bid_id"], 0.0)
+        if 0 < l1_rec <= 0.205 * npq and re.search(r"developmental\s+(?:order|quantity)\s+(?:for|of)\s+20\s*%", tc_text, re.I):
+            bulk_awarded = [b for b in active if b["bid_id"] != eff_l1["bid_id"] and rec_by_bid.get(b["bid_id"], 0.0) > 0]
+            if len(bulk_awarded) >= 2:
+                b0, b1 = bulk_awarded[0], bulk_awarded[1]
+                d_bulk = (b1["tur"] / b0["tur"] - 1.0) * 100.0
+                if d_bulk <= 3.0 + 1e-9:
+                    b0_sh, b1_sh, ratio_lbl = 0.60, 0.40, f"60:40 (diff +{d_bulk:.1f}% ≤ 3%)"
+                elif d_bulk <= 5.0 + 1e-9:
+                    b0_sh, b1_sh, ratio_lbl = 0.65, 0.35, f"65:35 (diff +{d_bulk:.1f}% ≤ 5%)"
+                elif d_bulk <= 15.0 + 1e-9:
+                    b0_sh, b1_sh, ratio_lbl = 0.65, 0.35, f"≥65:≤35 (diff +{d_bulk:.1f}%)"
+                else:
+                    b0_sh, b1_sh, ratio_lbl = 1.0, 0.0, f"100:0 (diff +{d_bulk:.1f}% > 15%)"
+                dev_q = round(0.20 * npq)
+                rem_80 = int(round(npq - dev_q))
+                b0_q = round(b0_sh * rem_80)
+                b1_q = rem_80 - b0_q
+                out.append("")
+                out.append(
+                    f"#### Scenario Comparison (L1 Developmental `20%` + Remaining `80%` Bulk Split `{ratio_lbl}`)"
+                )
+                out.append(
+                    f"- *If `{eff_l1['rank']} {eff_l1['name'].split('-')[0].strip()[:22]}` is capped at `20%` Developmental Order "
+                    f"(`{dev_q:,}`), remaining `80%` (`{rem_80:,}`) splits between bulk-eligible bidders per "
+                    "[SR Tender Cond. Part B Para 5.2.2](../_common_docs/SR_Tender_Condition.pdf#page=35) · "
+                    "[Para 3.3(c)](../_common_docs/SR_Tender_Condition.pdf#page=29)*"
+                )
+                out.append("")
+                out.append("| Bidder | Role | Formula Qty (20% Dev + 80% Split) | % NPQ | TCM Rec. Qty | Match? |")
+                out.append("| :--- | :--- | ---: | ---: | ---: | :--- |")
+                for row_b, row_role, row_q in (
+                    (eff_l1, "Developmental (20% cap)", dev_q),
+                    (b0, f"Bulk L1 ({b0_sh * 100:.0f}% of 80%)", b0_q),
+                    (b1, f"Bulk Split ({b1_sh * 100:.0f}% of 80%)", b1_q),
+                ):
+                    rq = rec_by_bid.get(row_b["bid_id"], 0.0)
+                    match_lbl = "✅ Exact" if abs(rq - row_q) <= 1 else f"⚠️ Diff ({rq:,.0f})"
+                    out.append(
+                        f"| **{row_b['rank']}** {row_b['name'].split('-')[0].strip()[:24]} | {row_role} | "
+                        f"{row_q:,} | {row_q / npq * 100:.1f}% | {rq:,.0f} | {match_lbl} |"
+                    )
+                out.append(
+                    f"| **Total** | | **{npq:,.0f}** | **100.0%** | **{tcm_total:,.0f}** | {'✅ Exact' if abs(tcm_total - npq) <= 1 else '⚠️ Diff'} |"
+                )
+                out.append("")
+
+    if has_split_clause and split_partner and tcm_has_sec7:
+        bulk_next = next(
+            (b for b in active if b["tur"] > eff_l1["tur"] and rec_by_bid.get(b["bid_id"], 0.0) > 0),
+            None,
+        )
+        intermediates = (
+            [b for b in active if eff_l1["tur"] < b["tur"] < bulk_next["tur"] and rec_by_bid.get(b["bid_id"], 0.0) <= 0]
+            if bulk_next is not None
+            else []
+        )
+        if intermediates and bulk_next is not None:
+            q60 = round(0.60 * npq)
+            q65 = round(0.65 * npq)
+            q35 = int(round(npq - q65))
+            dev_cap = round(0.20 * q35)  # Para 5.4 / RB 99/RS(G)/779/2 Pt.: 20% of 35% balance NPQ = 7.0% of NPQ
+            # Allocate dev_cap across intermediate bidders per Para 5.4(a) (price-differential inverse split)
+            dev_alloc: list[tuple[dict[str, Any], int]] = []
+            if len(intermediates) == 1:
+                dev_alloc.append((intermediates[0], dev_cap))
+            else:
+                d_pair = (intermediates[1]["tur"] / intermediates[0]["tur"] - 1.0) * 100.0
+                if d_pair <= 3.0 + 1e-9:
+                    r0 = round(0.60 * dev_cap)
+                elif d_pair <= 5.0 + 1e-9:
+                    r0 = round(0.65 * dev_cap)
+                elif d_pair <= 15.0 + 1e-9:
+                    r0 = round(0.65 * dev_cap)
+                else:
+                    r0 = dev_cap
+                dev_alloc.append((intermediates[0], r0))
+                dev_alloc.append((intermediates[1], dev_cap - r0))
+                for extra in intermediates[2:]:
+                    dev_alloc.append((extra, 0))
+
+            w_qty = round(0.03 * npq) if women_cands else 0
+            s_qty = round(0.04 * npq) if scst_cands else 0
+            sub_lbl_parts: list[str] = []
+            if women_cands:
+                w0 = women_cands[0]
+                sub_lbl_parts.append(f"Women 3% = `{w0['rank']} {w0['name'].split('-')[0].strip()[:20]}` (`{w_qty:,}`)")
+            if scst_cands:
+                s0 = scst_cands[0]
+                sub_lbl_parts.append(f"SC/ST 4% = `{s0['rank']} {s0['name'].split('-')[0].strip()[:20]}` (`{s_qty:,}`)")
+            sub_tot = w_qty + s_qty
+            l1_nm = eff_l1["name"].split("-")[0].strip()[:22]
+            bn_nm = bulk_next["name"].split("-")[0].strip()[:22]
+            inter_lbl = ", ".join(f"`{b['rank']} {b['name'].split('-')[0].strip()[:20]}`" for b in intermediates)
+            bn_diff = (bulk_next["tur"] / eff_l1["tur"] - 1.0) * 100.0
+            base_l1_60 = int(q60 if bn_diff <= 3.0 + 1e-9 else q65)
+            base_rem_60 = int(round(npq - base_l1_60))
+            out.append("")
+            out.append(
+                f"#### Scenario Comparison (Para 5.4 / RB `99/RS(G)/779/2 Pt.` Developmental Ceiling: `20% of 35% = {dev_cap:,}` nos. / `7.0%` NPQ)"
+            )
+            out.append(
+                f"- *Intermediate bidder(s) between `{eff_l1['rank']} {l1_nm}` and `{bulk_next['rank']} {bn_nm}` (`+{bn_diff:.1f}%`):* "
+                f"{inter_lbl}"
+                + (f" · Sub-target: {', '.join(sub_lbl_parts)}" if sub_lbl_parts else "")
+                + " · Ref: [SR Tender Cond. Part B Para 5.4](../_common_docs/SR_Tender_Condition.pdf#page=35) · "
+                "[RB `2021/RS(G)/779/21` dt. 30.08.2023](../_common_docs/circular_pdfs/RB_2021_RS_G_779_21_7a8a3afd.pdf)"
+                " *(ensure sufficient qty for effective trials)*"
+            )
+            out.append("")
+            out.append("| Bidder | Role | A: Passed Over (no sub-target) | A: Passed Over (+ sub-target) | B: Dev Order 60:40 (+ sub-target) | B: Dev Order 65:35 literal (+ sub-target) |")
+            out.append("| :--- | :--- | ---: | ---: | ---: | ---: |")
+            out.append(
+                f"| **{eff_l1['rank']}** {l1_nm} | Eff. L1 (Bulk) | {base_l1_60:,} ({base_l1_60 / npq * 100:.1f}%) | "
+                f"{base_l1_60:,} ({base_l1_60 / npq * 100:.1f}%) | {base_l1_60:,} ({base_l1_60 / npq * 100:.1f}%) | {q65:,} ({q65 / npq * 100:.1f}%) |"
+            )
+            for ib, iqty in dev_alloc:
+                inm = ib["name"].split("-")[0].strip()[:22]
+                out.append(
+                    f"| **{ib['rank']}** {inm} | Developmental (≤7% pool) | 0 (0.0%) | 0 (0.0%) | "
+                    f"{iqty:,} ({iqty / npq * 100:.1f}%) | {iqty:,} ({iqty / npq * 100:.1f}%) |"
+                )
+            bal_b60 = max(0, base_rem_60 - dev_cap - sub_tot)
+            bal_b65 = max(0, q35 - dev_cap - sub_tot)
+            bal_asub = max(0, base_rem_60 - sub_tot)
+            out.append(
+                f"| **{bulk_next['rank']}** {bn_nm} | Balance Bulk | {base_rem_60:,} ({base_rem_60 / npq * 100:.1f}%) | "
+                f"{bal_asub:,} ({bal_asub / npq * 100:.1f}%) | "
+                f"{bal_b60:,} ({bal_b60 / npq * 100:.1f}%) | "
+                f"{bal_b65:,} ({bal_b65 / npq * 100:.1f}%) |"
+            )
+            if women_cands:
+                w0 = women_cands[0]
+                out.append(
+                    f"| **{w0['rank']}** {w0['name'].split('-')[0].strip()[:22]} | Women MSE (3%) | 0 (0.0%) | "
+                    f"{w_qty:,} ({w_qty / npq * 100:.1f}%) | {w_qty:,} ({w_qty / npq * 100:.1f}%) | {w_qty:,} ({w_qty / npq * 100:.1f}%) |"
+                )
+            if scst_cands:
+                s0 = scst_cands[0]
+                out.append(
+                    f"| **{s0['rank']}** {s0['name'].split('-')[0].strip()[:22]} | SC/ST MSE (4%) | 0 (0.0%) | "
+                    f"{s_qty:,} ({s_qty / npq * 100:.1f}%) | {s_qty:,} ({s_qty / npq * 100:.1f}%) | {s_qty:,} ({s_qty / npq * 100:.1f}%) |"
+                )
+            out.append(
+                f"| **Total** | | **{npq:,.0f}** (100.0%) | **{npq:,.0f}** (100.0%) | **{npq:,.0f}** (100.0%) | **{npq:,.0f}** (100.0%) |"
+            )
+            out.append("")
+
+    return out
 
 
 def _check_tcm_header_and_quantities(tc_text: str, fin_text: str) -> list[str]:
@@ -1701,7 +2489,8 @@ def _verify_tcm_folio_references(root: Path, tc_text: str, eo_text: str) -> list
                 d_tok = f"{dd}{mm}{yy[-2:]}"
                 d_dot2 = f"{dd}.{mm}.{yy[-2:]}"
                 d_dot4 = f"{dd}.{mm}.20{yy[-2:]}"
-                if _has_valid_date_token(subj_all) and not any(t in subj_all for t in (d_tok, d_dot2, d_dot4)):
+                subj_norm = re.sub(r"(\d{2})[-/](\d{2})[-/](\d{2,4})", r"\1.\2.\3", subj_all)
+                if _has_valid_date_token(subj_all) and not any(t in subj_norm for t in (d_tok, d_dot2, d_dot4)):
                     irrelevant.append(
                         f"[{f_lbl}]({corr_pdf.name}#page={pg_clamped}) date mismatch: TCM states `{m_po_dt.group(0)}`, eOffice TOC states `{matched_toc[0][2]}`"
                     )
@@ -2211,24 +3000,56 @@ def _check_offer_withdrawal_and_counteroffer(tc_text: str) -> list[str]:
     """Flag bidder offer withdrawals, back-outs, or declined counter-offers (EMD/BSD forfeiture review)."""
     if not tc_text:
         return []
+    # Allow dots inside dates/numbers (e.g. 28.09.26, No. GI/...) without truncating the snippet
+    _tok = r"(?:[^.\n]|\.(?=\d)|\bDate\.|\bNo\.|\bM/s\.)"
     pat = re.compile(
-        r"([^.\n]{0,70}\b(?:withdrawn\s+(?:its?|their)\s+offer|withdrew\s+(?:its?|their)\s+offer|"
-        r"backed\s+out|counter[- ]?offer\s+(?:rejected|not\s+accepted|declined|refused|lapsed)|"
-        r"forfeit\w*\s+(?:of\s+)?EMD)\b[^.\n]{0,100})",
+        rf"({_tok}{{0,110}}\b(?:withdrawn\s+(?:its?|their)\s+offer|withdrew\s+(?:its?|their)\s+offer|"
+        rf"backed\s+out|counter[- ]?offer\s+(?:rejected|not\s+accepted|declined|refused|lapsed)|"
+        rf"forfeit\w*\s+(?:of\s+)?EMD)\b{_tok}{{0,120}})",
         re.I,
     )
+    # Index bidder discussion headings so snippets include firm name & rank
+    headings = [
+        (m.start(), re.sub(r"\s+", " ", m.group(1)).strip(), m.group(2).upper())
+        for m in re.finditer(
+            r"DISCUSSION\s+OF\s+OFFER\s+FROM\s+M/s\.?\s*([^\n(/]+?)\s*(?:/\s*)?\(\s*(L\d+)\s*\)",
+            tc_text,
+            re.I,
+        )
+    ]
+
+    def _ctx_label(pos: int, snippet: str) -> str:
+        # First check nearby preceding lines (handles summary tables like "| 1 | GOPAL INDUSTRIES | L1 | ...")
+        near_prev = tc_text[max(0, pos - 220) : pos]
+        m_tbl = re.search(r"([A-Z][A-Z0-9 .,&()\-]{4,60}?)\s+(L\d+)\s+(?:[\d,.]+\s+)?(?:MICRO|SMALL|MEDIUM|NON-MSE)", near_prev, re.I)
+        if m_tbl:
+            return f"{m_tbl.group(2).upper()} — {re.sub(r'\\s+', ' ', m_tbl.group(1)).strip()}"
+        # Prefer explicit L# rank inside the snippet
+        m_rk = re.search(r"\b(L\d+)\b", snippet)
+        lbl = ""
+        for hpos, hfirm, hrk in headings:
+            if hpos <= pos:
+                lbl = f"{hrk} — {hfirm}"
+            else:
+                break
+        if m_rk and lbl and not lbl.startswith(m_rk.group(1)):
+            lbl = m_rk.group(1)
+        return lbl
+
     hits: list[str] = []
     seen: set[str] = set()
     for m in pat.finditer(tc_text):
-        s = re.sub(r"\s+", " ", m.group(1)).strip()
+        s = re.sub(r"\s+", " ", m.group(1)).strip(" ,;:")
         # Exclude generic penalty warnings like "shall lead to forfeiture of the EMD"
         if re.search(r"shall\s+lead\s+to|liable\s+(?:for|to)|in\s+case\s+of", s, re.I):
             continue
-        k = s[:55].lower()
+        k = re.sub(r"[^a-z0-9]", "", s[:65].lower())
         if k in seen:
             continue
         seen.add(k)
-        hits.append(f"`{s[:155]}`")
+        ctx = _ctx_label(m.start(), s)
+        prefix = f"**[{ctx}]** " if ctx else ""
+        hits.append(f"{prefix}`{s[:200]}`")
     if not hits:
         return []
     out = [f"- **Offer Withdrawal / Counter-Offer Decline Alert**: **⚠️ {len(hits)} HIT(S) — Verify EMD forfeiture / 6-month BSD debarment**"]
@@ -2507,3 +3328,211 @@ def _check_tcm_annexure_completeness(
         )
 
     return out
+
+
+def _check_tcm_place_of_inspection(tc_text: str) -> list[str]:
+    """Audit per-bidder Place of Inspection paragraphs in TC Minutes for PIN, PO-lock, and copy-paste defects."""
+    if not tc_text:
+        return []
+    matches = list(
+        re.finditer(
+            r"DISCUSSION\s+OF\s+OFFER\s+FROM\s+M/s\.?\s*([^\n(]+?)\s*\(\s*(L\d+)\s*\)",
+            tc_text,
+            re.I,
+        )
+    )
+    if not matches:
+        return []
+
+    def _norm_unit(label: str) -> str:
+        return re.sub(r"[^A-Z0-9]+", "", (label or "").upper())
+
+    checked = 0
+    issues: list[str] = []
+    for i, m in enumerate(matches):
+        firm = re.sub(r"\s+", " ", m.group(1)).strip()
+        rank = m.group(2).upper()
+        blk_end = matches[i + 1].start() if i + 1 < len(matches) else len(tc_text)
+        blk = tc_text[m.end() : blk_end]
+        m_poi = re.search(r"Place\s+of\s+Inspection\b", blk, re.I)
+        if not m_poi:
+            continue
+        checked += 1
+        seg = blk[m_poi.end() : m_poi.end() + 1800]
+        m_stop = re.search(r"\n\s*(?:In\s+view\s+of\s+all\s+the\s+above|DISCUSSION\s+OF\s+OFFER)\b", seg, re.I)
+        if m_stop:
+            seg = seg[: m_stop.start()]
+
+        # 1. TC says "matches with" directory address, but quoted PIN != directory PIN
+        m_match_line = re.search(
+            r"address\s+quoted\s+by\s+the\s+firm[^\n]*?matches\s+with[^\n]*?\(([^)\n]{10,250})\)",
+            seg,
+            re.I,
+        )
+        m_decl_line = re.search(r"(?:declared|quoted)\s+[^\n]{0,80}?address\s+as\s+([^\n]{10,260})", seg, re.I)
+        if m_match_line and m_decl_line:
+            dir_pins = list(dict.fromkeys(re.findall(r"\b[1-8]\d{5}\b", m_match_line.group(1))))
+            decl_pins = list(dict.fromkeys(re.findall(r"\b[1-8]\d{5}\b", m_decl_line.group(1))))
+            if dir_pins and decl_pins and not any(p in dir_pins for p in decl_pins):
+                issues.append(
+                    f"**{firm}** (`{rank}`): TC says address matches, but bid PIN `{decl_pins[0]}` ≠ RDSO/UVAM PIN `{','.join(dir_pins)}`"
+                )
+
+        # 2. Firm submitted 'Regd Add' — verify explicit LOA/PO lock sentence exists
+        has_regd_note = bool(re.search(r"mentioned\s+['\"]?Regd\s*Add", seg, re.I))
+        m_lock = re.search(
+            r"released\s+with\s+([A-Za-z0-9][A-Za-z0-9 \-_/]{0,25}?)\s+address\s+as\s+the\s+address\s+for\s+['\"]?Place\s+of\s+Inspection",
+            seg,
+            re.I,
+        )
+        if has_regd_note and not m_lock:
+            issues.append(
+                f"**{firm}** (`{rank}`): Bid gave `Regd Add.`; missing explicit LOA/PO lock sentence to RDSO works address"
+            )
+
+        # 3. Copy-paste unit label mismatch: works (X) vs "released with Y address"
+        m_works_lbl = re.search(r"works\s*\(([^)\n]{1,30})\)\s*address", seg, re.I)
+        if m_works_lbl and m_lock:
+            w_lbl = re.sub(r"\s+", " ", m_works_lbl.group(1)).strip()
+            l_lbl = re.sub(r"\s+", " ", m_lock.group(1)).strip()
+            if _norm_unit(w_lbl) and _norm_unit(l_lbl) and _norm_unit(w_lbl) != _norm_unit(l_lbl):
+                issues.append(
+                    f"**{firm}** (`{rank}`): Copy-paste unit label mismatch — works (`{w_lbl}`) vs. released with `{l_lbl}` address"
+                )
+
+    if not checked:
+        return []
+    if not issues:
+        return [
+            f"- **TCM Place of Inspection Check**: **PASS** — `{checked}` discussed bidder(s) checked (PIN match, PO-lock clause, unit label consistency)."
+        ]
+    return [
+        f"- **TCM Place of Inspection Check**: **⚠️ {len(issues)} ISSUE(S)** (`{checked}` discussed bidder(s) checked):"
+        + _format_multi_items(issues, indent="  ")
+    ]
+
+
+def _check_tcm_executed_qty_math(nit_text: str, tc_text: str, fin_text: str = "") -> list[str]:
+    """Cross-check per-bidder 3-year SR/iMMIS executed quantity math, stated totals, and corrupt qty cells in TCM."""
+    if not tc_text:
+        return []
+    m_pct = re.search(
+        r"at\s+least\s+(\d+(?:\.\d+)?)\s*%\s*(?:\(cumulatively\)\s*)?of\s+the\s+tendered\s+quantity",
+        nit_text,
+        re.I,
+    ) or re.search(
+        r"at\s+least\s+(\d+(?:\.\d+)?)\s*%\s*(?:\(cumulatively\)\s*)?of\s+the\s+tendered\s+quantity",
+        tc_text,
+        re.I,
+    )
+    req_pct = float(m_pct.group(1)) if m_pct else 0.0
+    m_tqty = re.search(r"(\d{1,3}(?:,\d{2,3})+(?:\.\d+)?)\s*numbers\s+ROUNDED", tc_text, re.I)
+    if not m_tqty:
+        m_tqty = re.search(r"35%\s+of\s+tendered\s+quantity\s*[:\-]\s*([\d,]+(?:\.\d+)?)", tc_text, re.I)
+    target_qty = int(round(_parse_num(m_tqty.group(1)))) if m_tqty else 0
+    if not target_qty and req_pct > 0 and fin_text:
+        m_fq = re.search(r"\|\s*[\d.]+\s*/\s*[YN]\s*\|\s*([\d,]+(?:\.\d+)?)", fin_text)
+        if m_fq:
+            target_qty = int(round(_parse_num(m_fq.group(1)) * req_pct / 100.0))
+
+    matches = list(
+        re.finditer(
+            r"DISCUSSION\s+OF\s+OFFER\s+FROM\s+M/s\.?\s*([^\n(/]+?)\s*(?:/\s*)?\(\s*(L\d+)\s*\)",
+            tc_text,
+            re.I,
+        )
+    )
+    if not matches:
+        return []
+
+    rows: list[str] = []
+    issues = 0
+    for i, m in enumerate(matches):
+        firm = re.sub(r"\s+", " ", m.group(1)).strip()
+        rank = m.group(2).upper()
+        blk_end = matches[i + 1].start() if i + 1 < len(matches) else len(tc_text)
+        blk = tc_text[m.end() : blk_end]
+        vp_lines = list(
+            re.finditer(
+                r"Vendor\s+performance\s+from\s+\d{2}\.\d{2}\.\d{4}\s+to\s+\d{2}\.\d{2}\.\d{4}[^\n]{0,40}?Qty\s*:\s*(NIL|[\d,]+(?:\.\d+)?)",
+                blk,
+                re.I,
+            )
+        )
+        if not vp_lines:
+            continue
+        yr_vals = [0 if v.group(1).upper() == "NIL" else int(round(_parse_num(v.group(1)))) for v in vp_lines]
+        srly_sum = sum(yr_vals)
+        m_tot = re.search(r"Total\s+quantity\s+supplied\s+to\s+SRLY[^\n]{0,40}?([\d,]+)\s*numbers", blk, re.I)
+        stated_tot = int(round(_parse_num(m_tot.group(1)))) if m_tot else None
+
+        notes: list[str] = []
+        if stated_tot is not None and stated_tot != srly_sum:
+            issues += 1
+            notes.append(f"⚠️ Stated SR total `{stated_tot:,}` ≠ sum of annual iMMIS `{srly_sum:,}` (copy-paste error?)")
+        elif target_qty and srly_sum >= target_qty:
+            notes.append(f"✅ SR alone ≥ `{target_qty:,}` (`{req_pct:g}%` met)")
+
+        # Check for corrupt/pasted URL in "QTY. SUPPLIED" cells (e.g. "sr.eoffice.railnet.gov.in Nos.")
+        for m_bad in re.finditer(r"([a-z0-9.\-]+\.(?:gov|nic|org|com)\.in[^\n]{0,20}?Nos\.)", blk, re.I):
+            issues += 1
+            notes.append(f"⚠️ Corrupt qty cell: `{m_bad.group(1).strip()}`")
+
+        # Check if TC noted "orders in numbers only" / excluded "Set" orders
+        if re.search(r"orders\s+in\s+numbers\s+only", blk, re.I):
+            notes.append("Sets excluded (`Numbers` only)")
+
+        yr_lbl = " + ".join(f"{v:,}" for v in yr_vals)
+        suffix = f" — {'; '.join(notes)}" if notes else ""
+        rows.append(f"**{firm}** (`{rank}`): SR iMMIS=`{srly_sum:,}` (`{yr_lbl}`){suffix}")
+
+    if not rows:
+        return []
+    hdr_target = f" (target `{req_pct:g}%` = `{target_qty:,}` nos.)" if (target_qty and req_pct) else ""
+    status = f"**⚠️ {issues} ISSUE(S)**" if issues else "**PASS**"
+    return [
+        f"- **TCM Executed Qty Summation Check**: {status}{hdr_target}"
+        + _format_multi_items(rows, indent="  ")
+    ]
+
+
+def _check_conditional_offportal_rate_offers(tc_text: str) -> list[str]:
+    """Flag conditional/two-rate offers linked to SD waiver or off-portal letters (Part B Para 13.0(f))."""
+    if not tc_text:
+        return []
+    matches = list(
+        re.finditer(
+            r"DISCUSSION\s+OF\s+OFFER\s+FROM\s+M/s\.?\s*([^\n(/]+?)\s*(?:/\s*)?\(\s*(L\d+)\s*\)",
+            tc_text,
+            re.I,
+        )
+    )
+    if not matches:
+        return []
+    _cond_re = re.compile(
+        r"(?:commercial\s+terms\s*/?\s*rates?|quoted\s+rates?|rates?)\s+(?:shall|will)\s+be\s+revised"
+        r"|rate\s+deviation\s+is\s+not\s+mentioned\s+in\s+the\s+deviation\s+tab"
+        r"|if\s+SD\s+is\s+not\s+waived"
+        r"|request\s+of\s+SD\s+waiver\s+is\s+not\s+accepted",
+        re.I,
+    )
+    hits: list[str] = []
+    for i, m in enumerate(matches):
+        firm = re.sub(r"\s+", " ", m.group(1)).strip()
+        rank = m.group(2).upper()
+        blk_end = matches[i + 1].start() if i + 1 < len(matches) else len(tc_text)
+        blk = tc_text[m.end() : blk_end]
+        if not _cond_re.search(blk):
+            continue
+        reranked = bool(re.search(r"ranking\s+becomes\s+L\d+|revised\s+rates,\s+based\s+on\s+which", blk, re.I))
+        note = "TC re-ranked using off-portal revised rate" if reranked else "off-portal conditional rate revision"
+        hits.append(
+            f"**{firm}** (`{rank}`): {note} — check [SR Tender Cond. Part B Para 13.0(f)](../_common_docs/SR_Tender_Condition.pdf#page=49)"
+            " (financial terms outside Financial Rate Page cannot alter inter-se ranking; consider ignoring / rejecting as conditional)"
+        )
+    if not hits:
+        return []
+    return [
+        f"- **Conditional / Off-Portal Rate Deviation Check**: **⚠️ {len(hits)} HIT(S)**"
+        + _format_multi_items(hits, indent="  ")
+    ]

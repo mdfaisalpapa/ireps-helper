@@ -1488,20 +1488,34 @@ def _corroborate_flagged_bidder_docs(
                         )
 
     # Pairwise filename-pattern similarity restricted to actual flagged pairs
+    _generic_fn_re = re.compile(
+        r"CERTIFICATE|REGISTRATION|DECLARATION|PERFORMANCE|AFFIDAVIT|APPROVAL|ANNEXURE|"
+        r"LOCAL|CONTENT|MAKE|INDIA|UDYAM|MSME|NSIC|RDSO|GST|PAN|CERT|SIGNED|COPY|"
+        r"SELF|LAND|BORDER|SECURITY|STATEMENT|RECEIPT|BANK|MANDATE|CANCELLED|CHEQUE|"
+        r"BID|EMD|DOC|PDF|NEW|OLD|FINAL",
+        re.I,
+    )
     seen_pairs: set[tuple[str, str, str, str]] = set()
     for f1, f2 in sorted(flagged_pairs):
         for s1, n1 in firm_doc_stems.get(f1, []):
             for s2, n2 in firm_doc_stems.get(f2, []):
                 if n1 == n2:
                     continue
-                # Require common prefix >= 10 chars and high similarity
+                # Require common prefix >= 10 chars, high similarity, and non-generic shared prefix
                 cprefix = 0
                 for c1, c2 in zip(n1, n2, strict=False):
                     if c1 == c2:
                         cprefix += 1
                     else:
                         break
-                if cprefix >= 10 and difflib.SequenceMatcher(None, n1, n2).ratio() >= 0.85:
+                shared = n1[:cprefix]
+                shared_digits = sum(1 for ch in shared if ch.isdigit())
+                shared_resid = re.sub(r"[^A-Z0-9]", "", _generic_fn_re.sub("", shared))
+                if (
+                    cprefix >= 10
+                    and (shared_digits >= 3 or len(shared_resid) >= 6)
+                    and difflib.SequenceMatcher(None, n1, n2).ratio() >= 0.85
+                ):
                     key = (f1, s1, f2, s2)
                     if key not in seen_pairs:
                         seen_pairs.add(key)

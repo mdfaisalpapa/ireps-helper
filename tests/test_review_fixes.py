@@ -101,6 +101,16 @@ def test_tabulate_preserves_sec3_and_ignores_decimal_tcm_link(tmp_path: Path) ->
 def test_firm_name_matches_hyphenated_and_udin_strict() -> None:
     assert not checks_common._firm_name_matches("HI-TECH INDUSTRIES", "FROM COMPANY ALPHA")
     assert checks_common._firm_name_matches("HI-TECH INDUSTRIES", "Certificate issued to HI-TECH INDUSTRIES")
+    assert not checks_common._firm_name_matches("INDO-GERMAN TOOLS", "Certificate issued to INDO CABLES")
+    assert checks_common._firm_name_matches(
+        "PARAMOUNT ENTERPRISES-RANGA REDDY",
+        "Statutory Auditors of M/s. PARAMOUNT ENTERPRISES, Hyderabad",
+    )
+    assert checks_common._firm_name_matches(
+        "PARAMOUNT ENTERPRISES-RANGA REDDY",
+        "PARAMOUNT ENTERPRISES",
+        is_short_name=True,
+    )
     assert not checks_common._extract_udin("UDIN: VERIFICATIONNUMBER12345")
     assert checks_common._extract_udin("UDIN: 26123456ABCDEF1234 (Date: 12/01/2026)") == "26123456ABCDEF1234"
 
@@ -628,3 +638,244 @@ def test_wave4_stqc_withdrawal_failure_fall_clause_and_retender() -> None:
         )
     )
     assert "Partial Retender Balance Math" in ret_out and "**MATCH**" in ret_out
+
+
+def test_extract_inspection_info_ignores_table_flattened_ocr_bleed(tmp_path: Path) -> None:
+    from tender_audit import checks_bidder_docs
+
+    bid_dir = tmp_path / "bidder_docs" / "20802742"
+    cache_dir = tmp_path / "_extracted_bidder"
+    bid_dir.mkdir(parents=True)
+    cache_dir.mkdir(parents=True)
+
+    pdf = bid_dir / "82352246-Placeofinspection.pdf"
+    pdf.write_bytes(b"%PDF-1.4\n")
+    (cache_dir / "20802742_82352246-Placeofinspection.md").write_text(
+        "<!-- Page 1 -->\n"
+        "Name Father's name Address Age\n"
+        "Iqbal Singh Nagpal Late Shri Pritam | Place of Inspection: WORKS: 82 years\n"
+        "Das Nagpal Survey N0.142/1,38/2 KM,\n"
+        "Hyderabad — Vikarabad Road,\n"
+        "Kandawada — 501503,Chevella\n"
+        "Mandal, R.R. Dist. Telangana.\n\n"
+        "WORKS: Survey N0.142/1, 38/2 KM, Hyderabad — Vikarabad Road, Kandawada — 501503\n"
+        "Chevella Mandal, R.R. Dist. Telangana\n"
+        "<!-- ocr_done:v1 -->\n",
+        encoding="utf-8",
+    )
+
+    info = checks_bidder_docs._extract_inspection_info_by_bid_id(tmp_path, "")
+    assert info["20802742"]["pins"] == ["501503"]
+    assert "82 years" not in info["20802742"]["addr"]
+    assert "Das Nagpal" not in info["20802742"]["addr"]
+    assert info["20802742"]["addr"] == (
+        "Survey N0.142/1, 38/2 KM, Hyderabad — Vikarabad Road, Kandawada — 501503"
+    )
+
+    # Without a clean standalone WORKS:/FACTORY: line, fall back to PIN only
+    bid_dir2 = tmp_path / "bidder_docs" / "20809999"
+    bid_dir2.mkdir(parents=True)
+    (bid_dir2 / "999-Placeofinspection.pdf").write_bytes(b"%PDF-1.4\n")
+    (cache_dir / "20809999_999-Placeofinspection.md").write_text(
+        "<!-- Page 1 -->\n"
+        "Name | Place of Inspection: Plot 5, Area, City - 500001 | 70 years\n"
+        "<!-- ocr_done:v1 -->\n",
+        encoding="utf-8",
+    )
+    info2 = checks_bidder_docs._extract_inspection_info_by_bid_id(tmp_path, "")
+    assert info2["20809999"]["pins"] == ["500001"]
+    assert info2["20809999"]["addr"] == ""
+
+
+def test_make_matches_firm_initials_and_qr_hint_text() -> None:
+    assert checks_common._make_matches_firm_initials("KUSHAL ENGINEERING COMPANY-MUMBAI", "KEC")
+    assert checks_common._make_matches_firm_initials("VAIDEHI INFRA TECHNOLOGY PRIVATE LIMITED-LUCKNOW", "VITPL")
+    assert checks_common._make_matches_firm_initials("AVDESH TRACKS PRIVATE LIMITED-MOHALI", "ATL")
+    assert checks_common._make_matches_firm_initials("MEERUT TRACK AND FABRICATION PRIVATE LIMITED-MEERUT", "MTF")
+    assert checks_common._make_matches_firm_initials("RAHEE TRACK TECHNOLOGIES PRIVATE LIMITED-HOWRAH", "Rahee")
+    assert checks_common._make_matches_firm_initials("KSK ENGINEERING INDUSTRIES PRIVATE LIMITED-KUMHARI", "KSK")
+    assert not checks_common._make_matches_firm_initials("VIVENTE PRESTIGE", "approved make")
+    assert not checks_common._make_matches_firm_initials("ABC ENGINEERS", "SIEMENS")
+    assert not checks_common._make_matches_firm_initials("CHAITANYA ENGINEERINGS-MATHURA", "CEB")
+
+
+def test_decode_pdf_qr_url_uses_ocr_hint_text_for_scanned_pages(tmp_path: Path) -> None:
+    import pymupdf
+    from unittest import mock
+    from tender_audit import checks_bidder_docs
+
+    pdf_path = tmp_path / "scanned.pdf"
+    doc = pymupdf.open()
+    for idx in range(14):
+        pg = doc.new_page(width=120, height=120)
+        if idx == 11:
+            pg.draw_rect(pg.rect, color=(0, 0, 1), fill=(0, 0, 1))
+    doc.save(pdf_path)
+    doc.close()
+
+    udyam_url = "https://udyamregistration.gov.in/verifyudyambarcode.aspx?verifyudrn=TNpWS2pgRG124JrG9F9vQg=="
+    hint = "<!-- Page 12 -->\nUdyam Registration Certificate\n<!-- Page 13 -->\nUDYAM-MH-18-0047721"
+
+    def _hit_on_blue(img, _det):
+        if img.ndim == 3 and img[0, 0, 0] > img[0, 0, 2]:
+            return udyam_url
+        return ""
+
+    with mock.patch("tender_audit.checks_bidder_docs._try_decode_qr_image", side_effect=_hit_on_blue):
+        assert checks_bidder_docs._decode_pdf_qr_url(pdf_path, max_pages=3, hint_text=hint) == udyam_url
+
+
+def test_addr_tokens_match_and_doc_factory_pins(tmp_path: Path) -> None:
+    from tender_audit import checks_bidder_docs
+
+    assert checks_bidder_docs._addr_tokens_match(
+        "UNIT-I Survey No. 142, 38/2 Km, Hyderabad - Vikarabad Road, Chevella Mandal, R.R. Hydrabad, Telangana - 500001",
+        "Survey N0.142/1, 38/2 KM, Hyderabad — Vikarabad Road, Kandawada — 501503",
+    )
+    assert not checks_bidder_docs._addr_tokens_match(
+        "UNIT-I Survey No. 142, 38/2 Km, Hyderabad - Vikarabad Road, Chevella - 500001",
+        "Plot 99, Peenya Industrial Area, Bengaluru - 560058",
+    )
+
+    cache_dir = tmp_path / "_extracted_bidder"
+    cache_dir.mkdir()
+    (cache_dir / "20802742_82353655-GIRJCertificate2028.md").write_text(
+        "Research Designs & Standards Organisation\n"
+        "Works address\nSurvey No. 142/1, 38/2 Km.,\nChevella Mandal,\nR.R. Distt, -501503 (Telangana)\n",
+        encoding="utf-8",
+    )
+    udyam_txt = (
+        "Unit(s) Details\n1 PARAMOUNT Sy.No. 142 Chevella 501503\n"
+        "Official address of Enterprise\n4-1-889/16/3 Tilak Road Hyderabad 500001\n"
+    )
+    pins = checks_bidder_docs._extract_doc_factory_pins(tmp_path, "20802742", udyam_txt)
+    assert pins["rdso"] == ["501503"]
+    assert pins["udyam"] == ["501503"]
+
+
+def test_check_tcm_place_of_inspection_catches_pin_lock_and_unit_typos() -> None:
+    from tender_audit import checks_tcm
+
+    tc_text = (
+        "DISCUSSION OF OFFER FROM M/s. PARAMOUNT ENTERPRISES (L1)\n"
+        "Place of Inspection\n"
+        "Firm has declared vide F/603 their factory address as \"Sy No 142, Kandawada - 501503, Telangana\".\n"
+        "TC noted that the address quoted by the firm in their IREPS bid matches with that of the Unit I address "
+        "(Sy No 142, Chevella, Telangana - 500001, India) of the RDSO vendor directory.\n"
+        "DISCUSSION OF OFFER FROM M/s. PACHERIA CASTINGS PVT. LTD. (L7)\n"
+        "Place of Inspection\n"
+        "TC noted that the works (PCPL) address is \"Ranihati - 711322\" while the firm has mentioned 'Regd Add' in their IREPS bid.\n"
+        "DISCUSSION OF OFFER FROM M/s. FATEH CHAND JAIN (L18)\n"
+        "Place of Inspection\n"
+        "TC noted that the works (Unit-I) address is \"Plot 22, Faridabad - 121004\" while the firm has mentioned 'Regd Add' in their IREPS bid.\n"
+        "Hence, same will be released with AT address as the address for 'Place of Inspection'.\n"
+    )
+    out = "\n".join(checks_tcm._check_tcm_place_of_inspection(tc_text))
+    assert "3 ISSUE(S)" in out
+    assert "501503" in out and "500001" in out
+    assert "missing explicit LOA/PO lock sentence" in out
+    assert "Unit-I" in out and "released with `AT` address" in out
+
+
+def test_bid_rigging_ignores_generic_ca_certificate_filenames(tmp_path: Path) -> None:
+    from tender_audit import checks_eoffice
+
+    ext = tmp_path / "_extracted_bidder"
+    ext.mkdir()
+    (ext / "1001_82375137-CACERTIFICATE.md").write_text("M. No. 111111", encoding="utf-8")
+    (ext / "1002_82435385-CACERTIFICATEHMF.md").write_text("M. No. 222222", encoding="utf-8")
+    fin_md = "| ALPHA CO / (L1) / [1001] |\n| BETA CO / (L2) / [1002] |\n"
+    tech_md = (
+        "| ALPHA CO (1001)\nIP Address: 182.77.70.100 Email: a@alpha.in\n"
+        "| BETA CO (1002)\nIP Address: 182.77.70.152 Email: b@beta.in\n"
+    )
+    out = "\n".join(checks_eoffice._check_bid_rigging(tmp_path, fin_md, tech_md))
+    assert "CORROBORATING FILENAME PATTERN" not in out
+    assert "POTENTIAL SISTER CONCERN" not in out
+    assert "SHARED IP /24 SUBNET (UNCORROBORATED)" in out
+
+
+def test_auto_link_review_docs_links_offers_pdfs_and_bids_safely(tmp_path: Path) -> None:
+    from tender_audit import checks
+
+    (tmp_path / "bidder_offers").mkdir()
+    (tmp_path / "bidder_offers" / "20808439_offer.md").write_text("offer", encoding="utf-8")
+    (tmp_path / "bidder_offers" / "20808222_offer.md").write_text("offer", encoding="utf-8")
+    (tmp_path / "bidder_docs" / "20808222").mkdir(parents=True)
+    (tmp_path / "bidder_docs" / "20808222" / "82397971-2230POECOR.pdf").write_bytes(b"%PDF-1.4\n")
+
+    md = (
+        "| **Guarantee / Warranty Compliance** | **⚠️ 2 DEVIATION(S)**: 20808439_offer.md: dev |\n"
+        "| **Min 50% Quoted Qty** | ⚠️ CEMFIS [20808222] quoted 48% |\n"
+        "| **OEM Auth** | ⚠️ INVALID attached `82397971-2230POECOR.pdf` |\n"
+        "| **Already Linked** | ⚠️ [verify scan](bidder_docs/20808222/82397971-2230POECOR.pdf) |\n"
+        "| L1 | Approved | FIRM | `20808222` | MSE |\n"
+    )
+    res = checks._auto_link_review_docs(md, tmp_path)
+    assert "[20808439_offer.md](bidder_offers/20808439_offer.html)" in res
+    assert "[[20808222](bidder_offers/20808222_offer.html)]" in res
+    assert "[82397971-2230POECOR.pdf](bidder_docs/20808222/82397971-2230POECOR.pdf)" in res
+    assert res.count("bidder_docs/20808222/82397971-2230POECOR.pdf") == 2
+    assert "| L1 | Approved | FIRM | `20808222` | MSE |" in res
+    assert (tmp_path / "bidder_offers" / "20808439_offer.html").is_file()
+    assert (tmp_path / "bidder_offers" / "20808222_offer.html").is_file()
+
+
+def test_check_tcm_executed_qty_math_catches_copypaste_and_url_cell() -> None:
+    from tender_audit import checks_tcm
+
+    nit = "successful supply of any variant of Metal Liner for at least 35% (cumulatively) of the tendered quantity"
+    tc = (
+        "35% of tendered quantity : 31,64,971.6 numbers ROUNDED OFF TO 31,64,972 NUMBERS\n"
+        "DISCUSSION OF OFFER FROM M/s. SUCHITA STEELS (L2)\n"
+        "Vendor performance from 25.09.2023 to 24.09.2024 @ F/3096 Qty : 66,500 numbers\n"
+        "Vendor performance from 25.09.2024 to 24.09.2025 @ F/3097 Qty : 66,500 numbers\n"
+        "Vendor performance from 25.09.2025 to 24.09.2026 @ F/3098 Qty: 1,23,537 numbers\n"
+        "Total quantity supplied to SRLY (variant of metal liner 2,56,537 numbers.\n"
+        "3. NWR TS235153200008 sr.eoffice.railnet.gov.in Nos. (F/3101)\n"
+        "DISCUSSION OF OFFER FROM M/s. MAK ENGINEERING (L3)\n"
+        "Vendor performance from 25.09.2023 to 24.09.2024 @ F/3185 Qty : NIL\n"
+        "Vendor performance from 25.09.2024 to 24.09.2025 @ F/3186 Qty : NIL\n"
+        "Vendor performance from 25.09.2025 to 24.09.2026 @ F/3187 Qty: NIL\n"
+        "Total quantity supplied to SRLY (variant of metal liners) 2,56,537 numbers.\n"
+    )
+    out = "\n".join(checks_tcm._check_tcm_executed_qty_math(nit, tc))
+    assert "2 ISSUE(S)" in out
+    assert "sr.eoffice.railnet.gov.in Nos." in out
+    assert "256,537" in out and "copy-paste error" in out
+
+
+def test_check_conditional_offportal_rate_offers() -> None:
+    from tender_audit import checks_tcm
+
+    tc = (
+        "DISCUSSION OF OFFER FROM M/s. MAK ENGINEERING INDUSTRIES LIMITED (L3)\n"
+        "Firm mentioned if SD waiver is not accepted, quoted commercial terms/rates will be revised.\n"
+        "TC noted that the rate deviation is not mentioned in the deviation tab.\n"
+        "Based on revised rates, based on which their ranking becomes L7.\n"
+    )
+    out = "\n".join(checks_tcm._check_conditional_offportal_rate_offers(tc))
+    assert "1 HIT(S)" in out
+    assert "MAK ENGINEERING" in out
+    assert "Para 13.0(f)" in out
+    assert "re-ranked" in out
+
+
+def test_scan_attached_commercial_deviations_catches_conditional_sd_letter(tmp_path: Path) -> None:
+    from tender_audit import checks_bidder_docs
+
+    bdir = tmp_path / "bidder_docs" / "20756127"
+    cdir = tmp_path / "_extracted_bidder"
+    bdir.mkdir(parents=True)
+    cdir.mkdir(parents=True)
+    (bdir / "81962838-DECLARATION-CUM-UNDERTAKING.pdf").write_bytes(b"%PDF-1.4\n")
+    (cdir / "20756127_81962838-DECLARATION-CUM-UNDERTAKING.md").write_text(
+        "<!-- Page 1 -->\nDeclaration-cum-Undertaking regarding exemption from Security Deposit\n"
+        "<!-- Page 2 -->\nWithout prejudice, our quoted commercial terms/rates shall be revised accordingly.\n"
+        "The above alternative commercial terms shall be applicable only if SD is insisted.\n"
+        "<!-- ocr_done:v1 -->\n",
+        encoding="utf-8",
+    )
+    res = checks_bidder_docs._scan_attached_commercial_deviations(tmp_path)
+    assert "20756127" in res
+    assert any(cat == "conditional_rate" and pg == 2 for cat, _pn, _url, pg, _sn in res["20756127"])
