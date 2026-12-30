@@ -2006,9 +2006,20 @@ def _build_tentative_mse_allocation_plan(
     # (a) Leading L1 gets a documented 20% Developmental Order, remaining 80% split per Para 5.2.2 among bulk bidders
     # (b) Intermediate bidder(s) between Eff. L1 and next bulk-awarded bidder per Para 5.4 (20% of 35% = 7.0% NPQ)
     if has_split_clause and tcm_has_sec7:
-        l1_rec = rec_by_bid.get(eff_l1["bid_id"], 0.0)
-        if 0 < l1_rec <= 0.205 * npq and re.search(r"developmental\s+(?:order|quantity)\s+(?:for|of)\s+20\s*%", tc_text, re.I):
-            bulk_awarded = [b for b in active if b["bid_id"] != eff_l1["bid_id"] and rec_by_bid.get(b["bid_id"], 0.0) > 0]
+        dev_lead = next(
+            (
+                b
+                for b in active
+                if 0 < rec_by_bid.get(b["bid_id"], 0.0) <= 0.205 * npq
+                and (
+                    (b["bid_id"] == eff_l1["bid_id"] and re.search(r"developmental\s+(?:order|quantity)\s+(?:for|of)\s+20\s*%", tc_text, re.I))
+                    or (has_uvam_mode and not dev_bulk_unrestricted and uvam_status.get(b["bid_id"]) == "Developmental")
+                )
+            ),
+            None,
+        )
+        if dev_lead is not None:
+            bulk_awarded = [b for b in active if b["bid_id"] != dev_lead["bid_id"] and rec_by_bid.get(b["bid_id"], 0.0) > 0]
             if len(bulk_awarded) >= 2:
                 b0, b1 = bulk_awarded[0], bulk_awarded[1]
                 d_bulk = (b1["tur"] / b0["tur"] - 1.0) * 100.0
@@ -2026,10 +2037,10 @@ def _build_tentative_mse_allocation_plan(
                 b1_q = rem_80 - b0_q
                 out.append("")
                 out.append(
-                    f"#### Scenario Comparison (L1 Developmental `20%` + Remaining `80%` Bulk Split `{ratio_lbl}`)"
+                    f"#### Scenario Comparison (Developmental `20%` + Remaining `80%` Bulk Split `{ratio_lbl}`)"
                 )
                 out.append(
-                    f"- *If `{eff_l1['rank']} {eff_l1['name'].split('-')[0].strip()[:22]}` is capped at `20%` Developmental Order "
+                    f"- *If `{dev_lead['rank']} {dev_lead['name'].split('-')[0].strip()[:22]}` is capped at `20%` Developmental Order "
                     f"(`{dev_q:,}`), remaining `80%` (`{rem_80:,}`) splits between bulk-eligible bidders per "
                     "[SR Tender Cond. Part B Para 5.2.2](../_common_docs/SR_Tender_Condition.pdf#page=35) · "
                     "[Para 3.3(c)](../_common_docs/SR_Tender_Condition.pdf#page=29)*"
@@ -2038,7 +2049,7 @@ def _build_tentative_mse_allocation_plan(
                 out.append("| Bidder | Role | Formula Qty (20% Dev + 80% Split) | % NPQ | TCM Rec. Qty | Match? |")
                 out.append("| :--- | :--- | ---: | ---: | ---: | :--- |")
                 for row_b, row_role, row_q in (
-                    (eff_l1, "Developmental (20% cap)", dev_q),
+                    (dev_lead, "Developmental (20% cap)", dev_q),
                     (b0, f"Bulk L1 ({b0_sh * 100:.0f}% of 80%)", b0_q),
                     (b1, f"Bulk Split ({b1_sh * 100:.0f}% of 80%)", b1_q),
                 ):
